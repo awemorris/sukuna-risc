@@ -619,9 +619,10 @@ module sukuna_stage_ex #(
   assign br_target_raw       = (l0_jump_type_i == `JUMP_JALR) ? {calc_target_pc[XLEN-1:1], 1'b0} : calc_target_pc;
   wire br_misal_pre          = l0_valid_i && !l0_fetch_fault_i && !l0_acc_fault_i && !l0_illegal_i &&
                                (is_branch0 || is_jump0) && br_target_bit1;
-  wire br_go_valid           = br_go_en && !br_target_bit1;
-  wire br_misp_d_1           = br_go_valid && br_take_if_ltu1;
-  wire br_misp_d_0           = br_go_valid && br_take_if_ltu0;
+  // On misaligned taken branch (br_target_bit1=1), br_misal_q triggers trap_flush on Cycle T+1 which
+  // overrides redirect_pc_q to mtvec/stvec; omitting !br_target_bit1 here saves 1 LUT6 on addsub_cb!
+  wire br_misp_d_1           = br_go_en && br_take_if_ltu1;
+  wire br_misp_d_0           = br_go_en && br_take_if_ltu0;
   assign branch_mispredict_o = cmp_ltu ? br_misp_d_1 : br_misp_d_0;
   assign branch_target_o     = br_target_raw;
 

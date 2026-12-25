@@ -297,6 +297,206 @@ test_m1_m3:
 	csrr	t1, mscratch
 	beqz	t1, fail_s1		/* Must have taken >= 1 timer interrupt */
 
+	/* FMA & FSQRT full-CPU-path verification (WS048 / Claude v69 §2) */
+	la	t0, trap_catcher
+	csrw	mtvec, t0
+	/* 1. mstatus.FS = 0 -> Illegal Instruction (cause 2) on fmadd.d & fsqrt.d */
+	li	t0, 0x6000
+	csrc	mstatus, t0		/* mstatus.FS = 00 (Off) */
+	ARM_TRAP 1f
+	fmadd.d	f0, f1, f2, f3
+	ecall
+1:	li	t0, 2
+	bne	s8, t0, fail_fma
+	ARM_TRAP 1f
+	fsqrt.d	f0, f1
+	ecall
+1:	li	t0, 2
+	bne	s8, t0, fail_fma
+
+	/* Enable mstatus.FS = 01 (Initial) and verify execution sets FS = 11 (Dirty) & SD = 1 */
+	li	t0, 0x2000
+	csrs	mstatus, t0
+	fsrm	zero
+	fsflags	zero
+
+	/* 2a. Double-precision fmadd/fmsub/fnmsub/fnmadd/fsqrt */
+	li	t0, 0x4008000000000000	/* 3.0 */
+	li	t1, 0x4014000000000000	/* 5.0 */
+	li	t2, 0x4000000000000000	/* 2.0 */
+	li	t3, 0x4022000000000000	/* 9.0 */
+	fmv.d.x	f1, t0
+	fmv.d.x	f2, t1
+	fmv.d.x	f3, t2
+	fmv.d.x	f4, t3
+	fmadd.d	f5, f1, f2, f3		/* 3*5 + 2 = 17.0 */
+	csrr	a0, mstatus
+	srli	a1, a0, 13
+	andi	a1, a1, 3
+	li	t4, 3
+	bne	a1, t4, fail_fma	/* mstatus.FS must be 11 (Dirty) */
+	bgez	a0, fail_fma		/* mstatus.SD (bit 63) must be 1 */
+	fmv.x.d	a0, f5
+	li	t4, 0x4031000000000000	/* 17.0 */
+	bne	a0, t4, fail_fma
+	fmsub.d	f5, f1, f2, f3		/* 3*5 - 2 = 13.0 */
+	fmv.x.d	a0, f5
+	li	t4, 0x402a000000000000	/* 13.0 */
+	bne	a0, t4, fail_fma
+	fnmsub.d f5, f1, f2, f3		/* -(3*5) + 2 = -13.0 */
+	fmv.x.d	a0, f5
+	li	t4, 0xc02a000000000000	/* -13.0 */
+	bne	a0, t4, fail_fma
+	fnmadd.d f5, f1, f2, f3		/* -(3*5) - 2 = -17.0 */
+	fmv.x.d	a0, f5
+	li	t4, 0xc031000000000000	/* -17.0 */
+	bne	a0, t4, fail_fma
+	fsqrt.d	f5, f4			/* sqrt(9.0) = 3.0 */
+	fmv.x.d	a0, f5
+	bne	a0, t0, fail_fma
+
+	/* 2b. Single-precision fmadd/fmsub/fnmsub/fnmadd/fsqrt */
+	li	t0, 0x40400000		/* 3.0f */
+	li	t1, 0x40a00000		/* 5.0f */
+	li	t2, 0x40000000		/* 2.0f */
+	li	t3, 0x41100000		/* 9.0f */
+	fmv.w.x	f1, t0
+	fmv.w.x	f2, t1
+	fmv.w.x	f3, t2
+	fmv.w.x	f4, t3
+	fmadd.s	f5, f1, f2, f3		/* 17.0f */
+	fmv.x.w	a0, f5
+	li	t4, 0x41880000
+	bne	a0, t4, fail_fma
+	fmsub.s	f5, f1, f2, f3		/* 13.0f */
+	fmv.x.w	a0, f5
+	li	t4, 0x41500000
+	bne	a0, t4, fail_fma
+	fnmsub.s f5, f1, f2, f3		/* -13.0f */
+	fmv.x.w	a0, f5
+	li	t4, 0xffffffffc1500000
+	bne	a0, t4, fail_fma
+	fnmadd.s f5, f1, f2, f3		/* -17.0f */
+	fmv.x.w	a0, f5
+	li	t4, 0xffffffffc1880000
+	bne	a0, t4, fail_fma
+	fsqrt.s	f5, f4			/* sqrt(9.0f) = 3.0f */
+	fmv.x.w	a0, f5
+	bne	a0, t0, fail_fma
+
+	/* 3a. All 5 rounding modes (RNE/RTZ/RDN/RUP/RMM) via static rm */
+	/* Halfway tie: 1.0 * 1.0 + 2^-53 (even=0x3ff0...0, odd=0x3ff0...1) */
+	li	s0, 0x3ff0000000000000	/* 1.0 */
+	li	s1, 0x3ff0000000000001	/* 1.0 + 2^-52 */
+	li	s2, 0x3ca0000000000000	/* 2^-53 */
+	li	s3, 0xbff0000000000000	/* -1.0 */
+	li	s4, 0xbff0000000000001	/* -(1.0 + 2^-52) */
+	fmv.d.x	f1, s0
+	fmv.d.x	f2, s0
+	fmv.d.x	f3, s2
+	fmadd.d	f5, f1, f2, f3, rne
+	fmv.x.d	a0, f5
+	bne	a0, s0, fail_fma
+	fmadd.d	f5, f1, f2, f3, rtz
+	fmv.x.d	a0, f5
+	bne	a0, s0, fail_fma
+	fmadd.d	f5, f1, f2, f3, rdn
+	fmv.x.d	a0, f5
+	bne	a0, s0, fail_fma
+	fmadd.d	f5, f1, f2, f3, rup
+	fmv.x.d	a0, f5
+	bne	a0, s1, fail_fma
+	fmadd.d	f5, f1, f2, f3, rmm
+	fmv.x.d	a0, f5
+	bne	a0, s1, fail_fma
+	/* Negative tie: -(1.0 * 1.0) - 2^-53 distinguishes RDN vs RTZ */
+	fnmadd.d f5, f1, f2, f3, rtz
+	fmv.x.d	a0, f5
+	bne	a0, s3, fail_fma
+	fnmadd.d f5, f1, f2, f3, rdn
+	fmv.x.d	a0, f5
+	bne	a0, s4, fail_fma
+	fnmadd.d f5, f1, f2, f3, rup
+	fmv.x.d	a0, f5
+	bne	a0, s3, fail_fma
+	fnmadd.d f5, f1, f2, f3, rmm
+	fmv.x.d	a0, f5
+	bne	a0, s4, fail_fma
+
+	/* 3b. All 5 rounding modes via dynamic rm=111 (frm = 0..4) */
+	li	t0, 0
+	fsrm	t0
+	fmadd.d	f5, f1, f2, f3, dyn
+	fmv.x.d	a0, f5
+	bne	a0, s0, fail_fma
+	li	t0, 1
+	fsrm	t0
+	fnmadd.d f5, f1, f2, f3, dyn
+	fmv.x.d	a0, f5
+	bne	a0, s3, fail_fma
+	li	t0, 2
+	fsrm	t0
+	fnmadd.d f5, f1, f2, f3, dyn
+	fmv.x.d	a0, f5
+	bne	a0, s4, fail_fma
+	li	t0, 3
+	fsrm	t0
+	fmadd.d	f5, f1, f2, f3, dyn
+	fmv.x.d	a0, f5
+	bne	a0, s1, fail_fma
+	li	t0, 4
+	fsrm	t0
+	fmadd.d	f5, f1, f2, f3, dyn
+	fmv.x.d	a0, f5
+	bne	a0, s1, fail_fma
+
+	/* 3c. Dynamic frm = 5, 6, 7 -> Illegal Instruction (cause 2) */
+	li	t0, 5
+	fsrm	t0
+	ARM_TRAP 1f
+	fmadd.d	f5, f1, f2, f3, dyn
+	ecall
+1:	li	t0, 2
+	bne	s8, t0, fail_fma
+	li	t0, 6
+	fsrm	t0
+	ARM_TRAP 1f
+	fsqrt.d	f5, f1, dyn
+	ecall
+1:	li	t0, 2
+	bne	s8, t0, fail_fma
+	li	t0, 7
+	fsrm	t0
+	ARM_TRAP 1f
+	fmadd.s	f5, f1, f2, f3, dyn
+	ecall
+1:	li	t0, 2
+	bne	s8, t0, fail_fma
+	fsrm	zero
+
+	/* 4. Multi-instruction fflags accumulation (NX + NV + OF = 0x15) */
+	fsflags	zero
+	li	t0, 0x4000000000000000	/* 2.0 */
+	fmv.d.x	f1, t0
+	fsqrt.d	f5, f1			/* sqrt(2.0) -> NX (0x01) */
+	frflags	a0
+	li	t1, 0x01
+	bne	a0, t1, fail_fma
+	li	t0, 0xbff0000000000000	/* -1.0 */
+	fmv.d.x	f1, t0
+	fsqrt.d	f5, f1			/* sqrt(-1.0) -> NV (0x10), accumulated = 0x11 */
+	frflags	a0
+	li	t1, 0x11
+	bne	a0, t1, fail_fma
+	li	t0, 0x7fe0000000000000	/* ~8.98e307 */
+	fmv.d.x	f1, t0
+	fmv.d.x	f2, t0
+	fmv.d.x	f3, zero
+	fmadd.d	f5, f1, f2, f3		/* overflow -> OF|NX (0x05), accumulated = 0x15 */
+	frflags	a0
+	li	t1, 0x15
+	bne	a0, t1, fail_fma
+
 	/* ALL PASS! */
 	li	t5, 0
 	li	t6, DEV_EXIT
@@ -314,6 +514,7 @@ fail_m9:  FAIL_CODE 0x19
 fail_m10: FAIL_CODE 0x1a
 fail_r4:  FAIL_CODE 0x24
 fail_s1:  FAIL_CODE 0x01
+fail_fma: FAIL_CODE 0x30
 
 	.balign 64
 irq_handler:

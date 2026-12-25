@@ -294,7 +294,7 @@ module sukuna_stage_id #(
   wire [1:0] jump_type0 = is_jal0  ? `JUMP_JAL :
                           is_jalr0 ? `JUMP_JALR : `JUMP_NONE;
 
-  // Strict RV64G decode legality check (unknown opcodes, FMA, FSQRT -> Illegal Instruction!)
+  // Strict RV64G + Zicbom decode legality check (unknown/reserved encodings, invalid rm -> Illegal Instruction; FMA & FSQRT supported in hardware!)
   wire l0_op_ok      = (funct7_0 == 7'b0000000) || (funct7_0 == 7'b0000001) ||
                        ((funct7_0 == 7'b0100000) && ((funct3_0 == 3'b000) || (funct3_0 == 3'b101)));
   wire l0_op32_ok    = ((funct7_0 == 7'b0000000) && ((funct3_0 == 3'b000) || (funct3_0 == 3'b001) || (funct3_0 == 3'b101))) ||
