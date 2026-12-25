@@ -77,9 +77,40 @@ int main(int argc, char **argv) {
   uint32_t c0_valid = rd(0x200004);
   if (c0_valid != 2) { fprintf(stderr, "FAIL complete-enable valid complete did not re-pend: got %u\n", c0_valid); fails++; }
 
+  // Test 3: Continuous empty-claim polling (2-cycle and 4-cycle cadence, all phases)
+  // must NOT starve the PLIC tournament-tree scanner from delivering an asserted IRQ.
+  const int cadences[2] = {2, 4};
+  for (int ci = 0; ci < 2; ci++) {
+    int period = cadences[ci];
+    for (int phase = 0; phase < 6; phase++) {
+      u->rst_ni = 0; u->req_valid_i = 0; u->ext_irq_i = 0;
+      for (int i = 0; i < 4; i++) tick();
+      u->rst_ni = 1;
+      wr(0x00000C, 3);        // Source 3 priority = 3
+      wr(0x002000, 1u << 3);  // Context 0 enable src 3
+      wr(0x002080, 1u << 3);  // Context 1 enable src 3
+      wr(0x200000, 0);        // Context 0 threshold = 0
+      wr(0x201000, 0);        // Context 1 threshold = 0
+      for (int i = 0; i < phase; i++) tick();
+      // Assert IRQ while continuously polling empty CLAIM on Context 0
+      u->ext_irq_i = (1u << 3);
+      uint32_t got = 0;
+      for (int step = 0; step < 32; step++) {
+        uint32_t c = rd(0x200004);
+        if (c == 3) { got = c; break; }
+        for (int t = 1; t < period; t++) tick();
+      }
+      if (got != 3) {
+        fprintf(stderr, "FAIL empty-claim-starvation period=%d phase=%d: never claimed src 3 (meip=0x%x)\n",
+                period, phase, (unsigned)u->meip_o);
+        fails++;
+      }
+    }
+  }
+
   delete u;
   if (fails == 0) {
-    printf("tb_plic_atomic: ALL PASS (48/48 atomic claim + complete enable)\n");
+    printf("tb_plic_atomic: ALL PASS (48/48 atomic claim + complete enable + 12/12 empty-claim starvation)\n");
     return 0;
   }
   printf("tb_plic_atomic: %d FAILURES\n", fails);

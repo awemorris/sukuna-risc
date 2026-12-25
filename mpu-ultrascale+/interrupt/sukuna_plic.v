@@ -237,8 +237,9 @@ module sukuna_plic #(
   end
 
   // Decouple context_max_id clear/skip from 32:1 pending_q/claimed_q lookup (cuts 4 LUT levels @ 400 MHz):
-  // On any claim read, if claim_id_raw is 0 or stale (!pending || claimed), clearing matching context_max_id is a safe no-op/cleanup.
-  wire claim_read_req = req_valid_i && !req_write_i && (offset >= 24'h200000) && offset[2];
+  // Gate with (claim_id_raw != 5'd0) so continuous empty-claim polling cannot starve the scanner;
+  // when claim_id_raw is non-zero (valid or stale), clearing matching context_max_id is a safe cleanup.
+  wire claim_read_req = req_valid_i && !req_write_i && (offset >= 24'h200000) && offset[2] && (claim_id_raw != 5'd0);
   wire claim_fire     = claim_read_req && (claim_id_comb != 5'd0);
   wire complete_fire  = req_valid_i &&  req_write_i && (offset >= 24'h200000) && offset[2] && (req_wdata_i[4:0] != 5'd0) && complete_ctx_en;
 
