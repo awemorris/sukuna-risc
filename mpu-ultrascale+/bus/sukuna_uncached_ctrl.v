@@ -137,9 +137,10 @@ module sukuna_uncached_ctrl #(
   wire [XLEN-1:0] sel_addr     = {{(XLEN-PADDR_WIDTH){1'b0}}, sel_paddr_w, 2'b00};
   wire [XLEN-1:0] sel_ext_addr = {{(XLEN-PADDR_WIDTH){1'b0}}, sel_paddr_w, sel_byte_off};
 
-  // Address Decoding (PMA)
-  // CLINT @ 0x0200_0000, PLIC @ 0x0C00_0000
-  wire is_onchip_mmio = (sel_addr[31:24] == 8'h02) || (sel_addr[31:24] == 8'h0C);
+  // Address Decoding (PMA): Full upper-address check so >4 GiB PCIe MMIO never aliases CLINT/PLIC!
+  // CLINT @ 0x0_0200_0000, PLIC @ 0x0_0C00_0000
+  wire is_onchip_mmio = (sel_addr[XLEN-1:32] == {(XLEN-32){1'b0}}) &&
+                        ((sel_addr[31:24] == 8'h02) || (sel_addr[31:24] == 8'h0C));
 
   genvar gh;
   generate

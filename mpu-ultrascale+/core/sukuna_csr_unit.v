@@ -56,6 +56,7 @@ module sukuna_csr_unit #(
   // --------------------------------------------------------------------------
   input  wire                   exception_valid_i,
   input  wire                   exception_is_irq_i,
+  input  wire                   exception_irq_deleg_i,
   input  wire [3:0]             exception_exc_code_i,
   input  wire [5:0]             exception_cause_i,
   input  wire [XLEN-1:0]        exception_pc_i,
@@ -91,7 +92,8 @@ module sukuna_csr_unit #(
 
   // Asynchronous interrupt notification to Hazard Unit
   output wire                   interrupt_pending_o,
-  output wire [5:0]             interrupt_cause_o
+  output wire [5:0]             interrupt_cause_o,
+  output wire                   interrupt_deleg_o
 );
 
   // --------------------------------------------------------------------------
@@ -273,10 +275,10 @@ module sukuna_csr_unit #(
 
   wire is_interrupt_trap = exception_cause_i[5]; // Bit 5 denotes interrupt
 
-  // Decouple 16:1 medeleg_q MUX from irq_taken (exception_exc_code_i is FF-driven, irq_deleg_q is FF!)
+  // Decouple 16:1 medeleg_q MUX from irq_taken (exception_exc_code_i & exception_irq_deleg_i are FF-driven!)
   wire exc_deleg = medeleg_q[exception_exc_code_i];
   (* max_fanout = 16 *) wire trap_to_s = (priv_mode_o < 2'b11) &&
-                                         (exception_is_irq_i ? irq_deleg_q : exc_deleg);
+                                         (exception_is_irq_i ? exception_irq_deleg_i : exc_deleg);
   (* max_fanout = 16 *) wire trap_m_en = exception_valid_i && !trap_to_s;
   (* max_fanout = 16 *) wire trap_s_en = exception_valid_i &&  trap_to_s;
 
@@ -321,6 +323,7 @@ module sukuna_csr_unit #(
 
   assign interrupt_pending_o = interrupt_pending_q;
   assign interrupt_cause_o   = interrupt_cause_q;
+  assign interrupt_deleg_o   = irq_deleg_q;
 
   // --------------------------------------------------------------------------
   // State Machine & Register Updates
@@ -417,7 +420,12 @@ module sukuna_csr_unit #(
                                     (csr_commit_wdata_i[5:4] == 2'b10) ? 2'b00 : csr_commit_wdata_i[5:4]};
           12'h140: sscratch_q   <= csr_commit_wdata_i;
           12'h144: ssip_q       <= csr_commit_wdata_i[1];
-          12'h180: satp_o       <= csr_commit_wdata_i;
+          12'h180: begin
+            // Privileged Spec §4.1.11: unsupported satp.MODE writes are ignored (WARL: Bare=0, Sv39=8)
+            if (csr_commit_wdata_i[63:60] == 4'd0 || csr_commit_wdata_i[63:60] == 4'd8) begin
+              satp_o <= csr_commit_wdata_i;
+            end
+          end
           default: ;
         endcase
       end

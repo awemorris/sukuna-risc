@@ -109,6 +109,7 @@ module sukuna_stage_ex #(
   input  wire                   senvcfg_cbcfe_i,
   input  wire                   interrupt_pending_i,
   input  wire [5:0]             interrupt_cause_i,
+  input  wire                   interrupt_deleg_i,
 
   // Branch / Mispredict Redirection to IF1 & Hazard Unit
   output wire                   branch_mispredict_o,
@@ -181,6 +182,7 @@ module sukuna_stage_ex #(
   output wire [4:0]             ex_wb_l0_fp_fflags_o,
   output wire                   ex_wb_l0_force_irq_o,
   output wire [5:0]             ex_wb_l0_force_irq_cause_o,
+  output wire                   ex_wb_l0_force_irq_deleg_o,
   output wire                   ma_busy_o,
 
   // Output to WB Stage: Lane 1
@@ -703,8 +705,9 @@ module sukuna_stage_ex #(
   // Also wait for in-WB FP commit (is_fp_op_q && int_out_valid) before CSR reads (fresh fflags & mstatus.FS/SD),
   // and drain local L1D store buffer + L2 writes before dispatching Zicbom cbo.*!
   reg            is_fp_op_q;
+  reg            sys_csr_wen_q;
   wire sys_ma_stall      = l0_valid_i && (l0_op_is_sys || priv_has_exc) &&
-                           (ma_busy || ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid));
+                           (ma_busy || ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q);
   wire cbo_drain_stall   = is_cbo_any && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
   assign non_eu_stall    = ma_busy || sys_ma_stall || cbo_drain_stall || csr_stall;
   wire other_ex_stall    = fp_busy || non_eu_stall;
@@ -721,7 +724,6 @@ module sukuna_stage_ex #(
   reg [4:0]      sys_rd_q;
   reg            sys_exc_q;
   reg [5:0]      sys_cause_q;
-  reg            sys_csr_wen_q;
   reg            sys_csr_flushes_q;
   reg [11:0]     sys_csr_addr_q;
   reg [XLEN-1:0] sys_csr_wdata_q;
@@ -732,6 +734,7 @@ module sukuna_stage_ex #(
   reg            sys_fence_i_q;
   reg            l0_force_irq_q;
   reg [5:0]      l0_force_irq_cause_q;
+  reg            l0_force_irq_deleg_q;
   reg [XLEN-1:0] int_pc_q;
   reg [XLEN-1:0] l0_tval_q;
 
@@ -758,6 +761,7 @@ module sukuna_stage_ex #(
       is_fp_op_q           <= 1'b0;
       l0_force_irq_q       <= 1'b0;
       l0_force_irq_cause_q <= 6'd0;
+      l0_force_irq_deleg_q <= 1'b0;
       int_pc_q             <= {XLEN{1'b0}};
       l0_tval_q            <= {XLEN{1'b0}};
     end else begin
@@ -782,7 +786,10 @@ module sukuna_stage_ex #(
       sys_csr_flushes_q    <= csr_addr_flushes;
       sys_csr_wdata_q      <= csr_calc_wdata;
       l0_force_irq_cause_q <= interrupt_cause_i;
-      int_pc_q             <= l0_pc_i;
+      l0_force_irq_deleg_q <= interrupt_deleg_i;
+      if (!int_busy) begin
+        int_pc_q           <= l0_pc_i;
+      end
       l0_tval_q            <= priv_tval;
 
       if (flush_i) begin
@@ -853,6 +860,7 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_fp_fflags_o       = fp_fflags_q;
   assign ex_wb_l0_force_irq_o       = l0_force_irq_q;
   assign ex_wb_l0_force_irq_cause_o = l0_force_irq_cause_q;
+  assign ex_wb_l0_force_irq_deleg_o = l0_force_irq_deleg_q;
 
   assign ex_wb_l1_valid_o      = ma_out_valid;
   assign ex_wb_l1_pc_o         = ma_out_pc;

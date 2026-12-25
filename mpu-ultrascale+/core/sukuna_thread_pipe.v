@@ -125,6 +125,7 @@ module sukuna_thread_pipe #(
   // Trap and redirection wires
   wire            trap_valid;
   wire            trap_is_irq;
+  wire            trap_irq_deleg;
   wire [3:0]      trap_exc_code;
   wire [5:0]      trap_cause;
   wire [XLEN-1:0] trap_pc;
@@ -134,6 +135,7 @@ module sukuna_thread_pipe #(
   wire            wfi_sleep;
   wire            interrupt_pending;
   wire [5:0]      interrupt_cause;
+  wire            interrupt_deleg;
 
   // Branch & Mispredict Redirection wires from EX
   wire            branch_mispredict;
@@ -257,6 +259,7 @@ module sukuna_thread_pipe #(
   wire [4:0]      ex_wb_l0_fp_fflags;
   wire            ex_wb_l0_force_irq;
   wire [5:0]      ex_wb_l0_force_irq_cause;
+  wire            ex_wb_l0_force_irq_deleg;
   wire            ex_ma_busy;
   wire            ex_wb_l1_writes_fpr;
   wire            ex_wb_slot1_older;
@@ -563,6 +566,7 @@ module sukuna_thread_pipe #(
     .senvcfg_cbcfe_i       (senvcfg_cbcfe),
     .interrupt_pending_i   (interrupt_pending),
     .interrupt_cause_i     (interrupt_cause),
+    .interrupt_deleg_i     (interrupt_deleg),
     .branch_mispredict_o   (branch_mispredict),
     .branch_target_o       (branch_target),
     .ex_stall_o            (ex_stall),
@@ -621,6 +625,7 @@ module sukuna_thread_pipe #(
     .ex_wb_l0_fp_fflags_o  (ex_wb_l0_fp_fflags),
     .ex_wb_l0_force_irq_o  (ex_wb_l0_force_irq),
     .ex_wb_l0_force_irq_cause_o(ex_wb_l0_force_irq_cause),
+    .ex_wb_l0_force_irq_deleg_o(ex_wb_l0_force_irq_deleg),
     .ma_busy_o             (ex_ma_busy),
     .ex_wb_l1_valid_o      (ex_wb_l1_valid),
     .ex_wb_l1_pc_o         (ex_wb_l1_pc),
@@ -673,6 +678,7 @@ module sukuna_thread_pipe #(
     .l0_fp_fflags_i     (ex_wb_l0_fp_fflags),
     .l0_force_irq_i     (ex_wb_l0_force_irq),
     .l0_force_irq_cause_i(ex_wb_l0_force_irq_cause),
+    .l0_force_irq_deleg_i(ex_wb_l0_force_irq_deleg),
     .l1_valid_i         (ex_wb_l1_valid),
     .l1_pc_i            (ex_wb_l1_pc),
     .l1_rd_i            (ex_wb_l1_rd),
@@ -685,6 +691,7 @@ module sukuna_thread_pipe #(
     .ma_busy_i          (ex_ma_busy),
     .interrupt_pending_i(interrupt_pending),
     .interrupt_cause_i  (interrupt_cause),
+    .interrupt_deleg_i  (interrupt_deleg),
     .rf_wen_p0_o        (rf_wen_p0),
     .rf_waddr_p0_o      (rf_waddr_p0),
     .rf_wdata_p0_o      (rf_wdata_p0),
@@ -698,6 +705,7 @@ module sukuna_thread_pipe #(
     .retired_cnt_o      (wb_retired_cnt),
     .trap_valid_o       (trap_valid),
     .trap_is_irq_o      (trap_is_irq),
+    .trap_irq_deleg_o   (trap_irq_deleg),
     .trap_exc_code_o    (trap_exc_code),
     .trap_cause_o       (trap_cause),
     .trap_pc_o          (trap_pc),
@@ -765,6 +773,7 @@ module sukuna_thread_pipe #(
     .msip_i             (msip_i),
     .exception_valid_i  (trap_valid),
     .exception_is_irq_i (trap_is_irq),
+    .exception_irq_deleg_i(trap_irq_deleg),
     .exception_exc_code_i(trap_exc_code),
     .exception_cause_i  (trap_cause),
     .exception_pc_i     (trap_pc),
@@ -793,7 +802,8 @@ module sukuna_thread_pipe #(
     .sfence_flush_o     (sfence_flush_o),
     .wfi_sleep_o        (wfi_sleep),
     .interrupt_pending_o(interrupt_pending),
-    .interrupt_cause_o  (interrupt_cause)
+    .interrupt_cause_o  (interrupt_cause),
+    .interrupt_deleg_o  (interrupt_deleg)
   );
 
   wire _unused_tp = &{1'b0, flush_if1, 1'b0};

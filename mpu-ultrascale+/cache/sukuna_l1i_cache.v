@@ -124,6 +124,8 @@ module sukuna_l1i_cache #(
             valid_q <= {SETS{1'b0}};
           end else if (way_vld_set) begin
             valid_q[miss_idx] <= 1'b1;
+          end else if (way_tag_wen) begin
+            valid_q[miss_idx] <= 1'b0;
           end
         end
       end

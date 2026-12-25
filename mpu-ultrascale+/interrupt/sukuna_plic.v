@@ -188,13 +188,15 @@ module sukuna_plic #(
   // MMIO Address Decoding (Offset from 0x0C00_0000)
   // --------------------------------------------------------------------------
   reg [63:0] rdata_comb;
-  reg [4:0]  claim_id_comb;
+  reg [4:0]  claim_id_raw;
+  wire [4:0] claim_id_comb = (claim_id_raw != 5'd0 && pending_q[claim_id_raw] && !claimed_q[claim_id_raw]) ?
+                             claim_id_raw : 5'd0;
   integer k;
   always @(*) begin
-    rdata_comb    = 64'd0;
-    claim_id_comb = 5'd0;
+    rdata_comb   = 64'd0;
+    claim_id_raw = 5'd0;
     for (k = 0; k < NUM_CONTEXTS; k = k + 1) begin
-      if (ctx_idx == k[2:0]) claim_id_comb = context_max_id[k];
+      if (ctx_idx == k[2:0]) claim_id_raw = context_max_id[k];
     end
     if (offset < 24'h001000) begin
       // Source Priorities: 0x000000 - 0x00007C
@@ -214,8 +216,8 @@ module sukuna_plic #(
       for (k = 0; k < NUM_CONTEXTS; k = k + 1) begin
         if (ctx_idx == k[2:0]) begin
           if (offset[2]) begin
-            // Claim Read (offset + 4)
-            rdata_comb = {59'd0, context_max_id[k]};
+            // Claim Read (offset + 4): verify source is still pending & unclaimed atomically
+            rdata_comb = {59'd0, claim_id_comb};
           end else begin
             // Threshold (offset + 0)
             rdata_comb = {61'd0, threshold_out[k]};
@@ -254,12 +256,12 @@ module sukuna_plic #(
       // Advance shared tournament tree scanner across contexts
       scan_ctx_q <= (scan_ctx_q + 3'd1 >= NUM_CONTEXTS[2:0]) ? 3'd0 : (scan_ctx_q + 3'd1);
       s1_ctx_q   <= scan_ctx_q;
-      s1_skip_q  <= claim_fire && (scan_ctx_q == ctx_idx);
+      s1_skip_q  <= claim_fire;
       s1_cand_q  <= {l2_cand[7], l2_cand[6], l2_cand[5], l2_cand[4],
                      l2_cand[3], l2_cand[2], l2_cand[1], l2_cand[0]};
 
       // Commit stage-2 winner for s1_ctx_q (unless invalidated by Claim)
-      if (!s1_skip_q) begin
+      if (!s1_skip_q && !claim_fire) begin
         for (ci = 0; ci < NUM_CONTEXTS; ci = ci + 1) begin
           if (s1_ctx_q == ci[2:0]) begin
             context_max_id[ci] <= l5_winner[4:0];
@@ -272,12 +274,12 @@ module sukuna_plic #(
       resp_valid_o <= req_valid_i;
       resp_rdata_o <= offset[2] ? {rdata_comb[31:0], rdata_comb[31:0]} : rdata_comb;
 
-      // Handle Claim (clears pending, marks gateway claimed, drops context IRQ until next scan)
+      // Handle Claim (clears pending, marks gateway claimed, drops claiming & any stale context holding same ID)
       if (claim_fire) begin
         pending_q[claim_id_comb] <= 1'b0;
         claimed_q[claim_id_comb] <= 1'b1;
         for (ci = 0; ci < NUM_CONTEXTS; ci = ci + 1) begin
-          if (ctx_idx == ci[2:0]) begin
+          if ((ctx_idx == ci[2:0]) || (context_max_id[ci] == claim_id_comb)) begin
             context_max_id[ci] <= 5'd0;
             context_irq_q[ci]  <= 1'b0;
           end

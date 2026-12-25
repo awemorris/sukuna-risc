@@ -37,6 +37,7 @@ module sukuna_stage_wb #(
   input  wire [4:0]       l0_fp_fflags_i,
   input  wire             l0_force_irq_i,
   input  wire [5:0]       l0_force_irq_cause_i,
+  input  wire             l0_force_irq_deleg_i,
 
   // Lane 1 Result from EX (younger)
   input  wire             l1_valid_i,
@@ -53,6 +54,7 @@ module sukuna_stage_wb #(
   input  wire             ma_busy_i,
   input  wire             interrupt_pending_i,
   input  wire [5:0]       interrupt_cause_i,
+  input  wire             interrupt_deleg_i,
 
   // RegFile Write Ports (2W)
   output wire             rf_wen_p0_o,
@@ -73,6 +75,7 @@ module sukuna_stage_wb #(
   // Precise Exception Trap output to CSR Unit
   output wire             trap_valid_o,
   output wire             trap_is_irq_o,
+  output wire             trap_irq_deleg_o,
   output wire [3:0]       trap_exc_code_o,
   output wire [5:0]       trap_cause_o,
   output wire [XLEN-1:0]  trap_pc_o,
@@ -148,9 +151,10 @@ module sukuna_stage_wb #(
   // Trap / Flush PC generation (decouple exc_code from irq_taken so medeleg_q 16:1 MUX runs in parallel!)
   wire [5:0] exc_cause_only = older_has_trap ? (older_is_l1 ? l1_cause_i : l0_cause_i) :
                                                (older_is_l1 ? l0_cause_i : l1_cause_i);
-  assign trap_valid_o    = lane0_has_trap || lane1_has_trap || irq_taken;
-  assign trap_is_irq_o   = irq_taken;
-  assign trap_exc_code_o = exc_cause_only[3:0];
+  assign trap_valid_o     = lane0_has_trap || lane1_has_trap || irq_taken;
+  assign trap_is_irq_o    = irq_taken;
+  assign trap_irq_deleg_o = l0_force_irq_i ? l0_force_irq_deleg_i : interrupt_deleg_i;
+  assign trap_exc_code_o  = exc_cause_only[3:0];
   assign trap_cause_o    = l0_force_irq_i ? l0_force_irq_cause_i :
                            irq_taken      ? interrupt_cause_i :
                                             exc_cause_only;

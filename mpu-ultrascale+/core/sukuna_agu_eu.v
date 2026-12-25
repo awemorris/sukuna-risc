@@ -15,9 +15,11 @@
 `include "sukuna_defines.vh"
 
 module sukuna_agu_eu #(
-  parameter XLEN        = `XLEN,
-  parameter VADDR_WIDTH = `VADDR_WIDTH,
-  parameter PADDR_WIDTH = `PADDR_WIDTH
+  parameter XLEN                   = `XLEN,
+  parameter VADDR_WIDTH            = `VADDR_WIDTH,
+  parameter PADDR_WIDTH            = `PADDR_WIDTH,
+  parameter [PADDR_WIDTH-1:0] DDR_BASE = `SUKUNA_DDR_BASE,
+  parameter [PADDR_WIDTH-1:0] DDR_END  = `SUKUNA_DDR_END
 )(
   input  wire                   clk_i,
   input  wire                   rst_ni,
@@ -255,8 +257,9 @@ module sukuna_agu_eu #(
   wire snoop_s1_hit  = snoop_inv_valid_i && (snoop_inv_paddr_w_i[11:6] == s1_vaddr_w_q[11:6]);
   wire sc_match      = res_valid_q && !snoop_res_hit && (res_paddr_w_q == store_paddr_w_q);
 
-  // Physical Memory Attribute (PMA): RAM is >= 0x8000_0000; Devices / MMIO are < 0x8000_0000
-  wire is_uncached = !dtlb_paddr_w_i[31];
+  // Physical Memory Attribute (PMA): Full PA check against cacheable DDR window [DDR_BASE, DDR_END)
+  wire [PADDR_WIDTH-1:0] dtlb_paddr_full = {dtlb_paddr_w_i, 2'b00};
+  wire is_uncached = (dtlb_paddr_full < DDR_BASE) || (dtlb_paddr_full >= DDR_END);
 
   // L1D Request Driving (driven during MA1, SC check, or AMO STORE)
   wire is_amo_or_sc_req      = (agu_state_q == S_AGU_STORE) || (agu_state_q == S_AGU_SC);
@@ -524,10 +527,11 @@ module sukuna_agu_eu #(
   wire [XLEN-1:0] s1_vaddr_full = {s1_vaddr_w_q, s1_addr_lsb_q[1:0]};
 
   // Zicbom Stage-1 capture & registered PA window check (0 DTLB PA bits on buf_* or cbo_active!)
-  // Cacheable DDR window: 0x8000_0000 <= PA < 0xC000_0000
+  // Cacheable DDR window: [DDR_BASE, DDR_END)
   wire s1_cbo_ready    = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q &&
                          s1_valid_q && s1_is_cbo_q && dtlb_hit_i && !dtlb_fault_i;
-  wire cbo_line_is_ddr = (cbo_line_q[PADDR_WIDTH-1:30] == {{(PADDR_WIDTH-32){1'b0}}, 2'b10});
+  wire [PADDR_WIDTH-1:0] cbo_line_paddr = {cbo_line_q, 6'b000000};
+  wire cbo_line_is_ddr = (cbo_line_paddr >= DDR_BASE) && (cbo_line_paddr < DDR_END);
   wire cbo_noop_done   = cbo_active_q && cbo_check_q && !cbo_line_is_ddr;
   wire cbo_done        = cbo_noop_done || (cbo_active_q && !cbo_check_q && cbo_resp_valid_i);
 

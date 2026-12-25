@@ -15,6 +15,14 @@
 `define PADDR_WIDTH       40
 `endif
 
+// Physical Memory Map: Cacheable DDR4 UMA window (0x0_8000_0000 .. 0x0_BFFF_FFFF)
+`ifndef SUKUNA_DDR_BASE
+`define SUKUNA_DDR_BASE   40'h00_8000_0000
+`endif
+`ifndef SUKUNA_DDR_END
+`define SUKUNA_DDR_END    40'h00_C000_0000
+`endif
+
 `ifndef NUM_HARTS
 `define NUM_HARTS         2
 `endif
