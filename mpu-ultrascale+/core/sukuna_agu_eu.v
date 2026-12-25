@@ -308,7 +308,7 @@ module sukuna_agu_eu #(
 
   // Dedicated Uncached Request Driving (driven cleanly from MA2 registers)
   assign uncached_req_valid_o   = s2_valid_q && s2_is_uncached_q && !s2_uncached_req_sent_q;
-  assign uncached_req_write_o   = s2_op_q[3];
+  assign uncached_req_write_o   = s2_op_q[3] && !s2_is_alu_amo_q;
   assign uncached_req_op_o      = s2_op_q[3:0];
   assign uncached_req_byte_en_o = s2_byte_en_q;
   assign uncached_req_paddr_w_o = s2_paddr_w_q;
@@ -585,24 +585,26 @@ module sukuna_agu_eu #(
     (agu_state_q == S_AGU_SC) ? ((sc_match && !l1d_req_ready_i) ? res_keep : 1'b0) :
     res_keep;
 
+  wire s2_resp_err = s2_is_uncached_q ? uncached_resp_err_i : l1d_resp_err_i;
+
   wire buf_val_if_l1d_resp = s1_has_exc || cbo_done || (
     (agu_state_q == S_AGU_IDLE) ?
-    (s2_valid_q && (!s2_is_alu_amo_q || l1d_resp_err_i) && (!s2_is_uncached_q || uncached_resp_valid_i)) :
+    (s2_valid_q && (!s2_is_alu_amo_q || s2_resp_err) && (!s2_is_uncached_q || uncached_resp_valid_i)) :
     (agu_state_q == S_AGU_SC) ? !sc_match : (agu_state_q == S_AGU_STORE));
   wire buf_val_if_no_l1d_resp = s1_has_exc || cbo_done || (
     (agu_state_q == S_AGU_IDLE) ?
-    (s2_valid_q && !s2_is_alu_amo_q && s2_is_uncached_q && uncached_resp_valid_i) :
+    (s2_valid_q && (!s2_is_alu_amo_q || uncached_resp_err_i) && s2_is_uncached_q && uncached_resp_valid_i) :
     (agu_state_q == S_AGU_SC) ? !sc_match : 1'b0);
 
   wire fpr_wb_en = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_writes_fpr_q;
 
   wire [1:0] state_idle_no_s2 = (s1_valid_q && s1_is_sc && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i) ? S_AGU_SC : S_AGU_IDLE;
   wire [1:0] state_if_l1d_resp = (agu_state_q == S_AGU_IDLE) ?
-    (s2_valid_q ? ((s2_is_alu_amo_q && !l1d_resp_err_i && (!s2_is_uncached_q || uncached_resp_valid_i)) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
+    (s2_valid_q ? ((s2_is_alu_amo_q && !s2_resp_err && (!s2_is_uncached_q || uncached_resp_valid_i)) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
     (agu_state_q == S_AGU_SC) ? (!sc_match ? S_AGU_IDLE : (l1d_req_ready_i ? S_AGU_STORE : S_AGU_SC)) :
     (agu_state_q == S_AGU_ALU) ? S_AGU_STORE : S_AGU_IDLE;
   wire [1:0] state_if_no_l1d_resp = (agu_state_q == S_AGU_IDLE) ?
-    (s2_valid_q ? ((s2_is_alu_amo_q && s2_is_uncached_q && uncached_resp_valid_i) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
+    (s2_valid_q ? ((s2_is_alu_amo_q && !uncached_resp_err_i && s2_is_uncached_q && uncached_resp_valid_i) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
     (agu_state_q == S_AGU_SC) ? (!sc_match ? S_AGU_IDLE : (l1d_req_ready_i ? S_AGU_STORE : S_AGU_SC)) :
     (agu_state_q == S_AGU_ALU) ? S_AGU_STORE : S_AGU_STORE;
 
