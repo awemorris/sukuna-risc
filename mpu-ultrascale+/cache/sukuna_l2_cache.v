@@ -36,6 +36,7 @@ module sukuna_l2_cache #(
   output reg                        resp_valid_o,
   output reg  [3:0]                 resp_source_o,
   output reg  [CACHE_LINE_BITS-1:0] resp_rdata_o,
+  output reg                        resp_err_o,
 
   // Inclusive L2 Eviction Back-Invalidation Port
   output reg                        back_inv_valid_o,
@@ -49,7 +50,8 @@ module sukuna_l2_cache #(
   output reg  [CACHE_LINE_BITS-1:0] mem_req_wdata_o,
   input  wire                       mem_req_ready_i,
   input  wire                       mem_resp_valid_i,
-  input  wire [CACHE_LINE_BITS-1:0] mem_resp_rdata_i
+  input  wire [CACHE_LINE_BITS-1:0] mem_resp_rdata_i,
+  input  wire                       mem_resp_err_i
 );
 
   // --------------------------------------------------------------------------
@@ -122,7 +124,7 @@ module sukuna_l2_cache #(
       subline_strb64[req_dw_q*8 +: 8] = req_be_q;
   end
 
-  wire is_refill_wr  = (state_q == S_REFILL) && mem_resp_valid_i;
+  wire is_refill_wr  = (state_q == S_REFILL) && mem_resp_valid_i && !mem_resp_err_i;
   wire is_hit_wr     = (state_q == S_ACTION) && !is_cbo && req_write_q && hit;
   wire is_cbo_tag_wr = (state_q == S_ACTION) && is_cbo && hit &&
                        ((req_cbo_op_q != `CBO_CLEAN) || hit_dirty_q);
@@ -242,6 +244,7 @@ module sukuna_l2_cache #(
       resp_valid_o       <= 1'b0;
       resp_source_o      <= 4'd0;
       resp_rdata_o       <= {CACHE_LINE_BITS{1'b0}};
+      resp_err_o         <= 1'b0;
       back_inv_valid_o   <= 1'b0;
       back_inv_paddr_w_o <= {(PADDR_WIDTH-2){1'b0}};
       mem_req_valid_o    <= 1'b0;
@@ -250,6 +253,7 @@ module sukuna_l2_cache #(
       mem_req_wdata_o    <= {CACHE_LINE_BITS{1'b0}};
     end else begin
       resp_valid_o     <= 1'b0;
+      resp_err_o       <= 1'b0;
       back_inv_valid_o <= 1'b0;
 
       case (state_q)
@@ -390,11 +394,14 @@ module sukuna_l2_cache #(
           end
           if (mem_resp_valid_i) begin
             mem_req_valid_o <= 1'b0;
-            victim_ptr_q    <= victim_ptr_next;
+            if (!mem_resp_err_i) begin
+              victim_ptr_q  <= victim_ptr_next;
+            end
             if (!req_write_q) begin
               resp_valid_o  <= 1'b1;
               resp_source_o <= req_src_q;
               resp_rdata_o  <= mem_resp_rdata_i;
+              resp_err_o    <= mem_resp_err_i;
             end
             state_q <= S_IDLE;
           end

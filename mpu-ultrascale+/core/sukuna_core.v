@@ -40,6 +40,7 @@ module sukuna_core #(
   input  wire                                 l2_resp_valid_i,
   input  wire [3:0]                           l2_resp_source_i,
   input  wire [CACHE_LINE_BITS-1:0]           l2_resp_rdata_i,
+  input  wire                                 l2_resp_err_i,
   input  wire                                 l2_back_inv_valid_i,
   input  wire [PADDR_WIDTH-1:2]               l2_back_inv_paddr_w_i,
   input  wire                                 l2_write_pending_i,
@@ -100,6 +101,7 @@ module sukuna_core #(
   wire [NUM_HARTS-1:0]                 l1d_req_ready;
   wire [NUM_HARTS-1:0]                 l1d_resp_valid;
   wire [NUM_HARTS*XLEN-1:0]            l1d_rdata;
+  wire [NUM_HARTS-1:0]                 l1d_resp_err;
   wire [NUM_HARTS-1:0]                 l1d_miss_stall;
   wire [NUM_HARTS-1:0]                 l1d_sbuf_empty;
   wire [NUM_HARTS-1:0]                 snoop_inv_valid;
@@ -318,6 +320,7 @@ module sukuna_core #(
         .l1d_req_ready_i       (l1d_req_ready[h]),
         .l1d_resp_valid_i      (l1d_resp_valid[h]),
         .l1d_rdata_i           (l1d_rdata[h*XLEN +: XLEN]),
+        .l1d_resp_err_i        (l1d_resp_err[h]),
         .l1d_miss_stall_i      (l1d_miss_stall[h]),
         .l1d_sbuf_empty_i      (l1d_sbuf_all_empty_q[h]),
         .snoop_inv_valid_i     (snoop_inv_valid[h]),
@@ -422,6 +425,7 @@ module sukuna_core #(
     .mem_req_ready_o      (l1d_req_ready),
     .mem_resp_valid_o     (l1d_resp_valid),
     .mem_rdata_o          (l1d_rdata),
+    .mem_resp_err_o       (l1d_resp_err),
     .mem_miss_stall_o     (l1d_miss_stall),
     .l1d_sbuf_empty_o     (l1d_sbuf_empty),
     .snoop_inv_valid_o    (snoop_inv_valid),
@@ -446,6 +450,7 @@ module sukuna_core #(
     .l2_resp_valid_i      (l2_resp_valid_i),
     .l2_resp_source_i     (l2_resp_source_i),
     .l2_resp_rdata_i      (l2_resp_rdata_i),
+    .l2_resp_err_i        (l2_resp_err_i),
     .l2_back_inv_valid_i  (l2_back_inv_valid_i),
     .l2_back_inv_paddr_w_i(l2_back_inv_paddr_w_i),
     .fence_i_flush_i      (fence_i_flush)

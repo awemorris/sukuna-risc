@@ -89,7 +89,8 @@ module sukuna_ptw #(
   wire        pte_x = pte[3];
   wire        is_leaf = (pte_r | pte_x); // In RISC-V, Leaf PTE has R=1 or X=1
   wire        is_invalid_perm   = (pte_w && !pte_r); // Reserved combination (W=1, R=0)
-  wire        pte_resv_nz       = (pte[63:54] != 10'd0); // Sv39 reserved bits must be 0
+  wire        pte_resv_nz       = (pte[63:54] != 10'd0) || (pte[53:PADDR_WIDTH-2] != {(56-PADDR_WIDTH){1'b0}}); // Sv39 reserved & unsupported upper PPN bits (r-5)
+  wire        satp_ppn_oob      = (satp_ppn[43:PADDR_WIDTH-12] != {(56-PADDR_WIDTH){1'b0}});
   wire        nonleaf_bad_flags = pte[7] || pte[6] || pte[4]; // Non-leaf PTE must have D=A=U=0
 
   always @(posedge clk_i or negedge rst_ni) begin
@@ -124,8 +125,8 @@ module sukuna_ptw #(
               resp_perm_o    <= 7'b1101111; // D,A,U,X,W,R all allowed
               resp_fault_o   <= 1'b0;
               state_q        <= S_IDLE;
-            end else if (!canonical_ok) begin
-              // Canonical address fault
+            end else if (!canonical_ok || satp_ppn_oob) begin
+              // Canonical address or out-of-range satp.PPN fault
               resp_valid_o   <= 1'b1;
               resp_hart_id_o <= req_hart_id_i;
               resp_paddr_o   <= {PADDR_WIDTH{1'b0}};

@@ -68,6 +68,7 @@ module sukuna_thread_pipe #(
   input  wire                       l1d_req_ready_i,
   input  wire                       l1d_resp_valid_i,
   input  wire [XLEN-1:0]            l1d_rdata_i,
+  input  wire                       l1d_resp_err_i,
   input  wire                       l1d_miss_stall_i,
   input  wire                       l1d_sbuf_empty_i,
   input  wire                       snoop_inv_valid_i,
@@ -229,6 +230,7 @@ module sukuna_thread_pipe #(
   wire [1:0]      mstatus_mpp;
   wire [1:0]      mstatus_fs;
   wire            mstatus_tvm;
+  wire            mstatus_tsr;
   wire            mip_seip_sw;
   wire [2:0]      fcsr_frm;
   wire [1:0]      menvcfg_cbie;
@@ -558,6 +560,7 @@ module sukuna_thread_pipe #(
     .priv_mode_i           (priv_mode),
     .mstatus_fs_i          (mstatus_fs),
     .mstatus_tvm_i         (mstatus_tvm),
+    .mstatus_tsr_i         (mstatus_tsr),
     .mip_seip_sw_i         (mip_seip_sw),
     .fcsr_frm_i            (fcsr_frm),
     .menvcfg_cbie_i        (menvcfg_cbie),
@@ -585,6 +588,7 @@ module sukuna_thread_pipe #(
     .l1d_req_ready_i       (l1d_req_ready_i),
     .l1d_resp_valid_i      (l1d_resp_valid_i),
     .l1d_rdata_i           (l1d_rdata_i),
+    .l1d_resp_err_i        (l1d_resp_err_i),
     .l1d_miss_stall_i      (l1d_miss_stall_i),
     .l1d_sbuf_empty_i      (l1d_sbuf_empty_i),
     .snoop_inv_valid_i     (snoop_inv_valid_i),
@@ -793,6 +797,7 @@ module sukuna_thread_pipe #(
     .mstatus_mxr_o      (mstatus_mxr_o),
     .mstatus_fs_o       (mstatus_fs),
     .mstatus_tvm_o      (mstatus_tvm),
+    .mstatus_tsr_o      (mstatus_tsr),
     .mip_seip_sw_o      (mip_seip_sw),
     .fcsr_frm_o         (fcsr_frm),
     .menvcfg_cbie_o     (menvcfg_cbie),

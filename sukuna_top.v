@@ -128,6 +128,7 @@ module sukuna_top #(
   wire                       l2_resp_valid;
   wire [3:0]                 l2_resp_source;
   wire [CACHE_LINE_BITS-1:0] l2_resp_rdata;
+  wire                       l2_resp_err;
   wire                       l2_back_inv_valid;
   wire [PADDR_WIDTH-1:2]     l2_back_inv_paddr_w;
   wire                       l2_cache_write_pending;
@@ -140,6 +141,7 @@ module sukuna_top #(
   wire                       mem_req_ready;
   wire                       mem_resp_valid;
   wire [CACHE_LINE_BITS-1:0] mem_resp_rdata;
+  wire                       mem_resp_err;
 
   wire l2_write_pending = (l2_req_valid && (l2_req_write || (l2_req_cbo_op != `CBO_NONE))) || l2_cache_write_pending;
 
@@ -271,6 +273,7 @@ module sukuna_top #(
     .l2_resp_valid_i (l2_resp_valid),
     .l2_resp_source_i(l2_resp_source),
     .l2_resp_rdata_i (l2_resp_rdata),
+    .l2_resp_err_i   (l2_resp_err),
     .l2_back_inv_valid_i  (l2_back_inv_valid),
     .l2_back_inv_paddr_w_i(l2_back_inv_paddr_w),
     .l2_write_pending_i   (l2_write_pending),
@@ -306,6 +309,7 @@ module sukuna_top #(
     .resp_valid_o    (l2_resp_valid),
     .resp_source_o   (l2_resp_source),
     .resp_rdata_o    (l2_resp_rdata),
+    .resp_err_o      (l2_resp_err),
     .back_inv_valid_o  (l2_back_inv_valid),
     .back_inv_paddr_w_o(l2_back_inv_paddr_w),
     .write_pending_o   (l2_cache_write_pending),
@@ -315,7 +319,8 @@ module sukuna_top #(
     .mem_req_wdata_o (mem_req_wdata),
     .mem_req_ready_i (mem_req_ready),
     .mem_resp_valid_i(mem_resp_valid),
-    .mem_resp_rdata_i(mem_resp_rdata)
+    .mem_resp_rdata_i(mem_resp_rdata),
+    .mem_resp_err_i  (mem_resp_err)
   );
 
   // --------------------------------------------------------------------------
@@ -337,6 +342,7 @@ module sukuna_top #(
     .mem_req_ready_o (mem_req_ready),
     .mem_resp_valid_o(mem_resp_valid),
     .mem_resp_rdata_o(mem_resp_rdata),
+    .mem_resp_err_o  (mem_resp_err),
     .mmio_req_valid_i(ext_mmio_req_valid),
     .mmio_req_write_i(ext_mmio_req_write),
     .mmio_req_addr_i (ext_mmio_req_addr[AXI_ADDR_WIDTH-1:0]),

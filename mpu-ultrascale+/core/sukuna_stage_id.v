@@ -267,14 +267,18 @@ module sukuna_stage_id #(
                        (funct3_0[1:0] == 2'b10) ? `SYS_CSRRS :
                        (funct3_0[1:0] == 2'b11) ? `SYS_CSRRC : `SYS_NONE;
 
+  // m-7: SYSTEM funct3==000 instructions require rd==0 (and rs1==0 for ecall/ebreak/mret/sret/wfi)
+  wire sys_rd_z     = (if2_inst0_i[11:7] == 5'd0);
+  wire sys_rd_rs1_z = sys_rd_z && (if2_inst0_i[19:15] == 5'd0);
+
   wire [2:0] priv_op0 = (is_fence0 && funct3_0 == 3'b001) ? `PRIV_FENCE_I :
                         (!is_sys0 || funct3_0 != 3'b000)  ? `PRIV_NONE :
-                        (funct12_0 == 12'h000) ? `PRIV_ECALL :
-                        (funct12_0 == 12'h001) ? `PRIV_EBREAK :
-                        (funct12_0 == 12'h302) ? `PRIV_MRET :
-                        (funct12_0 == 12'h102) ? `PRIV_SRET :
-                        (funct12_0 == 12'h105) ? `PRIV_WFI :
-                        (funct12_0[11:5] == 7'b0001001) ? `PRIV_SFENCE_VMA : `PRIV_NONE;
+                        (sys_rd_rs1_z && funct12_0 == 12'h000) ? `PRIV_ECALL :
+                        (sys_rd_rs1_z && funct12_0 == 12'h001) ? `PRIV_EBREAK :
+                        (sys_rd_rs1_z && funct12_0 == 12'h302) ? `PRIV_MRET :
+                        (sys_rd_rs1_z && funct12_0 == 12'h102) ? `PRIV_SRET :
+                        (sys_rd_rs1_z && funct12_0 == 12'h105) ? `PRIV_WFI :
+                        (sys_rd_z && funct12_0[11:5] == 7'b0001001) ? `PRIV_SFENCE_VMA : `PRIV_NONE;
 
   // Branch & Jump Type Decoding
   wire [2:0] br_type0 = (!is_branch0) ? `BR_NONE :
@@ -328,14 +332,14 @@ module sukuna_stage_id #(
                        ((l0_fp5 == 5'b00010) && l0_rm_ok) || // FMUL
                        ((l0_fp5 == 5'b00011) && l0_rm_ok) || // FDIV
                        ((l0_fp5 == 5'b01011) && (if2_inst0_i[24:20] == 5'd0) && l0_rm_ok) || // FSQRT
-                       (l0_fp5 == 5'b00100) || // FSGNJ/N/X
-                       (l0_fp5 == 5'b00101) || // FMIN/FMAX
+                       ((l0_fp5 == 5'b00100) && (funct3_0 <= 3'b010)) || // FSGNJ/N/X
+                       ((l0_fp5 == 5'b00101) && (funct3_0 <= 3'b001)) || // FMIN/FMAX
                        ((l0_fp5 == 5'b01000) && l0_rm_ok) || // FCVT.S.D / FCVT.D.S
-                       (l0_fp5 == 5'b10100) || // FEQ/FLT/FLE
+                       ((l0_fp5 == 5'b10100) && (funct3_0 <= 3'b010)) || // FEQ/FLT/FLE
                        ((l0_fp5 == 5'b11000) && l0_rm_ok) || // FCVT.W/WU/L/LU.S/D
                        ((l0_fp5 == 5'b11010) && l0_rm_ok) || // FCVT.S/D.W/WU/L/LU
-                       (l0_fp5 == 5'b11100) || // FMV.X.W/D, FCLASS
-                       (l0_fp5 == 5'b11110));  // FMV.W/D.X
+                       ((l0_fp5 == 5'b11100) && (funct3_0 <= 3'b001) && (if2_inst0_i[24:20] == 5'd0)) || // FMV.X.W/D, FCLASS
+                       ((l0_fp5 == 5'b11110) && (funct3_0 == 3'b000) && (if2_inst0_i[24:20] == 5'd0)));  // FMV.W/D.X
 
   wire l0_legal_op   = (is_op0 && l0_op_ok) || (is_op32_0 && l0_op32_ok) ||
                        (is_op_imm0 && l0_opimm_ok) || (is_opi32_0 && l0_opi32_ok) ||

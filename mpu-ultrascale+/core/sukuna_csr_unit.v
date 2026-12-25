@@ -81,6 +81,7 @@ module sukuna_csr_unit #(
   output wire                   mstatus_mxr_o,
   output wire [1:0]             mstatus_fs_o,
   output wire                   mstatus_tvm_o,
+  output wire                   mstatus_tsr_o,
   output wire                   mip_seip_sw_o,
   output wire [2:0]             fcsr_frm_o,
   output wire [1:0]             menvcfg_cbie_o,
@@ -143,6 +144,7 @@ module sukuna_csr_unit #(
   assign mstatus_mxr_o   = mstatus_q[19];
   assign mstatus_fs_o    = mstatus_q[14:13];
   assign mstatus_tvm_o   = mstatus_q[20];
+  assign mstatus_tsr_o   = mstatus_q[22];
   assign mip_seip_sw_o   = seip_sw_q;
   assign fcsr_frm_o      = fcsr_q[7:5];
   assign menvcfg_cbcfe_o = menvcfg_q[2];
@@ -286,11 +288,12 @@ module sukuna_csr_unit #(
                           sfence_valid_i    || fence_i_valid_i || (csr_commit_wen_i && csr_commit_flushes_i);
   assign sfence_flush_o = sfence_valid_i;
 
+  // Full-width vectored trap PC addition (m-6: no carry truncation at bit 6)
   wire [XLEN-1:0] s_trap_pc = (stvec_q[1:0] == 2'b01 && is_interrupt_trap) ?
-                              {stvec_q[XLEN-1:7], stvec_q[6:2] + exception_cause_i[4:0], 2'b00} :
+                              ({stvec_q[XLEN-1:2], 2'b00} + {{(XLEN-7){1'b0}}, exception_cause_i[4:0], 2'b00}) :
                               {stvec_q[XLEN-1:2], 2'b00};
   wire [XLEN-1:0] m_trap_pc = (mtvec_q[1:0] == 2'b01 && is_interrupt_trap) ?
-                              {mtvec_q[XLEN-1:7], mtvec_q[6:2] + exception_cause_i[4:0], 2'b00} :
+                              ({mtvec_q[XLEN-1:2], 2'b00} + {{(XLEN-7){1'b0}}, exception_cause_i[4:0], 2'b00}) :
                               {mtvec_q[XLEN-1:2], 2'b00};
 
   assign trap_target_pc_o = exception_valid_i ? (trap_to_s ? s_trap_pc : m_trap_pc) :
@@ -311,10 +314,14 @@ module sukuna_csr_unit #(
   wire has_s_interrupt = s_int_enable && (|s_pending_masked);
 
   wire       interrupt_pending_d = (has_m_interrupt || has_s_interrupt) && !wfi_sleep_o;
+  // Privileged §3.1.9 priority: MEI > MSI > MTI > SEI > SSI > STI (including non-delegated S IRQs to M!)
   wire [5:0] interrupt_cause_d   = has_m_interrupt ?
     (m_pending_masked[11] ? {1'b1, 5'd11} : // MEIP
      m_pending_masked[3]  ? {1'b1, 5'd3}  : // MSIP
      m_pending_masked[7]  ? {1'b1, 5'd7}  : // MTIP
+     m_pending_masked[9]  ? {1'b1, 5'd9}  : // SEIP (non-delegated -> M)
+     m_pending_masked[1]  ? {1'b1, 5'd1}  : // SSIP (non-delegated -> M)
+     m_pending_masked[5]  ? {1'b1, 5'd5}  : // STIP (non-delegated -> M)
      {1'b1, 5'd0}) :
     (s_pending_masked[9]  ? {1'b1, 5'd9}  : // SEIP
      s_pending_masked[1]  ? {1'b1, 5'd1}  : // SSIP
@@ -396,10 +403,11 @@ module sukuna_csr_unit #(
           12'h001: fcsr_q[4:0]  <= csr_commit_wdata_i[4:0];
           12'h002: fcsr_q[7:5]  <= csr_commit_wdata_i[2:0];
           12'h003: fcsr_q[7:0]  <= csr_commit_wdata_i[7:0];
-          12'h302: medeleg_q    <= csr_commit_wdata_i[15:0];
-          12'h303: mideleg_q    <= csr_commit_wdata_i[15:0];
-          12'h304: mie_q        <= csr_commit_wdata_i[11:0];
-          12'h305: mtvec_q      <= {csr_commit_wdata_i[XLEN-1:2], csr_commit_wdata_i[1:0]};
+          // m-8 & r-6: WARL masks for medeleg (no bit 11/10/14), mideleg (only S bits 1/5/9), mie (1/3/5/7/9/11), mtvec/stvec (MODE 0/1)
+          12'h302: medeleg_q    <= csr_commit_wdata_i[15:0] & 16'hB3FF;
+          12'h303: mideleg_q    <= csr_commit_wdata_i[15:0] & 16'h0222;
+          12'h304: mie_q        <= csr_commit_wdata_i[11:0] & 12'hAAA;
+          12'h305: mtvec_q      <= {csr_commit_wdata_i[XLEN-1:2], 1'b0, (csr_commit_wdata_i[1] ? 1'b0 : csr_commit_wdata_i[0])};
           12'h306: mcounteren_q <= csr_commit_wdata_i[31:0];
           // Zicbom menvcfg (0x30A): CBCFE[6] + CBIE[5:4] (WARL: reserved 2'b10 maps to 2'b00)
           12'h30A: menvcfg_q    <= {csr_commit_wdata_i[6],
@@ -412,14 +420,15 @@ module sukuna_csr_unit #(
           end
           12'hB00: mcycle_q     <= csr_commit_wdata_i;
           12'hB02: minstret_q   <= csr_commit_wdata_i;
-          12'h104: mie_q        <= (mie_q & ~mideleg_q[11:0]) | (csr_commit_wdata_i[11:0] & mideleg_q[11:0]);
-          12'h105: stvec_q      <= {csr_commit_wdata_i[XLEN-1:2], csr_commit_wdata_i[1:0]};
+          12'h104: mie_q        <= (mie_q & ~mideleg_q[11:0]) | (csr_commit_wdata_i[11:0] & mideleg_q[11:0] & 12'hAAA);
+          12'h105: stvec_q      <= {csr_commit_wdata_i[XLEN-1:2], 1'b0, (csr_commit_wdata_i[1] ? 1'b0 : csr_commit_wdata_i[0])};
           12'h106: scounteren_q <= csr_commit_wdata_i[31:0];
           // Zicbom senvcfg (0x10A): CBCFE[6] + CBIE[5:4] (WARL: reserved 2'b10 maps to 2'b00)
           12'h10A: senvcfg_q    <= {csr_commit_wdata_i[6],
                                     (csr_commit_wdata_i[5:4] == 2'b10) ? 2'b00 : csr_commit_wdata_i[5:4]};
           12'h140: sscratch_q   <= csr_commit_wdata_i;
-          12'h144: ssip_q       <= csr_commit_wdata_i[1];
+          // m-5: sip.SSIP write only effective when mideleg[1]==1 (Priv §4.1.3)
+          12'h144: if (mideleg_q[1]) ssip_q <= csr_commit_wdata_i[1];
           12'h180: begin
             // Privileged Spec §4.1.11: unsupported satp.MODE writes are ignored (WARL: Bare=0, Sv39=8)
             if (csr_commit_wdata_i[63:60] == 4'd0 || csr_commit_wdata_i[63:60] == 4'd8) begin
@@ -437,7 +446,7 @@ module sukuna_csr_unit #(
         stval_q  <= exception_tval_i;
       end else if (!exception_valid_i && csr_commit_wen_i) begin
         case (csr_commit_addr_i)
-          12'h141: sepc_q   <= {csr_commit_wdata_i[XLEN-1:1], 1'b0};
+          12'h141: sepc_q   <= {csr_commit_wdata_i[XLEN-1:2], 2'b00};
           12'h142: scause_q <= csr_commit_wdata_i;
           12'h143: stval_q  <= csr_commit_wdata_i;
           default: ;
@@ -450,7 +459,7 @@ module sukuna_csr_unit #(
         mtval_q  <= exception_tval_i;
       end else if (!exception_valid_i && csr_commit_wen_i) begin
         case (csr_commit_addr_i)
-          12'h341: mepc_q   <= {csr_commit_wdata_i[XLEN-1:1], 1'b0};
+          12'h341: mepc_q   <= {csr_commit_wdata_i[XLEN-1:2], 2'b00};
           12'h342: mcause_q <= csr_commit_wdata_i;
           12'h343: mtval_q  <= csr_commit_wdata_i;
           default: ;
@@ -486,7 +495,7 @@ module sukuna_csr_unit #(
         if (mstatus_q[12:11] != 2'b11) begin
           mstatus_q[17]  <= 1'b0;             // RISC-V Spec §3.1.6.3: clear MPRV when returning to < M
         end
-      end else if (sret_valid_i && (priv_mode_o >= 2'b01) && !mstatus_q[22]) begin // TSR check
+      end else if (sret_valid_i && (priv_mode_o >= 2'b01)) begin // TSR enforced as illegal inst in EX for S-mode only (m-2)
         priv_mode_o      <= {1'b0, mstatus_q[8]}; // Restore priv from SPP
         mstatus_q[1]     <= mstatus_q[5];         // SIE <= SPIE
         mstatus_q[5]     <= 1'b1;                 // SPIE <= 1
@@ -494,13 +503,15 @@ module sukuna_csr_unit #(
         mstatus_q[17]    <= 1'b0;                 // Clear MPRV when returning to S/U
       end else if (csr_commit_wen_i) begin
         case (csr_commit_addr_i)
-          12'h300: begin // mstatus (Bug E + Blocker B: SIE[1], SPIE[5], MPRV[17] all writable!)
+          12'h300: begin // mstatus (Bug E + Blocker B + m-3 WARL MPP!=2'b10)
             mstatus_q[1]     <= csr_commit_wdata_i[1];     // SIE
             mstatus_q[3]     <= csr_commit_wdata_i[3];     // MIE
             mstatus_q[5]     <= csr_commit_wdata_i[5];     // SPIE
             mstatus_q[7]     <= csr_commit_wdata_i[7];     // MPIE
             mstatus_q[8]     <= csr_commit_wdata_i[8];     // SPP
-            mstatus_q[12:11] <= csr_commit_wdata_i[12:11]; // MPP
+            if (csr_commit_wdata_i[12:11] != 2'b10) begin
+              mstatus_q[12:11] <= csr_commit_wdata_i[12:11]; // MPP (WARL)
+            end
             mstatus_q[14:13] <= csr_commit_wdata_i[14:13]; // FS
             mstatus_q[17]    <= csr_commit_wdata_i[17];    // MPRV
             mstatus_q[18]    <= csr_commit_wdata_i[18];    // SUM

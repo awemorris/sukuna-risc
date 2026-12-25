@@ -25,6 +25,7 @@ module sukuna_biu_axi4 #(
   output wire                       mem_req_ready_o,
   output reg                        mem_resp_valid_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output wire [CACHE_LINE_BITS-1:0] mem_resp_rdata_o,
+  output reg                        mem_resp_err_o,
 
   // External Uncached / MMIO Interface (1-beat narrow 32/64-bit AXI4 transaction)
   input  wire                       mmio_req_valid_i,
@@ -131,6 +132,7 @@ module sukuna_biu_axi4 #(
 
   reg [2:0]                 state_q;        /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [1:0]                 beat_cnt_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg                       mem_rerr_q;
 
   // Multi-beat read buffer: partitioned into 4 x 128-bit DFF registers (<= 128 bits each)
   reg [127:0]               rdata_buf0_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -155,8 +157,8 @@ module sukuna_biu_axi4 #(
     .q    (wdata_buf_q)
   );
 
-  assign mem_resp_rdata_o = (beat_cnt_q == 2'd3) ? {m_axi_rdata, rdata_buf2_q, rdata_buf1_q, rdata_buf0_q} :
-                                                   {rdata_buf3_q, rdata_buf2_q, rdata_buf1_q, rdata_buf0_q};
+  // S-5 fix: always drive from latched beat buffers (never live m_axi_rdata after RLAST!)
+  assign mem_resp_rdata_o = {rdata_buf3_q, rdata_buf2_q, rdata_buf1_q, rdata_buf0_q};
 
   assign mmio_req_ready_o = (state_q == S_IDLE);
   assign mem_req_ready_o  = (state_q == S_IDLE) && !mmio_req_valid_i;
@@ -180,6 +182,7 @@ module sukuna_biu_axi4 #(
     if (!rst_ni) begin
       state_q           <= S_IDLE;
       beat_cnt_q        <= 2'd0;
+      mem_rerr_q        <= 1'b0;
       req_is_mmio_q     <= 1'b0;
       mmio_hi_lane_q    <= 1'b0;
       mmio_size_q       <= 3'b011;
@@ -190,6 +193,7 @@ module sukuna_biu_axi4 #(
       rdata_buf2_q      <= 128'd0;
       rdata_buf3_q      <= 128'd0;
       mem_resp_valid_o  <= 1'b0;
+      mem_resp_err_o    <= 1'b0;
       mmio_resp_valid_o <= 1'b0;
       mmio_resp_rdata_o <= 64'd0;
       mmio_resp_err_o   <= 1'b0;
@@ -202,11 +206,13 @@ module sukuna_biu_axi4 #(
       m_axi_araddr      <= {AXI_ADDR_WIDTH{1'b0}};
     end else begin
       mem_resp_valid_o  <= 1'b0;
+      mem_resp_err_o    <= 1'b0;
       mmio_resp_valid_o <= 1'b0;
 
       case (state_q)
         S_IDLE: begin
           beat_cnt_q <= 2'd0;
+          mem_rerr_q <= 1'b0;
           if (accept_mmio) begin
             req_is_mmio_q    <= 1'b1;
             mmio_hi_lane_q   <= mmio_req_addr_i[3];
@@ -265,8 +271,10 @@ module sukuna_biu_axi4 #(
 
               if (m_axi_rlast || (beat_cnt_q == 2'd3)) begin
                 mem_resp_valid_o <= 1'b1;
+                mem_resp_err_o   <= mem_rerr_q || (m_axi_rresp != 2'b00);
                 state_q          <= S_IDLE;
               end else begin
+                mem_rerr_q <= mem_rerr_q || (m_axi_rresp != 2'b00);
                 beat_cnt_q <= beat_cnt_q + 1'b1;
               end
             end

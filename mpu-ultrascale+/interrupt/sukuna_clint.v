@@ -39,6 +39,12 @@ module sukuna_clint #(
   // 64-bit global real-time counter
   reg [63:0] mtime_q;
 
+  // Byte-enable bitmask from req_wstrb_i (m-9: 32-bit stores preserve upper/lower half)
+  wire [63:0] wstrb_mask = {
+    {8{req_wstrb_i[7]}}, {8{req_wstrb_i[6]}}, {8{req_wstrb_i[5]}}, {8{req_wstrb_i[4]}},
+    {8{req_wstrb_i[3]}}, {8{req_wstrb_i[2]}}, {8{req_wstrb_i[1]}}, {8{req_wstrb_i[0]}}
+  };
+
   // Per-Hart 64-bit mtimecmp registers (instantiated via am_reg_wide)
   wire [63:0] mtimecmp_q [0:NUM_HARTS-1];
   wire [NUM_HARTS-1:0] mtimecmp_wen;
@@ -48,6 +54,7 @@ module sukuna_clint #(
       assign mtimecmp_wen[gh] = req_valid_i && req_write_i &&
                                 (offset >= 16'h4000 && offset < MTIMECMP_END) &&
                                 (offset[5:3] == gh[2:0]);
+      wire [63:0] mtimecmp_next = (mtimecmp_q[gh] & ~wstrb_mask) | (req_wdata_i & wstrb_mask);
       am_reg_wide #(
         .W        (64),
         .RESET_VAL(64'hFFFF_FFFF_FFFF_FFFF),
@@ -56,7 +63,7 @@ module sukuna_clint #(
         .clk  (clk_i),
         .rst_n(rst_ni),
         .en   (mtimecmp_wen[gh]),
-        .d    (req_wdata_i),
+        .d    (mtimecmp_next),
         .q    (mtimecmp_q[gh])
       );
     end
@@ -129,14 +136,16 @@ module sukuna_clint #(
       resp_valid_o <= req_valid_i;
       resp_rdata_o <= rdata_comb;
 
-      // MMIO Write Handling
+      // MMIO Write Handling (byte-strobe masked per m-9)
       if (req_valid_i && req_write_i) begin
         if (offset == 16'hBFF8) begin
-          mtime_q <= req_wdata_i;
+          mtime_q <= (mtime_q & ~wstrb_mask) | (req_wdata_i & wstrb_mask);
         end else if (offset < MSIP_END) begin
           for (i = 0; i < NUM_HARTS; i = i + 1) begin
             if (offset[3:2] == i[1:0]) begin
-              msip_q[i] <= req_wdata_i[0];
+              if (offset[2] ? req_wstrb_i[4] : req_wstrb_i[0]) begin
+                msip_q[i] <= offset[2] ? req_wdata_i[32] : req_wdata_i[0];
+              end
             end
           end
         end

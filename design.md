@@ -609,4 +609,27 @@ UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna
   - `FMIN`/`FMAX` は `-0.0 < +0.0`・双方 NaN 時の正規 qNaN・sNaN のみ `NV` に対応。`FEQ` は sNaN のみ `NV`、`FLT`/`FLE` は全 NaN で `NV`。`FMV.X.W` を除く全 `.S` 命令で厳格 NaN-boxing を実施。
 - **特権・状態連動**: `mstatus.FS == 2'b00` では全 FP 命令が Illegal Instruction（cause 2）トラップし、正常コミット時は `mstatus.FS = 2'b11`（Dirty, `SD=1`）と `fcsr.fflags` を更新します（直後の 0-NOP `csrr mstatus/fflags` に対しても WB コミット同期待ちにより最新値を保証）。
 
+---
+
+## 10. フル監査ハードニング（WS048 `MG048`）
+
+2026-12-25 監査（`S-1`〜`S-8`, `m-1`〜`m-10`, `r-1`〜`r-6`）に基づき、以下のアーキテクチャ準拠・安全性ハードニングを実施しています：
+
+- **精密割り込み & キャッシュ整合 (`S-1`, `S-2`, `S-3`, `S-5`, `S-7`)**:
+  - EX 段 `int_pc_q` を `!int_busy` でゲートし、複数サイクル整数命令（`sll`/`srl`/`sra`/`mul*`/`div*`/`rem*`）の WB 到達サイクルに割り込みが発生しても結果破棄時の `mepc`/`sepc` が常に当該命令を指すことを保証。
+  - L1I `refill_start` 時に victim way の `valid_q[miss_idx]` を即座にクリアし、リダイレクト中断による新タグ＋旧データ混在ヒットを根絶。
+  - EX 割り込みプリエンプト時に委譲判定（`l0_force_irq_deleg_q`）を `l0_force_irq_cause_q` と同期ラッチし、S 委譲割り込みと M 割り込みの競合を解消。
+  - AXI4 BIU の 512-bit キャッシュライン応答を常に 4 本のラッチ済みビートバッファ `{rdata_buf3_q..rdata_buf0_q}` から出力（`RVALID=0` 後の `m_axi_rdata` 非依存）。
+  - PLIC の Claim 読出しで `pending_q && !claimed_q` を原子的に再検証し、Claim 成立時に同一 ID を保持する全コンテキスト候補と進行中スキャンを無効化（および Complete 時の対象コンテキスト enable 検証 `r-3`）。
+- **フル物理アドレス PMA & バスエラー伝播 (`S-8`, `m-9`, `m-10`)**:
+  - `sukuna_defines.vh` に `SUKUNA_DDR_BASE = 40'h00_8000_0000` / `SUKUNA_DDR_END = 40'h00_C000_0000` を定義し、AGU の `is_uncached` と Zicbom `cbo_line_is_ddr` をフル PA 範囲比較化。オンチップ CLINT/PLIC デコードも `sel_addr[63:32] == 0` を要求し、4 GiB 超 PCIe 64-bit MMIO とのエイリアシング・誤キャッシュを完全防止。
+  - BIU → L2 → L2 Arbiter → L1D → AGU へキャッシュラインリフィル時の AXI4 `rresp` エラーを伝播し、DECERR/SLVERR で Load/Store Access Fault（cause 5/7）を発生（エラーラインは L2/L1D へ未登録）。
+  - CLINT `mtimecmp`/`mtime`/`msip` 書込で `req_wstrb_i` バイトストローブを厳密適用。
+- **RISC-V 特権・CSR・MMU 厳密準拠 (`S-4`, `S-6`, `m-1`〜`m-8`, `r-1`, `r-4`, `r-5`, `r-6`)**:
+  - `sys_ma_stall` に `sys_csr_wen_q` を追加し、連続 CSR 書込→読出しで WB コミット後の最新値を保証。
+  - `satp` の非対応 MODE（`0`/`8` 以外）書込を WARL により全体無視、`mstatus.MPP=2` 無視、`medeleg`/`mideleg`/`mie`/`mtvec`/`stvec` の予約ビットを WARL マスク、`mepc`/`sepc` 下位 2 ビットを 0 固定（IALIGN=32）。
+  - 分岐/JALR の非整列ターゲット（`target[1]==1`）で Instruction Address Misaligned（cause 0）送出、U-mode `sfence.vma`・S-mode `TSR=1 sret`・予約 `SYSTEM`/`FP funct3` エンコーディングで Illegal Instruction（cause 2）送出、M-mode `TSR=1 sret` 正常実行、非委譲 S 割り込みの M トラップ cause 正確化、Vectored `mtvec`/`stvec` フル幅加算。
+  - L1-TLB リフィル開始時 ASID ラッチによるクロス ASID 汚染防止（`r-1`）、PTW の `PADDR_WIDTH` 超過 PPN フォルト検出（`r-5`）。
+
+
 

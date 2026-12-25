@@ -35,6 +35,7 @@ module sukuna_l2_arbiter #(
   output wire [NUM_HARTS-1:0]                 l1d_req_ready_o,
   output wire [NUM_HARTS-1:0]                 l1d_resp_valid_o,
   output wire [NUM_HARTS*CACHE_LINE_BITS-1:0] l1d_rline_data_o,
+  output wire [NUM_HARTS-1:0]                 l1d_resp_err_o,
 
   // Multi-Hart Atomic (AMO / SC) Serialization Lock
   input  wire [NUM_HARTS-1:0]                 amo_lock_req_i,
@@ -66,7 +67,8 @@ module sukuna_l2_arbiter #(
 
   input  wire                                 l2_resp_valid_i,
   input  wire [3:0]                           l2_resp_source_i,
-  input  wire [CACHE_LINE_BITS-1:0]           l2_resp_rdata_i
+  input  wire [CACHE_LINE_BITS-1:0]           l2_resp_rdata_i,
+  input  wire                                 l2_resp_err_i
 );
 
   localparam [3:0] SRC_L1D_BASE = NUM_HARTS[3:0];
@@ -78,6 +80,7 @@ module sukuna_l2_arbiter #(
   // --------------------------------------------------------------------------
   reg [NUM_HARTS-1:0]       l1i_resp_valid_q;
   reg [NUM_HARTS-1:0]       l1d_resp_valid_q;
+  reg [NUM_HARTS-1:0]       l1d_resp_err_q;
   reg                       ptw_resp_valid_q;
   reg [NUM_HARTS-1:0]       cbo_resp_valid_q;
   reg [2:0]                 ptw_dw_q;
@@ -88,6 +91,7 @@ module sukuna_l2_arbiter #(
     if (!rst_ni) begin
       l1i_resp_valid_q <= {NUM_HARTS{1'b0}};
       l1d_resp_valid_q <= {NUM_HARTS{1'b0}};
+      l1d_resp_err_q   <= {NUM_HARTS{1'b0}};
       ptw_resp_valid_q <= 1'b0;
       cbo_resp_valid_q <= {NUM_HARTS{1'b0}};
       resp_rdata_q     <= {CACHE_LINE_BITS{1'b0}};
@@ -95,6 +99,7 @@ module sukuna_l2_arbiter #(
       for (rh = 0; rh < NUM_HARTS; rh = rh + 1) begin
         l1i_resp_valid_q[rh] <= l2_resp_valid_i && (l2_resp_source_i == rh[3:0]);
         l1d_resp_valid_q[rh] <= l2_resp_valid_i && (l2_resp_source_i == (SRC_L1D_BASE + rh[3:0]));
+        l1d_resp_err_q[rh]   <= l2_resp_valid_i && (l2_resp_source_i == (SRC_L1D_BASE + rh[3:0])) && l2_resp_err_i;
         cbo_resp_valid_q[rh] <= l2_resp_valid_i && (l2_resp_source_i == (SRC_CBO_BASE + rh[3:0]));
       end
       ptw_resp_valid_q <= l2_resp_valid_i && (l2_resp_source_i == SRC_PTW);
@@ -106,6 +111,7 @@ module sukuna_l2_arbiter #(
 
   assign l1i_resp_valid_o = l1i_resp_valid_q;
   assign l1d_resp_valid_o = l1d_resp_valid_q;
+  assign l1d_resp_err_o   = l1d_resp_err_q;
   assign ptw_resp_valid_o = ptw_resp_valid_q;
   assign cbo_resp_valid_o = cbo_resp_valid_q;
   assign l1i_line_data_o  = {NUM_HARTS{resp_rdata_q}};

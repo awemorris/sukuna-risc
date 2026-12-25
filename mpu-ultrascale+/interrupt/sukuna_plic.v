@@ -227,8 +227,17 @@ module sukuna_plic #(
     end
   end
 
+  reg complete_ctx_en;
+  integer ce;
+  always @(*) begin
+    complete_ctx_en = 1'b0;
+    for (ce = 0; ce < NUM_CONTEXTS; ce = ce + 1) begin
+      if (ctx_idx == ce[2:0]) complete_ctx_en = enable_out[ce][req_wdata_i[4:0]];
+    end
+  end
+
   wire claim_fire    = req_valid_i && !req_write_i && (offset >= 24'h200000) && offset[2] && (claim_id_comb != 5'd0);
-  wire complete_fire = req_valid_i &&  req_write_i && (offset >= 24'h200000) && offset[2] && (req_wdata_i[4:0] != 5'd0);
+  wire complete_fire = req_valid_i &&  req_write_i && (offset >= 24'h200000) && offset[2] && (req_wdata_i[4:0] != 5'd0) && complete_ctx_en;
 
   // --------------------------------------------------------------------------
   // Register Updates & External Interrupt Latching (Gateway Claim/Complete)

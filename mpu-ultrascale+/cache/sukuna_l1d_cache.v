@@ -37,6 +37,7 @@ module sukuna_l1d_cache #(
   output wire                       mem_req_ready_o,
   output wire                       mem_resp_valid_o,
   output wire [XLEN-1:0]            mem_rdata_o,
+  output wire                       mem_resp_err_o,
   output wire                       mem_miss_stall_o,
   output wire                       sbuf_empty_o,
   output wire                       amo_lock_req_o,
@@ -55,7 +56,8 @@ module sukuna_l1d_cache #(
   output wire [CACHE_LINE_BITS-1:0] l2_wline_data_o,
   input  wire                       l2_req_ready_i,
   input  wire                       l2_resp_valid_i,
-  input  wire [CACHE_LINE_BITS-1:0] l2_rline_data_i
+  input  wire [CACHE_LINE_BITS-1:0] l2_rline_data_i,
+  input  wire                       l2_resp_err_i
 );
 
   // --------------------------------------------------------------------------
@@ -149,6 +151,8 @@ module sukuna_l1d_cache #(
   // Stage 3 Registered Response Outputs (breaks RAMB36E2 + way-mux -> AGU byte-align @ 400 MHz)
   reg                   resp_valid_q;
   reg [63:0]            resp_rdata_q;
+  reg                   resp_err_q;
+  reg                   refill_err_q;
 
   wire [INDEX_BITS-1:0] req_idx_s2   = req_paddr_w_q[5+INDEX_BITS:6];
   wire [TAG_WIDTH-1:0]  req_tag_s2   = req_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
@@ -228,7 +232,7 @@ module sukuna_l1d_cache #(
   // Shared 64-bit Write Bus to Data & Tag Arrays (8-Beat Refill or Store Hit)
   // --------------------------------------------------------------------------
   wire refill_snoop_hit = refill_snoop_inv_q || (snoop_valid_q && (snoop_index_q == refill_index));
-  wire refill_b0_fire   = (state_q == S_REFILL_WAIT) && l2_resp_valid_i && !refill_snoop_hit;
+  wire refill_b0_fire   = (state_q == S_REFILL_WAIT) && l2_resp_valid_i && !refill_snoop_hit && !l2_resp_err_i;
   wire refill_bx_fire   = (state_q == S_REFILL_WR);
   wire refill_wr_fire   = refill_b0_fire || refill_bx_fire;
   wire refill_vld_fire  = (state_q == S_REFILL_WR) && (ref_beat_q == 3'd7) && !refill_snoop_hit;
@@ -354,6 +358,7 @@ module sukuna_l1d_cache #(
   assign amo_lock_req_o   = amo_lock_q;
   assign mem_resp_valid_o = resp_valid_q;
   assign mem_rdata_o      = resp_rdata_q;
+  assign mem_resp_err_o   = resp_err_q;
   assign mem_miss_stall_o = req_valid_q && !req_complete_now;
 
   // --------------------------------------------------------------------------
@@ -402,9 +407,12 @@ module sukuna_l1d_cache #(
       amo_rw_pend_q      <= 1'b0;
       resp_valid_q       <= 1'b0;
       resp_rdata_q       <= 64'd0;
+      resp_err_q         <= 1'b0;
+      refill_err_q       <= 1'b0;
     end else begin
       // Registered Stage-3 response outputs (pure FF boundary to u_agu_eu)
       resp_valid_q <= req_complete_now;
+      resp_err_q   <= refill_done_q && refill_err_q;
       if (req_valid_q || refill_done_q) begin
         resp_rdata_q <= resp_rdata_comb;
       end
@@ -459,6 +467,7 @@ module sukuna_l1d_cache #(
 
       // Default clear 1-cycle refill done pulse
       refill_done_q <= 1'b0;
+      refill_err_q  <= 1'b0;
 
       // Track snoop invalidation arriving while a refill is in flight
       if ((state_q == S_REFILL_REQ || state_q == S_REFILL_WAIT || state_q == S_REFILL_WR) &&
@@ -491,7 +500,16 @@ module sukuna_l1d_cache #(
 
         S_REFILL_WAIT: begin
           if (l2_resp_valid_i) begin
-            if (refill_snoop_hit) begin
+            if (l2_resp_err_i) begin
+              refill_snoop_inv_q <= 1'b0;
+              if (refill_is_mshr_q) begin
+                state_q <= S_IDLE;
+              end else begin
+                refill_done_q <= 1'b1;
+                refill_err_q  <= 1'b1;
+                state_q       <= S_REFILL_DONE;
+              end
+            end else if (refill_snoop_hit) begin
               refill_snoop_inv_q <= 1'b0;
               state_q            <= refill_is_mshr_q ? S_IDLE : S_REFILL_REQ;
             end else begin

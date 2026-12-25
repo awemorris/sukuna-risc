@@ -65,6 +65,7 @@ module sukuna_agu_eu #(
   input  wire                   l1d_req_ready_i,
   input  wire                   l1d_resp_valid_i,
   input  wire [XLEN-1:0]        l1d_rdata_i,
+  input  wire                   l1d_resp_err_i,
   input  wire                   l1d_miss_stall_i,
 
   // Dedicated Uncached / MMIO Port
@@ -535,9 +536,10 @@ module sukuna_agu_eu #(
   wire cbo_noop_done   = cbo_active_q && cbo_check_q && !cbo_line_is_ddr;
   wire cbo_done        = cbo_noop_done || (cbo_active_q && !cbo_check_q && cbo_resp_valid_i);
 
-  // Stage-2 Uncached AXI4 Access Fault Detection (SLVERR/DECERR -> causes 5/7)
-  wire s2_unc_err    = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_uncached_q &&
-                       uncached_resp_valid_i && uncached_resp_err_i;
+  // Stage-2 Uncached & Cached AXI4 Access Fault Detection (SLVERR/DECERR -> causes 5/7, m-10)
+  wire s2_unc_err    = (agu_state_q == S_AGU_IDLE) && s2_valid_q &&
+                       (s2_is_uncached_q ? (uncached_resp_valid_i && uncached_resp_err_i) :
+                                           (l1d_resp_valid_i && l1d_resp_err_i));
   wire [5:0] s2_exc_cause = s2_is_store_amo_q ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT;
 
   // Unit Busy Signal: High while any stage holds valid operations or waiting for cache/amo/cbo
