@@ -169,6 +169,7 @@ module sukuna_stage_ex #(
   // Output to WB Stage: Lane 0
   output wire                   ex_wb_l0_valid_o,
   output wire [XLEN-1:0]        ex_wb_l0_pc_o,
+  output wire [XLEN-1:0]        ex_wb_l0_pc_plus4_o,
   output wire [4:0]             ex_wb_l0_rd_o,
   output wire [XLEN-1:0]        ex_wb_l0_data_o,
   output wire                   ex_wb_l0_exc_o,
@@ -772,6 +773,7 @@ module sukuna_stage_ex #(
   reg [5:0]      l0_force_irq_cause_q;
   reg            l0_force_irq_deleg_q;
   reg [XLEN-1:0] int_pc_q;
+  reg [XLEN-1:0] int_pc_plus4_q;
   reg [XLEN-1:0] l0_tval_q;
 
   always @(posedge clk_i or negedge rst_ni) begin
@@ -800,6 +802,7 @@ module sukuna_stage_ex #(
       l0_force_irq_cause_q <= 6'd0;
       l0_force_irq_deleg_q <= 1'b0;
       int_pc_q             <= {XLEN{1'b0}};
+      int_pc_plus4_q       <= 64'd4;
       l0_tval_q            <= {XLEN{1'b0}};
     end else begin
       // 2-cycle registered CSR read (captures after MA/sbuf drain so mtime/mcycle/mstatus are fresh)
@@ -826,6 +829,7 @@ module sukuna_stage_ex #(
       l0_force_irq_deleg_q <= interrupt_deleg_i;
       if (!int_busy) begin
         int_pc_q           <= l0_pc_i;
+        int_pc_plus4_q     <= jump_link_pc;
       end
       l0_tval_q            <= priv_tval;
 
@@ -878,6 +882,7 @@ module sukuna_stage_ex #(
   // Pure FF-driven WB lane outputs (decouples ma_out_writes_fpr from Lane 0 & u_wb/u_csr!)
   assign ex_wb_l0_valid_o           = int_wb_valid;
   assign ex_wb_l0_pc_o              = int_pc_q;
+  assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
   assign ex_wb_l0_rd_o              = sys_was_l0_q ? sys_rd_q    :
                                       is_fp_op_q   ? fp_out_rd_q :
                                                      int_out_rd;

@@ -48,16 +48,26 @@ $(WORK)/uncached_amo.bin: sw/uncached_amo.S sw/link.ld
 	  -Wl,-Tsw/link.ld -o $(WORK)/uncached_amo.elf sw/uncached_amo.S
 	$(OBJC) -O binary $(WORK)/uncached_amo.elf $(WORK)/uncached_amo.bin
 
-run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_scrub/Vtb_l2_reset_scrub $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin
-	@echo "=== [1/5] audit_suite (normal AXI4) ==="
+$(WORK)/sc_spec_test.bin: sw/sc_spec_test.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/sc_spec_test.elf sw/sc_spec_test.S
+	$(OBJC) -O binary $(WORK)/sc_spec_test.elf $(WORK)/sc_spec_test.bin
+
+run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_scrub/Vtb_l2_reset_scrub $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin
+	@echo "=== [1/7] audit_suite (normal AXI4) ==="
 	$(WORK)/obj_audit/Vsukuna_top +bin=$(WORK)/audit_suite.bin +max=4000000
-	@echo "=== [2/5] audit_suite (+scramble AXI4 RDATA check) ==="
+	@echo "=== [2/7] audit_suite (+scramble AXI4 RDATA check) ==="
 	$(WORK)/obj_audit/Vsukuna_top +bin=$(WORK)/audit_suite.bin +scramble +max=4000000
-	@echo "=== [3/5] uncached_amo (uncached AMO/LR/SC access fault & priority) ==="
+	@echo "=== [3/7] uncached_amo (uncached AMO/LR/SC access fault & priority) ==="
 	$(WORK)/obj_audit/Vsukuna_top +bin=$(WORK)/uncached_amo.bin +max=4000000
-	@echo "=== [4/5] tb_plic_atomic (atomic claim & complete enable) ==="
+	@echo "=== [4/7] sc_spec_test (normal AXI4) ==="
+	$(WORK)/obj_audit/Vsukuna_top +bin=$(WORK)/sc_spec_test.bin +max=4000000
+	@echo "=== [5/7] sc_spec_test (+scramble AXI4 RDATA check) ==="
+	$(WORK)/obj_audit/Vsukuna_top +bin=$(WORK)/sc_spec_test.bin +scramble +max=4000000
+	@echo "=== [6/7] tb_plic_atomic (atomic claim & complete enable) ==="
 	$(WORK)/obj_plic/Vsukuna_plic
-	@echo "=== [5/5] tb_l2_reset_scrub (always-on L2 tag scrub) ==="
+	@echo "=== [7/7] tb_l2_reset_scrub (always-on L2 tag scrub) ==="
 	$(WORK)/obj_l2_scrub/Vtb_l2_reset_scrub
 
 clean:
