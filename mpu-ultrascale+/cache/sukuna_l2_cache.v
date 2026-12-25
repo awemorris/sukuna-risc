@@ -97,7 +97,6 @@ module sukuna_l2_cache #(
 
   // Registered Tag Comparison & Victim Metadata (S_COMPARE -> S_ACTION)
   reg [WAYS-1:0]        way_hit_q;
-  reg [WAY_BITS-1:0]    sel_way_q;
   reg                   hit_dirty_q;
   reg                   victim_valid_q;
   reg                   victim_dirty_q;
@@ -203,18 +202,19 @@ module sukuna_l2_cache #(
     end
   endgenerate
 
-  // Single Shared 512-bit Way Read Mux (serves both Hit Response and Dirty Eviction)
-  reg [WAY_BITS-1:0] hit_way_idx_comb;
+  // Single Shared 512-bit Way Read Mux (computed in S_ACTION from registered way_hit_q & victim_ptr_q)
+  reg [WAY_BITS-1:0] hit_way_idx_q;
   integer hi;
   always @(*) begin
-    hit_way_idx_comb = {WAY_BITS{1'b0}};
+    hit_way_idx_q = {WAY_BITS{1'b0}};
     for (hi = 0; hi < WAYS; hi = hi + 1) begin
-      if (way_tag_match[hi])
-        hit_way_idx_comb = hi[WAY_BITS-1:0];
+      if (way_hit_q[hi])
+        hit_way_idx_q = hi[WAY_BITS-1:0];
     end
   end
 
-  wire [CACHE_LINE_BITS-1:0] selected_line_mux = data_rdata[sel_way_q];
+  wire [WAY_BITS-1:0]        sel_way_act       = hit ? hit_way_idx_q : victim_ptr_q;
+  wire [CACHE_LINE_BITS-1:0] selected_line_mux = data_rdata[sel_way_act];
   wire [PADDR_WIDTH-1:2]     vic_paddr_w       = {victim_tag_q, req_idx_q, 4'b0000};
   wire [PADDR_WIDTH-1:2]     ref_paddr_w       = {req_tag_q, req_idx_q, 4'b0000};
 
@@ -234,7 +234,6 @@ module sukuna_l2_cache #(
       req_be_q           <= 8'd0;
       req_wdata64_q      <= 64'd0;
       way_hit_q          <= {WAYS{1'b0}};
-      sel_way_q          <= {WAY_BITS{1'b0}};
       hit_dirty_q        <= 1'b0;
       victim_valid_q     <= 1'b0;
       victim_dirty_q     <= 1'b0;
@@ -280,7 +279,6 @@ module sukuna_l2_cache #(
 
         S_COMPARE: begin
           way_hit_q      <= way_tag_match;
-          sel_way_q      <= (|way_tag_match) ? hit_way_idx_comb : victim_ptr_q;
           hit_dirty_q    <= |way_dirty_hit;
           victim_valid_q <= tag_rdata[victim_ptr_q][TAG_WIDTH];
           victim_dirty_q <= tag_rdata[victim_ptr_q][TAG_WIDTH] && tag_rdata[victim_ptr_q][TAG_WIDTH+1];

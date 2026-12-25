@@ -240,11 +240,10 @@ module sukuna_stage_ex #(
   // Shared FPU Client FSM & Operand Capture (FF-to-FF Core Boundary)
   // --------------------------------------------------------------------------
   wire fp_fs_off   = (mstatus_fs_i == 2'b00);
-  wire fp_fs_exc   = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i && (l0_is_fp_i || l0_is_fp_mem_i) && fp_fs_off;
-  wire [2:0] eff_fp_rm = (l0_fp_uses_rm_i && (l0_mem_op_i[2:0] == 3'b111)) ? fcsr_frm_i : l0_mem_op_i[2:0];
-  wire fp_rm_exc   = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i && l0_is_fp_i && !fp_fs_off &&
-                     l0_fp_uses_rm_i && (eff_fp_rm >= 3'd5);
-  wire is_fp_op    = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i && l0_is_fp_i && !fp_fs_off && !fp_rm_exc;
+  wire fp_fs_exc   = l0_valid_i && (l0_is_fp_i || l0_is_fp_mem_i) && fp_fs_off;
+  wire [2:0] eff_fp_rm = l0_fp_uses_rm_i ? fcsr_frm_i : l0_mem_op_i[2:0];
+  wire fp_rm_exc   = l0_valid_i && l0_fp_uses_rm_i && (fcsr_frm_i >= 3'd5);
+  wire is_fp_op    = l0_valid_i && l0_is_fp_i && !fp_fs_off && !fp_rm_exc;
   wire is_fp_store = (l0_mem_op_i[7:4] == `AMO_FP) && l0_mem_op_i[3];
 
   localparam [1:0] FP_IDLE = 2'd0;
@@ -706,7 +705,7 @@ module sukuna_stage_ex #(
   reg            is_fp_op_q;
   wire sys_ma_stall      = l0_valid_i && (l0_op_is_sys || priv_has_exc) &&
                            (ma_busy || ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid));
-  wire cbo_drain_stall   = is_cbo_any && !cbo_illegal && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
+  wire cbo_drain_stall   = is_cbo_any && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
   assign non_eu_stall    = ma_busy || sys_ma_stall || cbo_drain_stall || csr_stall;
   wire other_ex_stall    = fp_busy || non_eu_stall;
 

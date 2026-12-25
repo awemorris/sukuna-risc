@@ -265,10 +265,10 @@ module sukuna_agu_eu #(
   assign l1d_req_byte_en_o   = is_amo_or_sc_req ? s2_byte_en_q : s1_byte_en_q;
   assign l1d_wdata_o         = is_amo_or_sc_req ? amo_wdata_q : s1_wdata_q;
 
-  // Pre-registered s1_l1d_elig_q -> guaranteed SINGLE LUT6 after dtlb_hit_i, dtlb_fault_i & is_uncached!
+  // Pre-registered s1_l1d_elig_q (includes s1_valid_q) -> guaranteed SINGLE LUT5 after dtlb_hit_i, dtlb_fault_i & is_uncached!
   wire l1d_non_s1_req = (agu_state_q == S_AGU_SC)    ? sc_match :
                         (agu_state_q == S_AGU_STORE) ? !amo_req_sent_q : 1'b0;
-  assign l1d_req_valid_o = l1d_non_s1_req || (s1_valid_q && s1_l1d_elig_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached);
+  assign l1d_req_valid_o = l1d_non_s1_req || (s1_l1d_elig_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached);
   assign l1d_req_write_o     = is_amo_or_sc_req             ? 1'b1 :
                                (s1_is_alu_amo || s1_is_sc)  ? 1'b0 : s1_op_q[3];
 
@@ -558,9 +558,11 @@ module sukuna_agu_eu #(
                                                      (agu_state_q != S_AGU_ALU);
   wire amo_rdata_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_alu_amo_q;
   wire res_paddr_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_lr_q;
-  wire s1_launch_s2  = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_valid_q &&
-                       !s1_is_sc && !s1_is_cbo_q && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i &&
-                       (is_uncached || l1d_req_ready_i);
+  wire s1_launch_s2  = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_l1d_elig_q &&
+                       dtlb_hit_i && !dtlb_fault_i && (is_uncached || l1d_req_ready_i);
+  // Single-LUT6 s1_valid_q clear condition on dtlb_hit_i/dtlb_fault_i (breaks 3-LUT cascade!)
+  wire s1_clear_now  = !s2_valid_q && !cbo_active_q &&
+                       (s1_misaligned_q || (dtlb_hit_i && (dtlb_fault_i || !s1_l1d_elig_q || is_uncached || l1d_req_ready_i)));
 
   // Pre-computed single-LUT3 branches on l1d_resp_valid_i for control flip-flops
   wire res_keep      = res_valid_q && !snoop_res_hit;
@@ -755,7 +757,6 @@ module sukuna_agu_eu #(
       if (s1_accept_rdy) begin
         s1_is_sc_q        <= (req_op_i[7:4] == `AMO_SC);
         s1_is_cbo_q       <= req_is_cbo;
-        s1_l1d_elig_q     <= (req_op_i[7:4] != `AMO_SC) && !req_is_cbo && !calc_misaligned;
         s1_cbo_op_q       <= req_cbo_op_enc;
         s1_is_store_amo_q <= req_is_cbo ? 1'b0 : req_is_st_amo;
         s1_misaligned_q   <= calc_misaligned;
@@ -801,23 +802,20 @@ module sukuna_agu_eu #(
           end
 
           if (s1_valid_q) begin
-            if (s1_has_exc || s1_cbo_ready) begin
-              s1_valid_q <= 1'b0;
-              s1_wait_q  <= 1'b0;
-            end else if (s1_is_sc && dtlb_hit_i && !dtlb_fault_i && !s2_valid_q) begin
-              s1_valid_q <= 1'b0;
-              s1_wait_q  <= 1'b0;
-            end else if (s1_launch_s2) begin
-              s1_valid_q <= 1'b0;
-              s1_wait_q  <= 1'b0;
+            if (s1_clear_now) begin
+              s1_valid_q    <= 1'b0;
+              s1_l1d_elig_q <= 1'b0;
+              s1_wait_q     <= 1'b0;
             end else begin
               s1_wait_q <= 1'b1;
             end
           end else if (s1_accept_rdy && req_valid_i) begin
-            s1_valid_q <= 1'b1;
-            s1_wait_q  <= (req_op_i[7:4] != `AMO_NONE && req_op_i[7:4] != `AMO_LR && req_op_i[7:4] != `AMO_FP);
+            s1_valid_q    <= 1'b1;
+            s1_l1d_elig_q <= (req_op_i[7:4] != `AMO_SC) && !req_is_cbo && !calc_misaligned;
+            s1_wait_q     <= (req_op_i[7:4] != `AMO_NONE && req_op_i[7:4] != `AMO_LR && req_op_i[7:4] != `AMO_FP);
           end else begin
-            s1_wait_q  <= 1'b0;
+            s1_l1d_elig_q <= 1'b0;
+            s1_wait_q     <= 1'b0;
           end
         end
 

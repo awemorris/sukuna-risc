@@ -101,7 +101,7 @@ module sukuna_fp_unit #(
   reg       wgpr_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   localparam [6:0] FMA_ADD_STEP = (MUL_LAT >= 4) ? (7'd4 + MUL_LAT[6:0]) : 7'd8;
-  wire [6:0] fma_wait_cycles    = FMA_ADD_STEP + 7'd9;   // 18 when MUL_LAT=5 (19 total cycles)
+  wire [6:0] fma_wait_cycles    = FMA_ADD_STEP + 7'd10;  // 19 when MUL_LAT=5 (20 total cycles)
 
   wire [6:0] init_cnt = is_2cyc_op  ? 7'd1 :
                         is_fcvt_s_d ? 7'd5 :
@@ -651,10 +651,9 @@ module sukuna_fp_unit #(
   wire signed [12:0] u_bias_a = src_is_sp ? 13'sd127  : 13'sd1023;
   wire signed [12:0] u_emin_a = src_is_sp ? -13'sd126 : -13'sd1022;
   wire signed [12:0] u_bias   = is_sp     ? 13'sd127  : 13'sd1023;
-  wire signed [12:0] u_emin   = is_sp     ? -13'sd126 : -13'sd1022;
   wire signed [12:0] ua_exp   = ua_exp_zero ? u_emin_a : ($signed({2'b00, ua_rexp}) - u_bias_a);
-  wire signed [12:0] ub_exp   = ub_exp_zero ? u_emin   : ($signed({2'b00, ub_rexp}) - u_bias);
-  wire signed [12:0] uc_exp   = uc_exp_zero ? u_emin   : ($signed({2'b00, uc_rexp}) - u_bias);
+  wire signed [12:0] ub_rexp_eff = ub_exp_zero ? 13'sd1 : $signed({2'b00, ub_rexp});
+  wire signed [12:0] uc_rexp_eff = uc_exp_zero ? 13'sd1 : $signed({2'b00, uc_rexp});
 
   // Shared Unpacked Operand Registers (fma_ma_q & fma_mb_q declared above for am_mul)
   reg [52:0]         fma_mc_q;
@@ -675,8 +674,9 @@ module sukuna_fp_unit #(
   wire [31:0] norm53_hi32    = norm53_in[52:21];
   wire [31:0] norm53_lo32    = {norm53_in[20:0], 11'd0};
   wire        norm53_hinz    = (norm53_hi32 != 32'd0);
-  wire [4:0]  norm53_c32     = clz32(norm53_hinz ? norm53_hi32 : norm53_lo32);
-  wire [5:0]  norm53_lz_c    = norm53_hinz ? {1'b0, norm53_c32} : {1'b1, norm53_c32};
+  wire [4:0]  norm53_c32_hi  = clz32(norm53_hi32);
+  wire [4:0]  norm53_c32_lo  = clz32(norm53_lo32);
+  wire [5:0]  norm53_lz_c    = norm53_hinz ? {1'b0, norm53_c32_hi} : {1'b1, norm53_c32_lo};
   wire [52:0] norm53_shifted = norm53_val_q << norm53_lz_q;
 
   // --------------------------------------------------------------------------
@@ -703,6 +703,8 @@ module sukuna_fp_unit #(
   reg                fma_need_neg_q;
   reg                fma_res_sign_q;
 
+  reg [2:0]          fma_chunk_idx_q;
+  reg [31:0]         fma_chunk_word_q;
   reg [84:0]         fma_top85_q;
   reg                fma_coarse_st_q;
   reg [7:0]          fma_lzc_q;
@@ -877,9 +879,10 @@ module sukuna_fp_unit #(
       fma_coarse_st_c = 1'b0;
     end
   end
-  wire [7:0] fma_lzc_c = {fma_chunk_idx, clz32(fma_chunk_word)};
+  // Step FMA_ADD_STEP+5 combinational: 4-LUT balanced CLZ32 on REGISTERED fma_chunk_word_q
+  wire [7:0] fma_lzc_c = {fma_chunk_idx_q, clz32(fma_chunk_word_q)};
 
-  // Step FMA_ADD_STEP+5 combinational: Fine 85-bit left shift (0..31) & exponent/subnormal shift calc
+  // Step FMA_ADD_STEP+6 combinational: Fine 85-bit left shift (0..31) & exponent/subnormal shift calc
   wire [84:0]        fma_norm85    = fma_top85_q << fma_lzc_q[4:0];
   wire [52:0]        fma_sig53_c   = is_sp_q ? {29'd0, fma_norm85[84:61]} : fma_norm85[84:32];
   wire               fma_unb_g_c   = is_sp_q ? fma_norm85[60] : fma_norm85[31];
@@ -1221,15 +1224,15 @@ module sukuna_fp_unit #(
 
   // Shared 3-stage rounder trigger strobes
   wire [6:0] div_load_step = is_sp_q ? 7'd31 : 7'd60;
-  wire st_rnd1 = (op_q_fma_path && (step_q == (FMA_ADD_STEP + 7'd6))) ||
+  wire st_rnd1 = (op_q_fma_path && (step_q == (FMA_ADD_STEP + 7'd7))) ||
                  (op_q_fdiv     && (step_q == (div_load_step + 7'd1))) ||
                  (op_q_fcvt_sd  && (step_q == 7'd2)) ||
                  (op_q_i2f      && (step_q == 7'd3));
-  wire st_rnd2 = (op_q_fma_path && (step_q == (FMA_ADD_STEP + 7'd7))) ||
+  wire st_rnd2 = (op_q_fma_path && (step_q == (FMA_ADD_STEP + 7'd8))) ||
                  (op_q_fdiv     && (step_q == (div_load_step + 7'd2))) ||
                  (op_q_fcvt_sd  && (step_q == 7'd3)) ||
                  (op_q_i2f      && (step_q == 7'd4));
-  wire st_rnd3 = (op_q_fma_path && (step_q == (FMA_ADD_STEP + 7'd8))) ||
+  wire st_rnd3 = (op_q_fma_path && (step_q == (FMA_ADD_STEP + 7'd9))) ||
                  (op_q_fdiv     && (step_q == (div_load_step + 7'd3))) ||
                  (op_q_fcvt_sd  && (step_q == 7'd4)) ||
                  (op_q_i2f      && (step_q == 7'd5));
@@ -1280,6 +1283,8 @@ module sukuna_fp_unit #(
       fma_acc_c_q      <= 1'b0;
       fma_need_neg_q   <= 1'b0;
       fma_res_sign_q   <= 1'b0;
+      fma_chunk_idx_q  <= 3'd0;
+      fma_chunk_word_q <= 32'd0;
       fma_top85_q      <= 85'd0;
       fma_coarse_st_q  <= 1'b0;
       fma_lzc_q        <= 8'd0;
@@ -1333,14 +1338,14 @@ module sukuna_fp_unit #(
         if (is_addsub_op) begin
           // FADD(a, b) = a * (+1.0) + b; FSUB(a, b) = a * (+1.0) - b
           fma_mb_q    <= {1'b1, 52'd0};
-          fma_eb_q    <= 13'sd0;
+          fma_eb_q    <= u_bias;
           fma_sb_q    <= 1'b0;
           fma_bz_q    <= 1'b0;
           fma_binf_q  <= 1'b0;
           fma_bnan_q  <= 1'b0;
           fma_bsnan_q <= 1'b0;
           fma_mc_q    <= {!ub_exp_zero, ub_frac};
-          fma_ec_q    <= ub_exp;
+          fma_ec_q    <= ub_rexp_eff;
           fma_sc_q    <= ub_sign;
           fma_raw_c_q <= is_sp ? {32'h7FFFFFFF, box_b_sp[30:0]} : fpr_src2_i[62:0];
           fma_cz_q    <= ub_zero;
@@ -1350,14 +1355,14 @@ module sukuna_fp_unit #(
         end else if (is_fmul) begin
           // FMUL(a, b) = a * b + (sign(a)^sign(b))*0.0 (preserves exact signed zero in all RMs!)
           fma_mb_q    <= {!ub_exp_zero, ub_frac};
-          fma_eb_q    <= ub_exp;
+          fma_eb_q    <= ub_rexp_eff;
           fma_sb_q    <= ub_sign;
           fma_bz_q    <= ub_zero;
           fma_binf_q  <= ub_inf;
           fma_bnan_q  <= ub_nan;
           fma_bsnan_q <= ub_snan;
           fma_mc_q    <= 53'd0;
-          fma_ec_q    <= u_emin;
+          fma_ec_q    <= 13'sd1;
           fma_sc_q    <= ua_sign ^ ub_sign;
           fma_raw_c_q <= 63'd0;
           fma_cz_q    <= 1'b1;
@@ -1366,14 +1371,14 @@ module sukuna_fp_unit #(
           fma_csnan_q <= 1'b0;
         end else begin
           fma_mb_q    <= {!ub_exp_zero, ub_frac};
-          fma_eb_q    <= ub_exp;
+          fma_eb_q    <= ub_rexp_eff;
           fma_sb_q    <= ub_sign;
           fma_bz_q    <= ub_zero;
           fma_binf_q  <= ub_inf;
           fma_bnan_q  <= ub_nan;
           fma_bsnan_q <= ub_snan;
           fma_mc_q    <= {!uc_exp_zero, uc_frac};
-          fma_ec_q    <= uc_exp;
+          fma_ec_q    <= uc_rexp_eff;
           fma_sc_q    <= uc_sign;
           fma_raw_c_q <= is_sp ? {32'h7FFFFFFF, box_c_sp[30:0]} : fpr_src3_i[62:0];
           fma_cz_q    <= uc_zero;
@@ -1410,12 +1415,12 @@ module sukuna_fp_unit #(
             norm53_val_q <= norm53_in;
           end else if (step_q == 7'd3) begin
             fma_mb_q     <= norm53_shifted;
-            fma_eb_q     <= fma_eb_q - $signed({7'd0, norm53_lz_q});
+            fma_eb_q     <= fma_eb_q - fma_bias_q - $signed({7'd0, norm53_lz_q});
             norm53_lz_q  <= norm53_lz_c;
             norm53_val_q <= norm53_in;
           end else if (step_q == 7'd4) begin
             fma_mc_q    <= norm53_shifted;
-            fma_ec_q    <= fma_ec_q - $signed({7'd0, norm53_lz_q});
+            fma_ec_q    <= fma_ec_q - fma_bias_q - $signed({7'd0, norm53_lz_q});
             fma_p_exp_q <= fma_ea_q + fma_eb_q;
           end else if (step_q == 7'd5) begin
             fma_p_sign_q   <= fma_p_sign_c;
@@ -1448,11 +1453,14 @@ module sukuna_fp_unit #(
             fma_acc_hi_q   <= fma_need_neg_q ? fma_add82_s[81:0] : fma_acc_hi_q;
             fma_res_sign_q <= fma_need_neg_q ? fma_p_sign_q : (fma_eff_sub_q ? fma_c_sign_q : fma_p_sign_q);
           end else if (step_q == (FMA_ADD_STEP + 7'd4)) begin
-            fma_top85_q     <= fma_top85_c;
-            fma_coarse_st_q <= fma_coarse_st_c;
-            fma_lzc_q       <= fma_lzc_c;
-            fma_sum_zero_q  <= fma_mag_zero_c;
+            fma_chunk_idx_q  <= fma_chunk_idx;
+            fma_chunk_word_q <= fma_chunk_word;
+            fma_top85_q      <= fma_top85_c;
+            fma_coarse_st_q  <= fma_coarse_st_c;
+            fma_sum_zero_q   <= fma_mag_zero_c;
           end else if (step_q == (FMA_ADD_STEP + 7'd5)) begin
+            fma_lzc_q        <= fma_lzc_c;
+          end else if (step_q == (FMA_ADD_STEP + 7'd6)) begin
             fma_sig53_q      <= fma_sig53_c;
             fma_unb_g_q      <= fma_unb_g_c;
             fma_unb_st_q     <= fma_unb_st_c;
@@ -1475,7 +1483,7 @@ module sukuna_fp_unit #(
             norm53_val_q <= norm53_in;
           end else if (step_q == 7'd3) begin
             fma_mb_q <= norm53_shifted;
-            fma_eb_q <= fma_eb_q - $signed({7'd0, norm53_lz_q});
+            fma_eb_q <= fma_eb_q - fma_bias_q - $signed({7'd0, norm53_lz_q});
           end else if (step_q == 7'd4) begin
             div_rem_q      <= {1'b0, fma_ma_q};
             div_den_q      <= {1'b0, fma_mb_q};

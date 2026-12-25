@@ -345,12 +345,6 @@ module sukuna_stage_id #(
   wire l0_illegal_inst = !if2_fault0_i && !l0_legal_op;
   wire l0_has_id_exc   = if2_fault0_i || l0_illegal_inst;
 
-  // Restrict dual-issue Slot 0 to single-cycle ALU ops (no shift/mul/div) so Slot 0 always commits strictly before Slot 1
-  wire l0_multicycle_int = ((is_op0 || is_op32_0) && (funct7_0 == 7'b0000001)) ||
-                           ((is_op0 || is_op32_0 || is_op_imm0 || is_opi32_0) && ((funct3_0 == 3'b001) || (funct3_0 == 3'b101)));
-  wire single_issue_l0 = is_sys0 || is_branch0 || is_jal0 || is_jalr0 || is_fence0 ||
-                         is_amo0 || is_fp_op0 || is_fma0 || is_fp_load0 || is_fp_store0 || l0_has_id_exc || l0_multicycle_int;
-
   wire l0_is_ma  = !l0_has_id_exc && (is_load0 || is_store0 || is_amo0 || is_cbo0);
   wire l0_is_int = !l0_has_id_exc && !l0_is_ma && !is_sys0 && !is_fence0;
 
@@ -368,16 +362,24 @@ module sukuna_stage_id #(
   wire [XLEN-1:0] imm_s1 = {{52{if2_inst1_i[31]}}, if2_inst1_i[31:25], if2_inst1_i[11:7]};
   wire [XLEN-1:0] imm_l1 = is_store1 ? imm_s1 : imm_i1;
 
-  // Dual-Issue Pairing: Lane 0 = pure INT, Lane 1 = Integer Load/Store, no RAW/WAW
-  wire raw_hazard = l0_writes_rd && (if2_inst0_i[11:7] != 5'd0) &&
+  // Dual-Issue Pairing: Lane 0 = legal single-cycle INT ALU (no l0_legal_op / is_cbo0 chain!), Lane 1 = Integer Load/Store, no RAW/WAW
+  wire l0_dual_elig = !if2_fault0_i && (
+                      is_lui0 || is_auipc0 ||
+                      (is_op_imm0 && (funct3_0 != 3'b001) && (funct3_0 != 3'b101)) ||
+                      (is_opi32_0 && (funct3_0 == 3'b000)) ||
+                      (is_op0 && (funct3_0 != 3'b001) && (funct3_0 != 3'b101) &&
+                       ((funct7_0 == 7'b0000000) || ((funct7_0 == 7'b0100000) && (funct3_0 == 3'b000)))) ||
+                      (is_op32_0 && (funct3_0 == 3'b000) &&
+                       ((funct7_0 == 7'b0000000) || (funct7_0 == 7'b0100000))));
+
+  wire raw_hazard = (if2_inst0_i[11:7] != 5'd0) &&
                     ((if2_inst1_i[19:15] == if2_inst0_i[11:7]) ||
                      (is_store1 && (if2_inst1_i[24:20] == if2_inst0_i[11:7])));
-  wire waw_hazard = l0_writes_rd && is_load1 && (if2_inst0_i[11:7] != 5'd0) &&
+  wire waw_hazard = is_load1 && (if2_inst0_i[11:7] != 5'd0) &&
                     (if2_inst0_i[11:7] == if2_inst1_i[11:7]);
 
   wire can_dual = if2_valid0_i && if2_valid1_i &&
-                  l0_is_int && l1_is_ma &&
-                  !single_issue_l0 &&
+                  l0_dual_elig && l1_is_ma &&
                   !raw_hazard && !waw_hazard;
 
   wire will_hold_slot1 = if2_valid0_i && if2_valid1_i && !can_dual;
@@ -385,7 +387,7 @@ module sukuna_stage_id #(
                           will_hold_slot1 ? 2'd1 : 2'd2;
 
   // Effective GPR source register indices (zeroed when instruction doesn't use them)
-  wire no_rs1_0 = is_lui0 || is_auipc0 || is_jal0 || (is_fence0 && !is_cbo0) || is_fma0 ||
+  wire no_rs1_0 = is_lui0 || is_auipc0 || is_jal0 || (is_fence0 && (funct3_0 != 3'b010)) || is_fma0 ||
                   (is_sys0 && (funct3_0 == 3'b000 || funct3_0[2]));
   wire no_rs2_0 = is_lui0 || is_auipc0 || is_jal0 || is_jalr0 || is_load0 ||
                   is_op_imm0 || is_opi32_0 || is_sys0 || is_fence0 || is_fma0 ||
@@ -608,7 +610,7 @@ module sukuna_stage_id #(
         ex_l0_fpr_src1_o     <= l0_fpr_src1_mux;
         ex_l0_fpr_src2_o     <= l0_fpr_src2_mux;
         ex_l0_fpr_src3_o     <= l0_fpr_src3_mux;
-        ex_l0_fp_uses_rm_o   <= l0_fp_uses_rm;
+        ex_l0_fp_uses_rm_o   <= !l0_has_id_exc && l0_fp_uses_rm && (funct3_0 == 3'b111);
         ex_l0_imm_o          <= imm_l0;
         ex_l0_alu_op_o       <= alu_op0_comb;
         ex_l0_mem_op_o       <= {amo_type0, (is_store0 || is_amo_write0), funct3_0};

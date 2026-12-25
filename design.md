@@ -597,7 +597,7 @@ DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスし�
 
 UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）は、**全 RV64FD 命令**について IEEE-754-2008 / RISC-V RV64FD 仕様に完全準拠しています（全 5 丸めモード `RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`、不正 `rm >= 5` トラップ、`.S` 厳格 NaN-boxing、正規 qNaN、非正規化数入出力、after-rounding tininess 判定、および 5 種 `fflags` [`NV/DZ/OF/UF/NX`] の `fcsr` 累積）：
 
-- **FMA / FADD / FSUB / FMUL (`.S`/`.D`, 19 サイクル @ `MUL_LAT=5`)**:
+- **FMA / FADD / FSUB / FMUL (`.S`/`.D`, 20 サイクル @ `MUL_LAT=5`)**:
   - `FADD`/`FSUB`（`a * 1.0 ± b`）および `FMUL`（`a * b + (sign(a)^sign(b))*0.0`）を既存の 4-DSP 53×53 `am_mul`（全 106-bit 積保持）共用 IEEE-754 単一丸め FMA データパスへ統合し、追加 DSP ゼロで全特殊値・符号付きゼロ・丸めモード・`fflags` を完全準拠化。
 - **FDIV (`.S`: 36 サイクル / `.D`: 65 サイクル) & FSQRT (`.S`: 32 サイクル / `.D`: 61 サイクル)**:
   - 共有 2 段 `norm53` 非正規化正規化器＋1-bit/cycle 回復型除算/開平 FSM＋共有 3 段 IEEE-754 丸め/パック器により、非正規化数入出力・剰余スティッキー・`DZ`/`NV`/`OF`/`UF`/`NX` を完全準拠化（追加 DSP ゼロ）。
