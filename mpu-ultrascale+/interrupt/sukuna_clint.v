@@ -99,7 +99,7 @@ module sukuna_clint #(
   integer r;
   always @(*) begin
     rdata_comb = 64'd0;
-    if (offset == 16'hBFF8) begin
+    if (offset[15:3] == 13'h17FF) begin
       rdata_comb = mtime_q;
     end else if (offset >= 16'h4000 && offset < MTIMECMP_END) begin
       for (r = 0; r < NUM_HARTS; r = r + 1) begin
@@ -107,7 +107,8 @@ module sukuna_clint #(
       end
     end else if (offset < MSIP_END) begin
       for (r = 0; r < NUM_HARTS; r = r + 1) begin
-        if (offset[3:2] == r[1:0]) rdata_comb = {63'd0, msip_q[r]};
+        if (offset[3:2] == r[1:0])
+          rdata_comb = offset[2] ? {31'd0, msip_q[r], 32'd0} : {63'd0, msip_q[r]};
       end
     end
   end
@@ -138,7 +139,7 @@ module sukuna_clint #(
 
       // MMIO Write Handling (byte-strobe masked per m-9)
       if (req_valid_i && req_write_i) begin
-        if (offset == 16'hBFF8) begin
+        if (offset[15:3] == 13'h17FF) begin
           mtime_q <= (mtime_q & ~wstrb_mask) | (req_wdata_i & wstrb_mask);
         end else if (offset < MSIP_END) begin
           for (i = 0; i < NUM_HARTS; i = i + 1) begin
