@@ -70,6 +70,8 @@ module sukuna_mmu #(
   wire [NUM_CLIENTS*(VADDR_WIDTH-2)-1:0]    refill_vaddr_flat;
   reg  [NUM_CLIENTS-1:0]                    refill_resp_valid;
   reg  [NUM_CLIENTS*2-1:0]                  refill_resp_id_flat;
+  reg  [NUM_CLIENTS*4-1:0]                  refill_resp_satp_mode_flat;
+  reg  [NUM_CLIENTS*16-1:0]                 refill_resp_asid_flat;
   reg  [NUM_CLIENTS*(PADDR_WIDTH-2)-1:0]    refill_paddr_flat;
   reg  [NUM_CLIENTS*7-1:0]                  refill_perm_flat;
   reg  [NUM_CLIENTS-1:0]                    refill_fault;
@@ -116,6 +118,8 @@ module sukuna_mmu #(
         .refill_vaddr_w_o   (refill_vaddr_flat[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .refill_resp_valid_i(refill_resp_valid[h]),
         .refill_resp_id_i   (refill_resp_id_flat[h*2 +: 2]),
+        .refill_resp_satp_mode_i(refill_resp_satp_mode_flat[h*4 +: 4]),
+        .refill_resp_asid_i (refill_resp_asid_flat[h*16 +: 16]),
         .refill_paddr_w_i   (refill_paddr_flat[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .refill_perm_i      (refill_perm_flat[h*7 +: 7]),
         .refill_fault_i     (refill_fault[h]),
@@ -149,6 +153,8 @@ module sukuna_mmu #(
         .refill_vaddr_w_o   (refill_vaddr_flat[(NUM_HARTS + h)*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .refill_resp_valid_i(refill_resp_valid[NUM_HARTS + h]),
         .refill_resp_id_i   (refill_resp_id_flat[(NUM_HARTS + h)*2 +: 2]),
+        .refill_resp_satp_mode_i(refill_resp_satp_mode_flat[(NUM_HARTS + h)*4 +: 4]),
+        .refill_resp_asid_i (refill_resp_asid_flat[(NUM_HARTS + h)*16 +: 16]),
         .refill_paddr_w_i   (refill_paddr_flat[(NUM_HARTS + h)*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .refill_perm_i      (refill_perm_flat[(NUM_HARTS + h)*7 +: 7]),
         .refill_fault_i     (refill_fault[NUM_HARTS + h]),
@@ -241,6 +247,8 @@ module sukuna_mmu #(
   // --------------------------------------------------------------------------
   wire                   l2_resp_valid;
   wire [1:0]             l2_resp_hart_id;
+  wire [3:0]             l2_resp_satp_mode;
+  wire [15:0]            l2_resp_asid;
   wire [PADDR_WIDTH-1:0] l2_resp_paddr;
   wire [6:0]             l2_resp_perm;
   wire                   l2_resp_fault;
@@ -274,6 +282,8 @@ module sukuna_mmu #(
     .req_ready_o        (l2_tlb_req_ready),
     .resp_valid_o       (l2_resp_valid),
     .resp_hart_id_o     (l2_resp_hart_id),
+    .resp_satp_mode_o   (l2_resp_satp_mode),
+    .resp_asid_o        (l2_resp_asid),
     .resp_paddr_o       (l2_resp_paddr),
     .resp_perm_o        (l2_resp_perm),
     .resp_fault_o       (l2_resp_fault),
@@ -326,18 +336,22 @@ module sukuna_mmu #(
   // --------------------------------------------------------------------------
   integer ri;
   always @(*) begin
-    refill_resp_valid   = {NUM_CLIENTS{1'b0}};
-    refill_resp_id_flat = {NUM_CLIENTS*2{1'b0}};
-    refill_paddr_flat   = {NUM_CLIENTS*(PADDR_WIDTH-2){1'b0}};
-    refill_perm_flat    = {NUM_CLIENTS*7{1'b0}};
-    refill_fault        = {NUM_CLIENTS{1'b0}};
-    refill_acc_fault    = {NUM_CLIENTS{1'b0}};
+    refill_resp_valid          = {NUM_CLIENTS{1'b0}};
+    refill_resp_id_flat        = {NUM_CLIENTS*2{1'b0}};
+    refill_resp_satp_mode_flat = {NUM_CLIENTS*4{1'b0}};
+    refill_resp_asid_flat      = {NUM_CLIENTS*16{1'b0}};
+    refill_paddr_flat          = {NUM_CLIENTS*(PADDR_WIDTH-2){1'b0}};
+    refill_perm_flat           = {NUM_CLIENTS*7{1'b0}};
+    refill_fault               = {NUM_CLIENTS{1'b0}};
+    refill_acc_fault           = {NUM_CLIENTS{1'b0}};
 
     if (l2_resp_valid && !arb_drop_resp_q && !winner_flushed) begin
       for (ri = 0; ri < NUM_CLIENTS; ri = ri + 1) begin
         if (arb_winner_q == ri[2:0]) begin
           refill_resp_valid[ri]                                    = 1'b1;
           refill_resp_id_flat[ri*2 +: 2]                           = arb_req_id_q;
+          refill_resp_satp_mode_flat[ri*4 +: 4]                    = l2_resp_satp_mode;
+          refill_resp_asid_flat[ri*16 +: 16]                       = l2_resp_asid;
           refill_paddr_flat[ri*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)] = l2_resp_paddr[PADDR_WIDTH-1:2];
           refill_perm_flat[ri*7 +: 7]                              = l2_resp_perm;
           refill_fault[ri]                                         = l2_resp_fault;
