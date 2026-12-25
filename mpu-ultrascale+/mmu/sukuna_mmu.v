@@ -66,8 +66,10 @@ module sukuna_mmu #(
   endgenerate
 
   wire [NUM_CLIENTS-1:0]                    refill_req;
+  wire [NUM_CLIENTS*2-1:0]                  refill_req_id_flat;
   wire [NUM_CLIENTS*(VADDR_WIDTH-2)-1:0]    refill_vaddr_flat;
   reg  [NUM_CLIENTS-1:0]                    refill_resp_valid;
+  reg  [NUM_CLIENTS*2-1:0]                  refill_resp_id_flat;
   reg  [NUM_CLIENTS*(PADDR_WIDTH-2)-1:0]    refill_paddr_flat;
   reg  [NUM_CLIENTS*7-1:0]                  refill_perm_flat;
   reg  [NUM_CLIENTS-1:0]                    refill_fault;
@@ -110,8 +112,10 @@ module sukuna_mmu #(
         .page_fault_o       (itlb_page_fault_o[h]),
         .acc_fault_o        (itlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[h]),
+        .refill_req_id_o    (refill_req_id_flat[h*2 +: 2]),
         .refill_vaddr_w_o   (refill_vaddr_flat[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .refill_resp_valid_i(refill_resp_valid[h]),
+        .refill_resp_id_i   (refill_resp_id_flat[h*2 +: 2]),
         .refill_paddr_w_i   (refill_paddr_flat[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .refill_perm_i      (refill_perm_flat[h*7 +: 7]),
         .refill_fault_i     (refill_fault[h]),
@@ -141,8 +145,10 @@ module sukuna_mmu #(
         .page_fault_o       (dtlb_page_fault_o[h]),
         .acc_fault_o        (dtlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[NUM_HARTS + h]),
+        .refill_req_id_o    (refill_req_id_flat[(NUM_HARTS + h)*2 +: 2]),
         .refill_vaddr_w_o   (refill_vaddr_flat[(NUM_HARTS + h)*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .refill_resp_valid_i(refill_resp_valid[NUM_HARTS + h]),
+        .refill_resp_id_i   (refill_resp_id_flat[(NUM_HARTS + h)*2 +: 2]),
         .refill_paddr_w_i   (refill_paddr_flat[(NUM_HARTS + h)*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .refill_perm_i      (refill_perm_flat[(NUM_HARTS + h)*7 +: 7]),
         .refill_fault_i     (refill_fault[NUM_HARTS + h]),
@@ -156,6 +162,7 @@ module sukuna_mmu #(
   // Round-Robin Arbiter for 2*NUM_HARTS L1-TLBs requesting Shared L2-TLB
   // --------------------------------------------------------------------------
   reg [2:0]              arb_winner_q;
+  reg [1:0]              arb_req_id_q;
   reg [2:0]              arb_rr_q;
   reg                    arb_busy_q;
   reg                    arb_drop_resp_q;
@@ -209,11 +216,14 @@ module sukuna_mmu #(
   wire [1:0] winner_hart     = (arb_winner_q >= NUM_HARTS[2:0]) ?
                                (arb_winner_q[1:0] - NUM_HARTS[1:0]) : arb_winner_q[1:0];
   reg        winner_flushed;
+  reg        next_grant_flushed;
   integer fh;
   always @(*) begin
-    winner_flushed = 1'b0;
+    winner_flushed     = 1'b0;
+    next_grant_flushed = 1'b0;
     for (fh = 0; fh < NUM_HARTS; fh = fh + 1) begin
-      if (winner_hart == fh[1:0]) winner_flushed = sfence_flush_q[fh];
+      if (winner_hart == fh[1:0])     winner_flushed     = sfence_flush_q[fh];
+      if (next_grant_hart == fh[1:0]) next_grant_flushed = sfence_flush_q[fh];
     end
   end
 
@@ -314,20 +324,22 @@ module sukuna_mmu #(
   // --------------------------------------------------------------------------
   integer ri;
   always @(*) begin
-    refill_resp_valid = {NUM_CLIENTS{1'b0}};
-    refill_paddr_flat = {NUM_CLIENTS*(PADDR_WIDTH-2){1'b0}};
-    refill_perm_flat  = {NUM_CLIENTS*7{1'b0}};
-    refill_fault      = {NUM_CLIENTS{1'b0}};
-    refill_acc_fault  = {NUM_CLIENTS{1'b0}};
+    refill_resp_valid   = {NUM_CLIENTS{1'b0}};
+    refill_resp_id_flat = {NUM_CLIENTS*2{1'b0}};
+    refill_paddr_flat   = {NUM_CLIENTS*(PADDR_WIDTH-2){1'b0}};
+    refill_perm_flat    = {NUM_CLIENTS*7{1'b0}};
+    refill_fault        = {NUM_CLIENTS{1'b0}};
+    refill_acc_fault    = {NUM_CLIENTS{1'b0}};
 
     if (l2_resp_valid && !arb_drop_resp_q && !winner_flushed) begin
       for (ri = 0; ri < NUM_CLIENTS; ri = ri + 1) begin
         if (arb_winner_q == ri[2:0]) begin
-          refill_resp_valid[ri] = 1'b1;
+          refill_resp_valid[ri]                                    = 1'b1;
+          refill_resp_id_flat[ri*2 +: 2]                           = arb_req_id_q;
           refill_paddr_flat[ri*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)] = l2_resp_paddr[PADDR_WIDTH-1:2];
           refill_perm_flat[ri*7 +: 7]                              = l2_resp_perm;
-          refill_fault[ri]      = l2_resp_fault;
-          refill_acc_fault[ri]  = l2_resp_acc_fault;
+          refill_fault[ri]                                         = l2_resp_fault;
+          refill_acc_fault[ri]                                     = l2_resp_acc_fault;
         end
       end
     end
@@ -336,6 +348,7 @@ module sukuna_mmu #(
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       arb_winner_q         <= 3'd0;
+      arb_req_id_q         <= 2'd0;
       arb_rr_q             <= 3'd0;
       arb_busy_q           <= 1'b0;
       arb_drop_resp_q      <= 1'b0;
@@ -348,8 +361,9 @@ module sukuna_mmu #(
         arb_drop_resp_q <= 1'b1;
       end
 
-      if (!arb_busy_q && next_grant_found) begin
+      if (!arb_busy_q && next_grant_found && !next_grant_flushed) begin
         arb_winner_q         <= next_grant;
+        arb_req_id_q         <= refill_req_id_flat[next_grant*2 +: 2];
         arb_rr_q             <= next_rr_ptr;
         arb_busy_q           <= 1'b1;
         arb_drop_resp_q      <= 1'b0;
