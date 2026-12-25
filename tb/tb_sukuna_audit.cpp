@@ -155,6 +155,7 @@ int main(int argc, char **argv) {
     cycles++;
   }
 
+  u->final();
   delete u;
   if (!done) { printf("TIMEOUT after %lu cycles\n", (unsigned long)cycles); return 3; }
   if (bad_bursts > 0) { printf("FAIL: %d bad cache-line bursts\n", bad_bursts); return 1; }

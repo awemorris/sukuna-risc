@@ -61,6 +61,7 @@ module sukuna_csr_unit #(
   input  wire [3:0]             exception_exc_code_i,
   input  wire [5:0]             exception_cause_i,
   input  wire [XLEN-1:0]        exception_pc_i,
+  input  wire [XLEN-1:0]        flush_next_pc_i,
   input  wire [XLEN-1:0]        exception_tval_i,
 
   input  wire                   mret_valid_i,
@@ -302,10 +303,13 @@ module sukuna_csr_unit #(
   wire [XLEN-1:0] s_trap_pc = (stvec_q[1:0] == 2'b01 && exception_is_irq_i) ? s_tvec_vec : s_tvec_base;
   wire [XLEN-1:0] m_trap_pc = (mtvec_q[1:0] == 2'b01 && exception_is_irq_i) ? m_tvec_vec : m_tvec_base;
 
+  // Non-exception flushes (sfence.vma / fence.i / flushing CSR) always originate on Lane 0
+  // and redirect to pre-registered flush_next_pc_i (int_pc_q + 4), removing the 64-bit CARRY8
+  // adder from the WB irq_taken / ma_busy -> redirect_pc_q critical path.
   assign trap_target_pc_o = exception_valid_i ? (trap_to_s ? s_trap_pc : m_trap_pc) :
                             mret_valid_i      ? mepc_q :
                             sret_valid_i      ? sepc_q :
-                            (exception_pc_i + 64'd4);
+                            flush_next_pc_i;
 
   // --------------------------------------------------------------------------
   // Interrupt Evaluation & Prioritization
@@ -539,5 +543,30 @@ module sukuna_csr_unit #(
       end
     end
   end
+
+`ifndef SYNTHESIS
+  reg [63:0] eq_flush_pc_checks_q;
+  reg [63:0] eq_flush_pc_mismatches_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_flush_pc_checks_q     <= 64'd0;
+      eq_flush_pc_mismatches_q <= 64'd0;
+    end else if (trap_flush_o && !exception_valid_i) begin
+      eq_flush_pc_checks_q <= eq_flush_pc_checks_q + 64'd1;
+      if (flush_next_pc_i !== (exception_pc_i + 64'd4)) begin
+        eq_flush_pc_mismatches_q <= eq_flush_pc_mismatches_q + 64'd1;
+        $display("ERROR [hart %0d] flush_next_pc_i mismatch: got=%016x exp=%016x",
+                 HART_ID, flush_next_pc_i, exception_pc_i + 64'd4);
+        $fatal(1, "flush_next_pc_i equivalence monitor failed");
+      end
+    end
+  end
+  final begin
+    if (eq_flush_pc_checks_q != 64'd0 || eq_flush_pc_mismatches_q != 64'd0) begin
+      $display("EQ_MON [hart %0d]: checks=%0d mismatches=%0d",
+               HART_ID, eq_flush_pc_checks_q, eq_flush_pc_mismatches_q);
+    end
+  end
+`endif
 
 endmodule

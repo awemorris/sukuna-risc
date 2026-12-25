@@ -160,10 +160,8 @@ module sukuna_stage_wb #(
   assign trap_cause_o    = l0_force_irq_i ? l0_force_irq_cause_i :
                            irq_taken      ? interrupt_cause_i :
                                             exc_cause_only;
-  assign trap_pc_o    = irq_taken      ? inst_pc :
-                        lane0_has_trap ? ((older_is_l1 && lane1_has_trap) ? l1_pc_i : l0_pc_i) :
-                        lane1_has_trap ? l1_pc_i :
-                                         l0_pc_i;
+  wire trap_pc_sel_l1 = !irq_taken && lane1_has_trap && (!lane0_has_trap || older_is_l1);
+  assign trap_pc_o    = trap_pc_sel_l1 ? l1_pc_i : inst_pc;
   assign trap_tval_o  = irq_taken ? {XLEN{1'b0}} :
                         (older_has_trap ? (older_is_l1 ? l1_tval_i : l0_tval_i) :
                                           (older_is_l1 ? l0_tval_i : l1_tval_i));
