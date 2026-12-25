@@ -167,6 +167,7 @@ module sukuna_agu_eu #(
   // Stage 1 Registers (ADDR -> MA1)
   reg                     s1_valid_q;        /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     s1_is_sc_q;
+  reg                     s1_is_amo_any_q;
   reg                     s1_is_cbo_q;
   reg                     s1_l1d_elig_q;
   reg [1:0]               s1_cbo_op_q;
@@ -519,13 +520,18 @@ module sukuna_agu_eu #(
   assign resp_cause_o      = buf_cause_q;
   assign resp_tval_o       = buf_tval_q;
 
-  // Stage-1 Exception Detection (Misaligned 4/6 OR DTLB Page Fault 13/15 — suppresses L1D/MMIO!)
+  // Stage-1 Exception Detection (Misaligned 4/6, DTLB Page/PTW Fault 13/15/5/7, OR Uncached AMO/LR/SC Access Fault 5/7 — suppresses L1D/MMIO!)
   // Per RISC-V Zicbom §2.3, all cbo.* page faults report Store/AMO Page Fault (cause 15) with tval = rs1.
-  wire s1_dtlb_fault = s1_valid_q && !s1_misaligned_q && dtlb_hit_i && dtlb_fault_i;
+  // All uncached regions (outside [DDR_BASE, DDR_END), incl. CLINT/PLIC/MMIO/OCM/BootROM) are AMONone/RsrvNone:
+  //   lr.{w,d} -> Load Access Fault (5); sc.{w,d} (regardless of reservation) & amo* -> Store/AMO Access Fault (7).
+  wire s1_dtlb_fault    = s1_valid_q && !s1_misaligned_q && dtlb_hit_i && dtlb_fault_i;
+  wire s1_unc_amo_fault = s1_valid_q && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i &&
+                          is_uncached && s1_is_amo_any_q;
   wire s1_has_exc    = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_valid_q &&
-                       (s1_misaligned_q || s1_dtlb_fault);
+                       (s1_misaligned_q || s1_dtlb_fault || s1_unc_amo_fault);
   wire [5:0]      s1_exc_cause = s1_misaligned_q  ? (s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED) :
-                                 dtlb_acc_fault_i ? ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT) :
+                                 (dtlb_acc_fault_i || s1_unc_amo_fault)
+                                                  ? ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT) :
                                                     ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_PAGE_FAULT : `EXC_LOAD_PAGE_FAULT);
   wire [XLEN-1:0] s1_vaddr_full = {s1_vaddr_w_q, s1_addr_lsb_q[1:0]};
 
@@ -567,7 +573,7 @@ module sukuna_agu_eu #(
   wire amo_rdata_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_alu_amo_q;
   wire res_paddr_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_lr_q;
   wire s1_launch_s2  = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_l1d_elig_q &&
-                       dtlb_hit_i && !dtlb_fault_i && (is_uncached || l1d_req_ready_i);
+                       dtlb_hit_i && !dtlb_fault_i && !s1_unc_amo_fault && (is_uncached || l1d_req_ready_i);
   // Single-LUT6 s1_valid_q clear condition on dtlb_hit_i/dtlb_fault_i (breaks 3-LUT cascade!)
   wire s1_clear_now  = !s2_valid_q && !cbo_active_q &&
                        (s1_misaligned_q || (dtlb_hit_i && (dtlb_fault_i || !s1_l1d_elig_q || is_uncached || l1d_req_ready_i)));
@@ -598,7 +604,7 @@ module sukuna_agu_eu #(
 
   wire fpr_wb_en = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_writes_fpr_q;
 
-  wire [1:0] state_idle_no_s2 = (s1_valid_q && s1_is_sc && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i) ? S_AGU_SC : S_AGU_IDLE;
+  wire [1:0] state_idle_no_s2 = (s1_valid_q && s1_is_sc && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached) ? S_AGU_SC : S_AGU_IDLE;
   wire [1:0] state_if_l1d_resp = (agu_state_q == S_AGU_IDLE) ?
     (s2_valid_q ? ((s2_is_alu_amo_q && !s2_resp_err && (!s2_is_uncached_q || uncached_resp_valid_i)) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
     (agu_state_q == S_AGU_SC) ? (!sc_match ? S_AGU_IDLE : (l1d_req_ready_i ? S_AGU_STORE : S_AGU_SC)) :
@@ -615,6 +621,7 @@ module sukuna_agu_eu #(
     if (!rst_ni) begin
       s1_valid_q        <= 1'b0;
       s1_is_sc_q        <= 1'b0;
+      s1_is_amo_any_q   <= 1'b0;
       s1_is_cbo_q       <= 1'b0;
       s1_l1d_elig_q     <= 1'b0;
       s1_cbo_op_q       <= `CBO_NONE;
@@ -766,6 +773,7 @@ module sukuna_agu_eu #(
       end
       if (s1_accept_rdy) begin
         s1_is_sc_q        <= (req_op_i[7:4] == `AMO_SC);
+        s1_is_amo_any_q   <= req_is_amo_any;
         s1_is_cbo_q       <= req_is_cbo;
         s1_cbo_op_q       <= req_cbo_op_enc;
         s1_is_store_amo_q <= req_is_cbo ? 1'b0 : req_is_st_amo;
