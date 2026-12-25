@@ -1,5 +1,5 @@
 /*
- * Standalone PLIC Atomic Claim (S-7) & Complete Enable Check (r-3) Testbench
+ * Standalone PLIC Atomic Claim & Complete Enable Check Testbench
  */
 #include <cstdint>
 #include <cstdio>
@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
   u = new Vsukuna_plic;
   int fails = 0;
 
-  // Test 1 (S-7): 2 contexts claiming the same enabled source with gap 1..8 cycles, phase 0..5
+  // Test 1: 2 contexts claiming the same enabled source with gap 1..8 cycles, phase 0..5
   for (int phase = 0; phase < 6; phase++) {
     for (int gap = 1; gap <= 8; gap++) {
       u->rst_ni = 0; u->req_valid_i = 0; u->ext_irq_i = 0;
@@ -50,13 +50,13 @@ int main(int argc, char **argv) {
       for (int i = 1; i < gap; i++) tick();
       uint32_t c1 = rd(0x201004);
       if (c0 != 1 || c1 != 0) {
-        fprintf(stderr, "FAIL S-7 phase=%d gap=%d: c0=%u c1=%u (want 1, 0)\n", phase, gap, c0, c1);
+        fprintf(stderr, "FAIL atomic-claim phase=%d gap=%d: c0=%u c1=%u (want 1, 0)\n", phase, gap, c0, c1);
         fails++;
       }
     }
   }
 
-  // Test 2 (r-3): Complete from context where source is disabled must NOT release claimed gateway
+  // Test 2: Complete from context where source is disabled must NOT release claimed gateway
   u->rst_ni = 0; u->req_valid_i = 0; u->ext_irq_i = 0;
   for (int i = 0; i < 4; i++) tick();
   u->rst_ni = 1;
@@ -67,19 +67,19 @@ int main(int argc, char **argv) {
   u->ext_irq_i = (1u << 2);
   for (int i = 0; i < 12; i++) tick();
   uint32_t c0 = rd(0x200004);
-  if (c0 != 2) { fprintf(stderr, "FAIL r-3 initial claim: got %u\n", c0); fails++; }
+  if (c0 != 2) { fprintf(stderr, "FAIL complete-enable initial claim: got %u\n", c0); fails++; }
   wr(0x201004, 2); // Bogus complete from disabled Context 1 -> must be ignored
   for (int i = 0; i < 12; i++) tick();
   uint32_t c0_again = rd(0x200004);
-  if (c0_again != 0) { fprintf(stderr, "FAIL r-3 bogus complete re-triggered src 2: got %u\n", c0_again); fails++; }
+  if (c0_again != 0) { fprintf(stderr, "FAIL complete-enable bogus complete re-triggered src 2: got %u\n", c0_again); fails++; }
   wr(0x200004, 2); // Valid complete from Context 0 -> level IRQ re-pends
   for (int i = 0; i < 12; i++) tick();
   uint32_t c0_valid = rd(0x200004);
-  if (c0_valid != 2) { fprintf(stderr, "FAIL r-3 valid complete did not re-pend: got %u\n", c0_valid); fails++; }
+  if (c0_valid != 2) { fprintf(stderr, "FAIL complete-enable valid complete did not re-pend: got %u\n", c0_valid); fails++; }
 
   delete u;
   if (fails == 0) {
-    printf("tb_plic_atomic: ALL PASS (48/48 S-7 atomic claim + r-3 complete enable)\n");
+    printf("tb_plic_atomic: ALL PASS (48/48 atomic claim + complete enable)\n");
     return 0;
   }
   printf("tb_plic_atomic: %d FAILURES\n", fails);

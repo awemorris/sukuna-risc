@@ -1,15 +1,15 @@
 /*
- * Consolidated Sukuna RISC Audit Regression Harness (WS048)
+ * Consolidated Sukuna RISC Regression Harness
  * AXI4 slave matching mp_soc_xbar.v memory map:
  *   0x8000_0000 .. 0x80EF_FFFF : 15 MiB DDR4 RAM (OKAY)
- *   0x80F0_0000 .. 0x80FF_FFFF : 1 MiB DDR4 Fault Window (answers DECERR on cache-line refill -> tests m-10)
+ *   0x80F0_0000 .. 0x80FF_FFFF : 1 MiB DDR4 Fault Window (answers DECERR on cache-line refill)
  *   0x1000_0000 W byte         : console char
  *   0x1000_0100 W 64-bit       : report value ("R <hex>")
  *   0x1000_0108 W 64-bit       : exit test with status
  *   0x1000_0110 W 32-bit       : drive ext_irq_i
  *   0x1000_0200 .. 0x1000_02FF : answers SLVERR (uncached access fault test)
  *   0x0_C000_0000 .. 0x0_C000_0FFF : unmapped (answers DECERR on both uncached & burst)
- *   0x4_0000_0000 .. 0x7_FFFF_FFFF : PCIe 64-bit MMIO window (flags error on cache-line burst -> tests S-8)
+ *   0x4_0000_0000 .. 0x7_FFFF_FFFF : PCIe 64-bit MMIO window (flags error on cache-line burst)
  */
 #include <cstdint>
 #include <cstdio>

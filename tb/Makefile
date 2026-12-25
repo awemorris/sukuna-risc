@@ -1,9 +1,9 @@
-# Consolidated Sukuna RISC Audit Regression Suite (WS048)
+# Consolidated Sukuna RISC Regression Suite
 ROOT := $(abspath $(CURDIR)/../../../../..)
 MPU  := $(ROOT)/rtl/soc/mp1/mpu/mpu-ultrascale+
 LIB  := $(ROOT)/rtl/lib/lib-v003-ultrascale+
 LIBY := $(shell find $(LIB) -type d | sed 's/^/-y /')
-WORK := /tmp/ws048_tb
+WORK := $(ROOT)/build/mp1-mpu-tb
 
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
@@ -36,9 +36,9 @@ $(WORK)/audit_suite.bin: sw/audit_suite.S sw/link.ld
 run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/audit_suite.bin
 	@echo "=== [1/3] audit_suite (normal AXI4) ==="
 	$(WORK)/obj_audit/Vsukuna_top +bin=$(WORK)/audit_suite.bin +max=4000000
-	@echo "=== [2/3] audit_suite (+scramble AXI4 S-5 check) ==="
+	@echo "=== [2/3] audit_suite (+scramble AXI4 RDATA check) ==="
 	$(WORK)/obj_audit/Vsukuna_top +bin=$(WORK)/audit_suite.bin +scramble +max=4000000
-	@echo "=== [3/3] tb_plic_atomic (S-7 & r-3) ==="
+	@echo "=== [3/3] tb_plic_atomic (atomic claim & complete enable) ==="
 	$(WORK)/obj_plic/Vsukuna_plic
 
 clean:

@@ -1,6 +1,6 @@
 # Sukuna-RISC アーキテクチャ詳細設計書 (design.md)
 
-本ドキュメントは、[README.md](file:///home/awe/sukuna-risc/README.md) で定義された基本コンセプト（RV64GC, 3-SMT, 非対称デュアルイシュー, L1/L2キャッシュ, MMU）に基づき、RTL実装に必要となる詳細ブロック、制御シグナル、データパス結線、パイプライン制御アルゴリズム、ストール・バブル挙動、およびシステム全体の統合ブロック図を定義します。
+本ドキュメントは、Sukuna-RISC の基本コンセプト（RV64G, 2-Hart SMT, 非対称デュアルイシュー, L1/L2キャッシュ, Sv39 MMU）に基づき、RTL実装に必要となる詳細ブロック、制御シグナル、データパス結線、パイプライン制御アルゴリズム、ストール・バブル挙動、およびシステム全体の統合ブロック図を定義します。
 
 ---
 
@@ -547,7 +547,7 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 
 ---
 
-## 8. 標準 RISC-V `Zicbom`（キャッシュブロック管理拡張: WS037 `Q-40`）
+## 8. 標準 RISC-V `Zicbom`（キャッシュブロック管理拡張）
 
 DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスしハードウェア I/O コヒーレンシ非搭載のデバイス）とのソフトウェアキャッシュ整合を RISC-V 標準命令で完結させるため、**`Zicbom` 拡張（キャッシュブロック長 = 64B）** を完全実装しています。
 
@@ -578,7 +578,7 @@ DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスし�
 - **アドレス**: `rs1` を仮想アドレス（VA）として使用し、64B 境界アラインされたキャッシュブロック `{PA[39:6], 6'b0}` に作用します。アドレス非整列例外（cause 4/6）は発生しません。
 - **Sv39 変換 & `MPRV`**: DTLB 経由で Sv39 変換を実行し、M-mode バイパスおよび `mstatus.MPRV=1` 時の `MPP` 変換を通常ロード/ストアと同一に尊重します。
 - **ページ権限検査**:
-  - `cbo.clean` / `cbo.flush` / `cbo.inval`（全モード共通、`V28-2` 修正済）: RISC-V CMO 仕様 §2.3 に準拠し、読出または書込権限（`A=1`, `U/SUM`, `R || (MXR && X)`）を検査し、**Dirty ビット（`D`）は検査・更新しません**（読出専用ページや `D=0` ページでも `cbo.inval` が成功します）。
+  - `cbo.clean` / `cbo.flush` / `cbo.inval`（全モード共通）: RISC-V CMO 仕様 §2.3 に準拠し、読出または書込権限（`A=1`, `U/SUM`, `R || (MXR && X)`）を検査し、**Dirty ビット（`D`）は検査・更新しません**（読出専用ページや `D=0` ページでも `cbo.inval` が成功します）。
   - いずれの権限違反・未マップ・非正規 VA でも **Store/AMO Page Fault（cause 15）** を送出し、`mtval`/`stval` には `rs1` の元仮想アドレスを格納します。
 - **非キャッシュ／非 DDR 物理アドレス (PMA)**: 変換後 PA が DDR4 ウィンドウ外（`PA < 0x8000_0000` または `PA >= 0xC000_0000`：BootROM/OCM/CLINT/PLIC/MMIO 等）の場合、L2 要求・AXI トラフィックを一切発行せず安全な no-op として即座にリタイアします。
 
@@ -593,7 +593,7 @@ DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスし�
 
 ---
 
-## 9. RV64FD 完全 IEEE-754 準拠共有 FPU（WS037 `Q-41` + WS040 `V28-1`）
+## 9. RV64FD 完全 IEEE-754 準拠共有 FPU
 
 UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）は、**全 RV64FD 命令**について IEEE-754-2008 / RISC-V RV64FD 仕様に完全準拠しています（全 5 丸めモード `RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`、不正 `rm >= 5` トラップ、`.S` 厳格 NaN-boxing、正規 qNaN、非正規化数入出力、after-rounding tininess 判定、および 5 種 `fflags` [`NV/DZ/OF/UF/NX`] の `fcsr` 累積）：
 
@@ -611,32 +611,32 @@ UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna
 
 ---
 
-## 10. フル監査ハードニング（WS048 `MG048`）
+## 10. 割り込み・PMA・バスエラー・特権動作の詳細仕様
 
-2026-12-25 監査（`S-1`〜`S-8`, `m-1`〜`m-10`, `r-1`〜`r-6`）に基づき、以下のアーキテクチャ準拠・安全性ハードニングを実施しています：
+Sukuna-RISC（UltraScale+ 版）における精密割り込み、キャッシュ整合、PMA、バスエラー伝播、および特権・CSR・MMU の動作仕様は以下のとおりです：
 
-- **精密割り込み & キャッシュ整合 (`S-1`, `S-2`, `S-3`, `S-5`, `S-7`)**:
+- **精密割り込み & キャッシュ整合**:
   - EX 段 `int_pc_q` を `!int_busy` でゲートし、複数サイクル整数命令（`sll`/`srl`/`sra`/`mul*`/`div*`/`rem*`）の WB 到達サイクルに割り込みが発生しても結果破棄時の `mepc`/`sepc` が常に当該命令を指すことを保証。
-  - L1I `refill_start` 時に victim way の `valid_q[miss_idx]` を即座にクリアし、リダイレクト中断による新タグ＋旧データ混在ヒットを根絶。
-  - EX 割り込みプリエンプト時に委譲判定（`l0_force_irq_deleg_q`）を `l0_force_irq_cause_q` と同期ラッチし、S 委譲割り込みと M 割り込みの競合を解消。
+  - L1I `refill_start` 時に victim way の `valid_q[miss_idx]` を即座にクリアし、リダイレクト中断による新タグ＋旧データ混在ヒットを防止。
+  - EX 割り込みプリエンプト時に委譲判定（`l0_force_irq_deleg_q`）を `l0_force_irq_cause_q` と同期ラッチし、S 委譲割り込みと M 割り込みの競合を防止。
   - AXI4 BIU の 512-bit キャッシュライン応答を常に 4 本のラッチ済みビートバッファ `{rdata_buf3_q..rdata_buf0_q}` から出力（`RVALID=0` 後の `m_axi_rdata` 非依存）。
-  - PLIC の Claim 読出しで `pending_q && !claimed_q` を原子的に再検証し、Claim 成立時に同一 ID を保持する全コンテキスト候補と進行中スキャンを無効化（および Complete 時の対象コンテキスト enable 検証 `r-3`）。
-- **フル物理アドレス PMA & バスエラー伝播 (`S-8`, `m-9`, `m-10`)**:
-  - `sukuna_defines.vh` に `SUKUNA_DDR_BASE = 40'h00_8000_0000` / `SUKUNA_DDR_END = 40'h00_C000_0000` を定義し、AGU の `is_uncached` と Zicbom `cbo_line_is_ddr` をフル PA 範囲比較化。オンチップ CLINT/PLIC デコードも `sel_addr[63:32] == 0` を要求し、4 GiB 超 PCIe 64-bit MMIO とのエイリアシング・誤キャッシュを完全防止。
+  - PLIC の Claim 読出しで `pending_q && !claimed_q` を原子的に再検証し、Claim 成立時に同一 ID を保持する全コンテキスト候補と進行中スキャンを無効化（および Complete 時の対象コンテキスト enable 検証）。
+- **フル物理アドレス PMA & バスエラー伝播**:
+  - `sukuna_defines.vh` に `SUKUNA_DDR_BASE = 40'h00_8000_0000` / `SUKUNA_DDR_END = 40'h00_C000_0000` を定義し、AGU の `is_uncached` と Zicbom `cbo_line_is_ddr` をフル PA 範囲比較化。オンチップ CLINT/PLIC デコードも `sel_addr[63:32] == 0` を要求し、4 GiB 超 PCIe 64-bit MMIO とのエイリアシング・誤キャッシュを防止。
   - BIU → L2 → L2 Arbiter → L1D/L1I/PTW → AGU/IF2/MMU へキャッシュラインリフィル時の AXI4 `rresp` エラーを完全伝播し、DECERR/SLVERR 時にエラーラインを L2/L1D/L1I/TLB へ未登録としたうえで精密アクセスフォルトを送出：
     - ロード / LR: Load Access Fault（cause 5、`mtval` = 仮想アドレス）
     - ALU AMO（`amoadd.d` 等）: Store/AMO Access Fault（cause 7、`mtval` = 仮想アドレス、AMO ロック即解放）
     - 命令フェッチ: Instruction Access Fault（cause 1、`mtval` = フェッチ PC）
     - Sv39 PTW ページテーブル読出し: 要求種別に応じた Access Fault（I-fetch: cause 1、Load: cause 5、Store/AMO/CBO: cause 7、`mtval` = 仮想アドレス）
-  - **非同期ライト系バスエラー方針（`m-10` 補足、RISC-V Unprivileged §1.6 / Privileged §3.6・§3.6.1 準拠）**:
-    - **(a) ストア・ライトミス時のリフィル（write-allocate）バスエラー**: **例外なし（精密／不精密とも非発行）・エラーログ CSR なし**。L2 はライン登録を抑止（`is_refill_wr` 無効化・`victim_ptr_q` 非更新）し、汚染ラインがキャッシュへ登録されることを防止します。L1D は 4 エントリ・ライトスルーストアバッファを持つためストア命令は L2 リフィル前にリタイア済みであり、RISC-V Unprivileged §1.6（精密例外境界）および Privileged §3.6 / §3.6.1（PMA 領域契約）上、リタイア後の非同期ストアエラーを精密トラップとして送出せず、有効 DDR4 PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)` の範囲外へのキャッシュ可能アクセス自体を `S-8` で禁止しています。
+  - **非同期ライト系バスエラー方針（RISC-V Unprivileged §1.6 / Privileged §3.6・§3.6.1 準拠）**:
+    - **(a) ストア・ライトミス時のリフィル（write-allocate）バスエラー**: **例外なし（精密／不精密とも非発行）・エラーログ CSR なし**。L2 はライン登録を抑止（`is_refill_wr` 無効化・`victim_ptr_q` 非更新）し、汚染ラインがキャッシュへ登録されることを防止します。L1D は 4 エントリ・ライトスルーストアバッファを持つためストア命令は L2 リフィル前にリタイア済みであり、RISC-V Unprivileged §1.6（精密例外境界）および Privileged §3.6 / §3.6.1（PMA 領域契約）上、リタイア後の非同期ストアエラーを精密トラップとして送出せず、有効 DDR4 PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)` の範囲外へのキャッシュ可能アクセス自体を PMA で禁止しています。
     - **(b) Dirty キャッシュライン書き戻し（eviction / `cbo.clean` / `cbo.flush`）バスエラー**: **例外なし・エラーログ CSR なし**。BIU は AXI4 `B` チャネル応答（`m_axi_bresp`）を受理してハンドシェイクを完了し L2 を `S_IDLE` へ戻します。Dirty ラインの生成は有効な DDR4 UMA PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)`（`0x0_8000_0000..0x0_BFFF_FFFF`）に厳密限定され（Privileged §3.6.1）、eviction 書き戻しはラインを汚した元ストア命令とは非同期に発生するためです（Unprivileged §1.6）。
   - CLINT `mtimecmp`/`mtime`/`msip` 書込で `req_wstrb_i` バイトストローブを厳密適用。
-- **RISC-V 特権・CSR・MMU 厳密準拠 (`S-4`, `S-6`, `m-1`〜`m-8`, `r-1`, `r-4`, `r-5`, `r-6`)**:
+- **RISC-V 特権・CSR・MMU 準拠**:
   - `sys_ma_stall` に `sys_csr_wen_q` を追加し、連続 CSR 書込→読出しで WB コミット後の最新値を保証。
   - `satp` の非対応 MODE（`0`/`8` 以外）書込を WARL により全体無視、`mstatus.MPP=2` 無視、`medeleg`/`mideleg`/`mie`/`mtvec`/`stvec` の予約ビットを WARL マスク、`mepc`/`sepc` 下位 2 ビットを 0 固定（IALIGN=32）。
   - 分岐/JALR の非整列ターゲット（`target[1]==1`）で Instruction Address Misaligned（cause 0）送出、U-mode `sfence.vma`・S-mode `TSR=1 sret`・予約 `SYSTEM`/`FP funct3` エンコーディングで Illegal Instruction（cause 2）送出、M-mode `TSR=1 sret` 正常実行、非委譲 S 割り込みの M トラップ cause 正確化、Vectored `mtvec`/`stvec` フル幅加算。
-  - L1-TLB リフィル開始時 ASID ラッチによるクロス ASID 汚染防止（`r-1`）、PTW の `PADDR_WIDTH` 超過 PPN フォルト検出（`r-5`）。
+  - L1-TLB リフィル開始時 ASID ラッチによるクロス ASID 汚染防止、PTW の `PADDR_WIDTH` 超過 PPN フォルト検出。
 
 
 

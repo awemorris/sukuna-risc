@@ -1,6 +1,7 @@
 /*
- * Consolidated Sukuna RISC Audit Regression Suite (WS048)
- * Verifies: S-1, S-2, S-3, S-4, S-6, S-8, m-1..m-10, r-4, r-5, r-6
+ * Consolidated Sukuna RISC Regression Suite
+ * Verifies: CSR forwarding, satp WARL, full-PA PMA, privilege/trap rules,
+ * bus-error propagation, precise multi-cycle IRQ, and full-CPU FMA/FSQRT.
  */
 #define DEV_REPORT 0x10000100
 #define DEV_EXIT   0x10000108
@@ -60,7 +61,7 @@ trap_catcher:
 	mret
 
 main:
-	/* === 1. S-4: Back-to-back CSR write -> read === */
+	/* === 1. Back-to-back CSR write -> read === */
 	li	t0, 0x1111
 	li	t1, 0x2222
 	csrw	sscratch, t0
@@ -77,7 +78,7 @@ main:
 	j	test_s6
 fail_s4: FAIL_CODE 0x04
 
-	/* === 2. S-6: satp unsupported MODE ignored as WARL === */
+	/* === 2. satp unsupported MODE ignored as WARL === */
 test_s6:
 	csrw	satp, zero
 	li	t0, (9 << 60) | 0x12345
@@ -95,7 +96,7 @@ test_s6:
 	j	test_s8
 fail_s6: FAIL_CODE 0x06
 
-	/* === 3. S-8: Full-PA PMA & upper-address CLINT/PLIC decode === */
+	/* === 3. Full-PA PMA & upper-address CLINT/PLIC decode === */
 test_s8:
 	li	t0, 0x480000000
 	ld	a0, 0(t0)		/* Must be uncached (TB flags error if burst!) */
@@ -112,9 +113,9 @@ test_s8:
 	j	test_m1_m3
 fail_s8: FAIL_CODE 0x08
 
-	/* === 4. m-1, m-2, m-3, m-4, m-5, m-6, m-7, m-8, m-9, m-10 === */
+	/* === 4. Privilege, CSR WARL, CLINT strobe, and access-fault checks === */
 test_m1_m3:
-	/* m-3: mstatus.MPP = 2 ignored */
+	/* mstatus.MPP = 2 ignored (WARL) */
 	li	t0, 0x1800
 	csrc	mstatus, t0
 	li	t0, 0x1000
@@ -125,7 +126,7 @@ test_m1_m3:
 	li	t1, 2
 	beq	a0, t1, fail_m3
 
-	/* m-1: sfence.vma in U-mode -> cause 2 */
+	/* sfence.vma in U-mode -> cause 2 */
 	ARM_TRAP 1f
 	ENTER_PRIV 0
 	sfence.vma
@@ -133,7 +134,7 @@ test_m1_m3:
 1:	li	t0, 2
 	bne	s8, t0, fail_m1
 
-	/* m-2: sret in S with TSR=1 -> cause 2; sret in M with TSR=1 -> succeeds */
+	/* sret in S with TSR=1 -> cause 2; sret in M with TSR=1 -> succeeds */
 	li	t0, (1 << 22)
 	csrs	mstatus, t0
 	la	t0, 2f
@@ -157,7 +158,7 @@ test_m1_m3:
 	li	t0, (1 << 22)
 	csrc	mstatus, t0
 
-	/* m-4: mepc/sepc bit 1 hardwired 0; jalr/branch misaligned -> cause 0 */
+	/* mepc/sepc bit 1 hardwired 0; jalr/branch misaligned -> cause 0 */
 	li	t0, 0x80001002
 	csrw	mepc, t0
 	csrr	a0, mepc
@@ -173,7 +174,7 @@ test_m1_m3:
 	ecall
 1:	bnez	s8, fail_m4
 
-	/* m-5: csrs sip, SSIP with mideleg[1]=0 ignored; non-delegated SSIP -> M mcause 0x8000..0001 */
+	/* csrs sip, SSIP with mideleg[1]=0 ignored; non-delegated SSIP -> M mcause 0x8000..0001 */
 	csrw	mideleg, zero
 	li	t0, 2
 	csrc	mip, t0
@@ -195,14 +196,14 @@ test_m1_m3:
 	li	t1, (1 << 63) | 1
 	bne	s8, t1, fail_m5
 
-	/* m-7: reserved ecall encoding with rd=1 -> cause 2 */
+	/* reserved ecall encoding with rd=1 -> cause 2 */
 	ARM_TRAP 1f
 	.word	0x000000f3
 	ecall
 1:	li	t0, 2
 	bne	s8, t0, fail_m7
 
-	/* m-8 & r-6: medeleg/mideleg/mtvec/mie WARL masks */
+	/* medeleg/mideleg/mtvec/mie WARL masks */
 	li	t0, -1
 	csrw	medeleg, t0
 	csrr	a0, medeleg
@@ -230,7 +231,7 @@ test_m1_m3:
 	bgeu	a0, t2, fail_m8
 	csrw	mtvec, t0
 
-	/* m-9: 32-bit store to CLINT mtimecmp preserves upper half */
+	/* 32-bit store to CLINT mtimecmp preserves upper half */
 	li	t0, CLINT_MTIMECMP
 	li	t1, 0x1111111122222222
 	sd	t1, 0(t0)
@@ -242,7 +243,7 @@ test_m1_m3:
 	li	t1, -1
 	sd	t1, 0(t0)
 
-	/* m-10: Uncached DECERR (0xC000_0000) AND Cached DDR Refill DECERR (0x80F0_0000) -> cause 5 */
+	/* Uncached DECERR (0xC000_0000) AND Cached DDR Refill DECERR (0x80F0_0000) -> cause 5 */
 	li	s2, 0xC0000000
 	ARM_TRAP 1f
 	ld	a0, 0(s2)
@@ -258,14 +259,14 @@ test_m1_m3:
 	bne	s8, t1, fail_m10
 	bne	s10, s2, fail_m10
 
-	/* r-4: Reserved FP funct3 (FSGNJ with rm=3) -> cause 2 */
+	/* Reserved FP funct3 (FSGNJ with rm=3) -> cause 2 */
 	ARM_TRAP 1f
 	.word	0x2210b053		/* fsgnj.d f0, f1, f1 with funct3=3 (reserved) */
 	ecall
 1:	li	t0, 2
 	bne	s8, t0, fail_r4
 
-	/* S-1: Multi-cycle divu/sll/mul under timer interrupt */
+	/* Multi-cycle divu/sll/mul under timer interrupt */
 	la	t0, irq_handler
 	csrw	mtvec, t0
 	csrw	mscratch, zero
@@ -297,7 +298,7 @@ test_m1_m3:
 	csrr	t1, mscratch
 	beqz	t1, fail_s1		/* Must have taken >= 1 timer interrupt */
 
-	/* FMA & FSQRT full-CPU-path verification (WS048 / Claude v69 §2) */
+	/* FMA & FSQRT full-CPU-path verification */
 	la	t0, trap_catcher
 	csrw	mtvec, t0
 	/* 1. mstatus.FS = 0 -> Illegal Instruction (cause 2) on fmadd.d & fsqrt.d */
