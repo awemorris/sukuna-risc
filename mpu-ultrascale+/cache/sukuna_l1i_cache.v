@@ -1,0 +1,316 @@
+// ============================================================================
+// Sukuna-RISC: Parametric N-Way Set Associative L1I Cache (Verilog 2005)
+// UltraScale+ 400 MHz Optimized:
+//   - Default 16KB 2-way (128 sets x 2 ways x 64B)
+//   - Tag RAM in Distributed RAM (am_ram_dist, PIPE=1 -> CLB FF output)
+//   - Data RAM in 1 x 64-bit wide Block RAM per way (DEPTH = SETS*8 = 1024):
+//       * Zero 8:1 doubleword read mux after BRAM (cuts ~0.45ns & ~512 LUTs!)
+//       * 8-beat shift-register refill write (zero refill mux LUTs)
+//       * Only 2 RAMB36E2 per way (4 BRAM36 total per L1I)
+// ============================================================================
+
+`timescale 1ns / 1ps
+`default_nettype none
+
+`include "sukuna_defines.vh"
+
+module sukuna_l1i_cache #(
+  parameter PADDR_WIDTH     = `PADDR_WIDTH,
+  parameter CACHE_LINE_BITS = `CACHE_LINE_BITS,  // 512 bits = 64 bytes
+  parameter CACHE_SIZE      = `L1I_SIZE_BYTES,   // 16384 bytes
+  parameter WAYS            = `L1I_WAYS,         // Default 2
+  parameter HART_ID         = 0
+)(
+  input  wire                       clk_i,
+  input  wire                       rst_ni,
+
+  // Pipeline IF Interface (Word-aligned: bits [1:0] omitted)
+  input  wire                       fetch_req_valid_i,
+  input  wire                       stall_i,
+  input  wire                       flush_i,
+  input  wire [PADDR_WIDTH-1:2]     fetch_paddr_w_i,
+  output wire                       fetch_resp_valid_o,
+  output wire [63:0]                fetch_inst_o,
+  output wire                       fetch_miss_o,
+
+  // Invalidation (FENCE.I)
+  input  wire                       fence_i_flush_i,
+
+  // L2 Refill Interface (Word-aligned: bits [1:0] omitted)
+  output wire                       refill_req_valid_o,
+  output wire [PADDR_WIDTH-1:2]     refill_line_paddr_w_o,
+  input  wire                       refill_req_ready_i,
+  input  wire                       refill_resp_valid_i,
+  input  wire [CACHE_LINE_BITS-1:0] refill_line_data_i
+);
+
+  // --------------------------------------------------------------------------
+  // Cache Geometry
+  // --------------------------------------------------------------------------
+  localparam SETS        = CACHE_SIZE / (WAYS * 64);
+  localparam INDEX_BITS  = (SETS <= 8)   ? 3 :
+                           (SETS <= 16)  ? 4 :
+                           (SETS <= 32)  ? 5 :
+                           (SETS <= 64)  ? 6 :
+                           (SETS <= 128) ? 7 :
+                           (SETS <= 256) ? 8 : 9;
+  localparam OFFSET_BITS = 6;
+  localparam TAG_WIDTH   = PADDR_WIDTH - INDEX_BITS - OFFSET_BITS;
+  localparam WAY_BITS    = (WAYS <= 2)  ? 1 :
+                           (WAYS <= 4)  ? 2 :
+                           (WAYS <= 8)  ? 3 : 4;
+  localparam integer MAX_WAY_IDX = WAYS - 1;
+
+  // --------------------------------------------------------------------------
+  // Control & Pipeline Registers
+  // --------------------------------------------------------------------------
+  reg                   req_valid_q;
+  reg                   miss_busy_q;
+  reg                   ref_wr_busy_q;
+  reg [2:0]             ref_beat_q;
+  reg [447:0]           refill_shift_q;
+  reg                   refill_req_valid_q;
+  reg                   discard_refill_q;
+  reg                   fence_i_flush_q;
+  reg                   refill_done_q;
+  reg [WAY_BITS-1:0]    victim_ptr_q;
+  reg [PADDR_WIDTH-1:2] s2_paddr_w_q;
+  reg [PADDR_WIDTH-1:2] miss_paddr_w_q;
+  reg [63:0]            refill_inst64_q;
+
+  // Zero-MUX VIPT lookup address (directly from IF1 pc_q[11:3] for 4-way 16KB!)
+  wire [INDEX_BITS-1:0]  look_idx     = fetch_paddr_w_i[5+INDEX_BITS:6];
+  wire [2:0]             look_dw      = fetch_paddr_w_i[5:3];
+
+  wire [TAG_WIDTH-1:0]   s2_tag       = s2_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
+
+  wire [INDEX_BITS-1:0]  miss_idx     = miss_paddr_w_q[5+INDEX_BITS:6];
+  wire [TAG_WIDTH-1:0]   miss_tag     = miss_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
+  wire [2:0]             miss_dw      = miss_paddr_w_q[5:3];
+
+  wire refill_start = miss_busy_q && !ref_wr_busy_q && refill_resp_valid_i && !discard_refill_q && !flush_i && !fence_i_flush_q;
+  wire refill_wr_en = refill_start || (ref_wr_busy_q && !flush_i && !fence_i_flush_q);
+  wire refill_fin   = ref_wr_busy_q && (ref_beat_q == 3'd7) && !flush_i && !fence_i_flush_q;
+
+  wire [INDEX_BITS+2:0] wr_dw_addr  = {miss_idx, (ref_wr_busy_q ? ref_beat_q : 3'd0)};
+  wire [63:0]           wr_dw_data  = ref_wr_busy_q ? refill_shift_q[63:0] : refill_line_data_i[63:0];
+
+  // --------------------------------------------------------------------------
+  // Tag (LUTRAM PIPE=1), Data (64-bit BRAM, 0 read DW mux), and Valid Arrays
+  // --------------------------------------------------------------------------
+  wire [TAG_WIDTH-1:0] tag_rdata [0:WAYS-1];
+  wire [63:0]          way_dword [0:WAYS-1];
+  wire [WAYS-1:0]      way_tag_hit;
+  wire [WAYS-1:0]      way_hit;
+
+  genvar w;
+  generate
+    for (w = 0; w < WAYS; w = w + 1) begin : gen_way
+      reg [SETS-1:0] valid_q;
+      reg            way_vld_s2_q;
+
+      wire way_is_vic  = (victim_ptr_q == w[WAY_BITS-1:0]);
+      wire way_tag_wen = refill_start && way_is_vic;
+      wire way_dat_wen = refill_wr_en && way_is_vic;
+      wire way_vld_set = refill_fin   && way_is_vic;
+
+      always @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          valid_q      <= {SETS{1'b0}};
+          way_vld_s2_q <= 1'b0;
+        end else begin
+          way_vld_s2_q <= !fence_i_flush_q && valid_q[look_idx];
+          if (fence_i_flush_q) begin
+            valid_q <= {SETS{1'b0}};
+          end else if (way_vld_set) begin
+            valid_q[miss_idx] <= 1'b1;
+          end
+        end
+      end
+
+      am_ram_dist #(
+        .W        (TAG_WIDTH),
+        .ADDR_W   (INDEX_BITS),
+        .DEPTH    (SETS),
+        .PIPE     (1),
+        .FWD_WRITE(0),
+        .INIT_ZERO(1)
+      ) u_tag_ram (
+        .clk  (clk_i),
+        .rst_n(rst_ni),
+        .we   (way_tag_wen),
+        .waddr(miss_idx),
+        .wdata(miss_tag),
+        .re   (1'b1),
+        .raddr(look_idx),
+        .rdata(tag_rdata[w])
+      );
+
+      // Single 64-bit wide BRAM per way (1024 x 64 = 2 RAMB36E2) — direct 64-bit output!
+      am_bram_sdp #(
+        .W        (64),
+        .ADDR_W   (INDEX_BITS + 3),
+        .INIT_ZERO(1)
+      ) u_data_ram (
+        .clk  (clk_i),
+        .we   (way_dat_wen),
+        .waddr(wr_dw_addr),
+        .wdata(wr_dw_data),
+        .re   (1'b1),
+        .raddr({look_idx, look_dw}),
+        .rdata(way_dword[w])
+      );
+
+      // 1-CARRY8 (24-bit) + parallel high-bit tag compare for 400 MHz
+      wire tag_lo_eq = (tag_rdata[w][23:0] == s2_tag[23:0]);
+      wire tag_hi_eq = (tag_rdata[w][TAG_WIDTH-1:24] == s2_tag[TAG_WIDTH-1:24]);
+      assign way_tag_hit[w] = way_vld_s2_q && tag_hi_eq && tag_lo_eq;
+      assign way_hit[w]     = req_valid_q && way_tag_hit[w];
+    end
+  endgenerate
+
+  wire any_hit = |way_hit;
+
+  // Stage 3 Registered Response Outputs (breaks L1I tag/way-mux -> IF2 route @ 400 MHz)
+  reg                     resp_valid_q;
+  reg  [63:0]             resp_inst_q;
+
+  // Single-LUT5 3:1 output mux for 2-way VIPT (refill vs way1 vs way0, registered at output)
+  wire [63:0] resp_inst_comb;
+  generate
+    if (WAYS == 2) begin : gen_out_2w
+      (* max_fanout = 16 *) wire way1_data_sel = way_tag_hit[1];
+      assign resp_inst_comb = refill_done_q ? refill_inst64_q :
+                              way1_data_sel ? way_dword[1]    : way_dword[0];
+    end else begin : gen_out_nw
+      reg [63:0] hit_way_inst;
+      integer wi;
+      always @(*) begin
+        hit_way_inst = 64'd0;
+        for (wi = 0; wi < WAYS; wi = wi + 1) begin
+          if (way_hit[wi])
+            hit_way_inst = hit_way_inst | way_dword[wi];
+        end
+      end
+      assign resp_inst_comb = refill_done_q ? refill_inst64_q : hit_way_inst;
+    end
+  endgenerate
+
+  wire resp_valid_comb         = refill_done_q || (!miss_busy_q && any_hit);
+  assign fetch_resp_valid_o    = resp_valid_q;
+  assign fetch_inst_o          = resp_inst_q;
+  assign fetch_miss_o          = (miss_busy_q && !refill_done_q) ||
+                                 (req_valid_q && !miss_busy_q && !any_hit);
+  assign refill_req_valid_o    = refill_req_valid_q;
+  assign refill_line_paddr_w_o = {miss_paddr_w_q[PADDR_WIDTH-1:6], 4'b0000};
+
+  // --------------------------------------------------------------------------
+  // Sequential Control & 8-Beat Refill State Machine
+  // --------------------------------------------------------------------------
+  wire [WAY_BITS-1:0] victim_ptr_next =
+    (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
+
+  wire is_miss_now = req_valid_q && !miss_busy_q && !flush_i && !any_hit;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      req_valid_q         <= 1'b0;
+      miss_busy_q         <= 1'b0;
+      ref_wr_busy_q       <= 1'b0;
+      ref_beat_q          <= 3'd0;
+      refill_shift_q      <= 448'd0;
+      refill_req_valid_q  <= 1'b0;
+      discard_refill_q    <= 1'b0;
+      fence_i_flush_q     <= 1'b0;
+      refill_done_q       <= 1'b0;
+      victim_ptr_q        <= {WAY_BITS{1'b0}};
+      s2_paddr_w_q        <= {(PADDR_WIDTH-2){1'b0}};
+      miss_paddr_w_q      <= {(PADDR_WIDTH-2){1'b0}};
+      refill_inst64_q     <= 64'd0;
+      resp_valid_q        <= 1'b0;
+      resp_inst_q         <= 64'd0;
+    end else begin
+      fence_i_flush_q <= fence_i_flush_i;
+      s2_paddr_w_q    <= fetch_paddr_w_i;
+      refill_done_q   <= refill_fin;
+
+      // Stage-3 registered response outputs (pure FF boundary to u_if2)
+      resp_valid_q    <= !(flush_i || fence_i_flush_q) && resp_valid_comb;
+      if (req_valid_q || refill_done_q) begin
+        resp_inst_q   <= resp_inst_comb;
+      end
+
+      // Decouple 448-bit shift register CE from flush_i / fence_i_flush_q!
+      if (ref_wr_busy_q) begin
+        refill_shift_q <= {64'd0, refill_shift_q[447:64]};
+      end else if (miss_busy_q && refill_resp_valid_i) begin
+        refill_shift_q <= refill_line_data_i[511:64];
+      end
+
+      if (!miss_busy_q) begin
+        miss_paddr_w_q <= s2_paddr_w_q;
+      end
+
+      if (!miss_busy_q) begin
+        discard_refill_q    <= 1'b0;
+        ref_wr_busy_q       <= 1'b0;
+        if (is_miss_now) begin
+          miss_busy_q        <= 1'b1;
+          refill_req_valid_q <= 1'b1;
+          req_valid_q        <= 1'b0;
+        end else begin
+          req_valid_q        <= fetch_req_valid_i;
+        end
+      end else if (ref_wr_busy_q) begin
+        req_valid_q <= 1'b0;
+        if (flush_i || fence_i_flush_q) begin
+          // Abort incomplete refill write immediately (valid bit was not set yet)
+          ref_wr_busy_q    <= 1'b0;
+          miss_busy_q      <= 1'b0;
+          discard_refill_q <= 1'b0;
+          req_valid_q      <= 1'b0;
+        end else begin
+          if (ref_beat_q == miss_dw) begin
+            refill_inst64_q <= refill_shift_q[63:0];
+          end
+          if (ref_beat_q == 3'd7) begin
+            ref_wr_busy_q <= 1'b0;
+            miss_busy_q   <= 1'b0;
+            victim_ptr_q  <= victim_ptr_next;
+          end else begin
+            ref_beat_q <= ref_beat_q + 3'd1;
+          end
+        end
+      end else begin
+        // Waiting for L2 refill response
+        req_valid_q <= 1'b0;
+        if (refill_req_valid_q && refill_req_ready_i) begin
+          refill_req_valid_q <= 1'b0;
+        end
+        if (refill_resp_valid_i) begin
+          refill_req_valid_q <= 1'b0;
+          discard_refill_q   <= 1'b0;
+          if (!discard_refill_q && !flush_i && !fence_i_flush_q) begin
+            // Beat 0 written on this edge; capture if miss_dw==0, shift beats 1..7 on subsequent cycles
+            if (miss_dw == 3'd0) begin
+              refill_inst64_q <= refill_line_data_i[63:0];
+            end
+            ref_wr_busy_q   <= 1'b1;
+            ref_beat_q      <= 3'd1;
+          end else begin
+            // Discarded refill (flush arrived during wait); IF1 holds redirected pc_q and retries next cycle
+            miss_busy_q <= 1'b0;
+          end
+        end else if (flush_i) begin
+          discard_refill_q <= 1'b1;
+        end
+      end
+    end
+  end
+
+  wire [31:0] _unused_hid = HART_ID;
+  wire _unused_l1i = &{1'b0, _unused_hid, stall_i, 1'b0};
+
+endmodule
+
+`default_nettype wire

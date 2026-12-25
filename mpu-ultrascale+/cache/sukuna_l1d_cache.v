@@ -1,0 +1,550 @@
+// ============================================================================
+// Sukuna-RISC: Parametric N-Way Set Associative L1 Data Cache (Verilog 2005)
+// UltraScale+ 400 MHz Optimized:
+//   - Default 16KB 2-way (128 sets x 2 ways x 64B)
+//   - Tag RAM in Distributed RAM (am_ram_dist, PIPE=1 -> CLB FF output)
+//   - Data RAM in 1 x 64-bit Byte-WE Block RAM per way (DEPTH = SETS*8 = 1024):
+//       * Zero 8:1 doubleword read mux after BRAM (cuts ~0.45ns & ~512 LUTs!)
+//       * Shared 64-bit write-data & 8-bit strobe bus across all ways
+//       * 8-beat shift-register refill write (zero refill mux LUTs)
+//       * Only 2 RAMB36E2 per way (4 BRAM36 total per L1D)
+//   - Write-Through with 4-Entry Store Buffer + 1-Entry MSHR + Snoop + AMO Lock
+// ============================================================================
+
+`timescale 1ns / 1ps
+`default_nettype none
+
+`include "sukuna_defines.vh"
+
+module sukuna_l1d_cache #(
+  parameter XLEN            = `XLEN,
+  parameter PADDR_WIDTH     = `PADDR_WIDTH,
+  parameter CACHE_LINE_BITS = `CACHE_LINE_BITS,  // 512 bits = 64 bytes
+  parameter CACHE_SIZE      = `L1D_SIZE_BYTES,   // 16384 bytes
+  parameter WAYS            = `L1D_WAYS,         // Default 2
+  parameter HART_ID         = 0
+)(
+  input  wire                       clk_i,
+  input  wire                       rst_ni,
+
+  // Pipeline AGU/MA Interface (Word-aligned address & byte enable)
+  input  wire                       mem_req_valid_i,
+  input  wire                       mem_req_write_i,
+  input  wire [3:0]                 mem_req_op_i,
+  input  wire [7:0]                 mem_byte_en_i,
+  input  wire [PADDR_WIDTH-1:2]     mem_paddr_w_i,
+  input  wire [XLEN-1:0]            mem_wdata_i,
+  output wire                       mem_req_ready_o,
+  output wire                       mem_resp_valid_o,
+  output wire [XLEN-1:0]            mem_rdata_o,
+  output wire                       mem_miss_stall_o,
+  output wire                       sbuf_empty_o,
+  output wire                       amo_lock_req_o,
+  input  wire                       amo_lock_grant_i,
+
+  // Coherence Snoop Port (All-Way Set Invalidate)
+  input  wire                       snoop_req_valid_i,
+  input  wire [PADDR_WIDTH-1:2]     snoop_paddr_w_i,
+  input  wire                       snoop_invalidate_i,
+  output wire                       snoop_hit_o,
+
+  // L2 Refill / Write-Through Store Buffer Port
+  output wire                       l2_req_valid_o,
+  output wire                       l2_req_write_o,
+  output wire [PADDR_WIDTH-1:2]     l2_line_paddr_w_o,
+  output wire [CACHE_LINE_BITS-1:0] l2_wline_data_o,
+  input  wire                       l2_req_ready_i,
+  input  wire                       l2_resp_valid_i,
+  input  wire [CACHE_LINE_BITS-1:0] l2_rline_data_i
+);
+
+  // --------------------------------------------------------------------------
+  // Cache Geometry
+  // --------------------------------------------------------------------------
+  localparam SETS        = CACHE_SIZE / (WAYS * 64);
+  localparam INDEX_BITS  = (SETS <= 8)   ? 3 :
+                           (SETS <= 16)  ? 4 :
+                           (SETS <= 32)  ? 5 :
+                           (SETS <= 64)  ? 6 :
+                           (SETS <= 128) ? 7 :
+                           (SETS <= 256) ? 8 : 9;
+  localparam OFFSET_BITS = 6;
+  localparam TAG_WIDTH   = PADDR_WIDTH - INDEX_BITS - OFFSET_BITS;
+  localparam WAY_BITS    = (WAYS <= 2)  ? 1 :
+                           (WAYS <= 4)  ? 2 :
+                           (WAYS <= 8)  ? 3 : 4;
+  localparam integer MAX_WAY_IDX = WAYS - 1;
+
+  // --------------------------------------------------------------------------
+  // Registered Snoop & Atomic Lock Inputs
+  // --------------------------------------------------------------------------
+  reg                  snoop_valid_q;
+  reg [INDEX_BITS-1:0] snoop_index_q;
+  reg                  amo_lock_grant_q;
+  reg                  is_sc_pipe_q;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      snoop_valid_q    <= 1'b0;
+      snoop_index_q    <= {INDEX_BITS{1'b0}};
+      amo_lock_grant_q <= 1'b0;
+      is_sc_pipe_q     <= 1'b0;
+    end else begin
+      snoop_valid_q    <= snoop_req_valid_i && snoop_invalidate_i;
+      snoop_index_q    <= snoop_paddr_w_i[5+INDEX_BITS:6];
+      amo_lock_grant_q <= amo_lock_grant_i;
+      is_sc_pipe_q     <= (mem_req_op_i == `AMO_SC);
+    end
+  end
+
+  assign snoop_hit_o = snoop_valid_q;
+
+  // --------------------------------------------------------------------------
+  // State Machine & Pipeline Registers
+  // --------------------------------------------------------------------------
+  localparam [2:0] S_IDLE        = 3'd0;
+  localparam [2:0] S_REFILL_REQ  = 3'd1;
+  localparam [2:0] S_REFILL_WAIT = 3'd2;
+  localparam [2:0] S_REFILL_WR   = 3'd3;
+  localparam [2:0] S_REFILL_DONE = 3'd4;
+  localparam [2:0] S_AMO_DRAIN   = 3'd5;
+
+  reg [2:0]             state_q;
+  reg [WAY_BITS-1:0]    victim_ptr_q;
+  reg                   refill_is_mshr_q;
+  reg                   refill_snoop_inv_q;
+  reg [2:0]             ref_beat_q;
+  reg [447:0]           refill_shift_q;
+  reg                   refill_done_q;
+  reg [63:0]            refill_rdata64_q;
+  reg [PADDR_WIDTH-1:2] refill_paddr_w_q;
+
+  // Stage 2 Request Registers
+  reg                   req_valid_q;
+  reg                   req_write_q;
+  reg [3:0]             req_op_q;
+  reg [7:0]             req_byte_en_q;
+  reg [PADDR_WIDTH-1:2] req_paddr_w_q;
+  reg [XLEN-1:0]        req_wdata_q;
+
+  // Store-Hit 1-Cycle Pipelined BRAM Write Registers
+  reg                   wr_pipe_busy_q;
+  reg [WAYS-1:0]        sw_hit_way_q;
+  reg [INDEX_BITS-1:0]  sw_idx_q;
+  reg [2:0]             sw_dw_q;
+  reg [7:0]             sw_be_q;
+  reg [XLEN-1:0]        sw_wdata_q;
+
+  // 1-Entry Write-Allocate MSHR
+  reg                   store_miss_q;
+  reg [PADDR_WIDTH-1:6] store_line_q;
+  reg                   mshr_valid_q;
+  reg [PADDR_WIDTH-1:6] mshr_line_q;
+  reg                   mshr_match_req_q;
+
+  // Atomic Lock Tracking
+  reg                   amo_lock_q;
+  reg                   amo_rw_pend_q;
+
+  // Stage 3 Registered Response Outputs (breaks RAMB36E2 + way-mux -> AGU byte-align @ 400 MHz)
+  reg                   resp_valid_q;
+  reg [63:0]            resp_rdata_q;
+
+  wire [INDEX_BITS-1:0] req_idx_s2   = req_paddr_w_q[5+INDEX_BITS:6];
+  wire [TAG_WIDTH-1:0]  req_tag_s2   = req_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
+  wire [2:0]            req_dw_s2    = req_paddr_w_q[5:3];
+
+  wire [INDEX_BITS-1:0] refill_index = refill_paddr_w_q[5+INDEX_BITS:6];
+  wire [TAG_WIDTH-1:0]  refill_tag   = refill_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
+
+  wire req_is_sc_s1     = (mem_req_op_i == `AMO_SC);
+  wire req_is_amo_rw_s1 = (mem_req_op_i >= `AMO_SWAP && mem_req_op_i <= `AMO_MAXU);
+
+  wire req_is_lr     = (req_op_q == `AMO_LR);
+  wire req_is_sc     = (req_op_q == `AMO_SC);
+  wire req_is_amo_rw = (req_op_q >= `AMO_SWAP && req_op_q <= `AMO_MAXU);
+  wire req_is_atomic = req_is_lr || req_is_sc || req_is_amo_rw;
+
+  // --------------------------------------------------------------------------
+  // 4-Entry Store Buffer FIFO (Write-Through to L2)
+  // --------------------------------------------------------------------------
+  reg [1:0]   sbuf_wptr_q, sbuf_rptr_q;
+  reg [2:0]   sbuf_count_q;
+  reg [109:0] sbuf_mem_q [0:3];
+
+  wire sbuf_empty = (sbuf_count_q == 3'd0);
+  wire sbuf_full  = (sbuf_count_q == 3'd4);
+  wire sbuf_push  = (state_q == S_IDLE) && req_valid_q && req_write_q && !sbuf_full;
+  wire sbuf_pop   = !sbuf_empty && l2_req_ready_i;
+
+  wire [109:0] sbuf_head = sbuf_mem_q[sbuf_rptr_q];
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sbuf_wptr_q   <= 2'd0;
+      sbuf_rptr_q   <= 2'd0;
+      sbuf_count_q  <= 3'd0;
+      sbuf_mem_q[0] <= 110'd0;
+      sbuf_mem_q[1] <= 110'd0;
+      sbuf_mem_q[2] <= 110'd0;
+      sbuf_mem_q[3] <= 110'd0;
+    end else begin
+      if (sbuf_push) begin
+        sbuf_mem_q[sbuf_wptr_q] <= {req_paddr_w_q, req_byte_en_q, req_wdata_q};
+        sbuf_wptr_q             <= sbuf_wptr_q + 2'd1;
+      end
+      if (sbuf_pop) begin
+        sbuf_rptr_q <= sbuf_rptr_q + 2'd1;
+      end
+      case ({sbuf_push, sbuf_pop})
+        2'b10: sbuf_count_q <= sbuf_count_q + 3'd1;
+        2'b01: sbuf_count_q <= sbuf_count_q - 3'd1;
+        default: ;
+      endcase
+    end
+  end
+
+  assign sbuf_empty_o      = sbuf_empty && !req_valid_q && !resp_valid_q && !wr_pipe_busy_q && !store_miss_q;
+  assign l2_req_valid_o    = (!sbuf_empty) || (state_q == S_REFILL_REQ);
+  assign l2_req_write_o    = !sbuf_empty;
+  assign l2_line_paddr_w_o = (!sbuf_empty) ? sbuf_head[109:72] : {refill_paddr_w_q[PADDR_WIDTH-1:6], 4'b0000};
+  assign l2_wline_data_o   = (!sbuf_empty) ? {{(CACHE_LINE_BITS-72){1'b0}}, sbuf_head[71:0]} : {CACHE_LINE_BITS{1'b0}};
+
+  // --------------------------------------------------------------------------
+  // Stage 1 Acceptance & Lookup Address (MSHR decoupled from mem_req_valid_i!)
+  // --------------------------------------------------------------------------
+  wire mshr_snoop_cancel = snoop_valid_q && (snoop_index_q == mshr_line_q[5+INDEX_BITS:6]);
+  wire mshr_ready        = (state_q == S_IDLE) && mshr_valid_q && !store_miss_q && sbuf_empty &&
+                           !wr_pipe_busy_q && !req_valid_q && !mshr_snoop_cancel;
+
+  assign mem_req_ready_o = (state_q == S_IDLE) && !req_valid_q && !resp_valid_q && !wr_pipe_busy_q && !sbuf_full &&
+                           !mshr_ready && (!is_sc_pipe_q || (sbuf_empty && amo_lock_grant_q));
+  wire accept_req = mem_req_valid_i && mem_req_ready_o;
+
+  wire [INDEX_BITS-1:0] look_idx = req_valid_q ? req_idx_s2 : mem_paddr_w_i[5+INDEX_BITS:6];
+  wire [2:0]            look_dw  = req_valid_q ? req_dw_s2  : mem_paddr_w_i[5:3];
+
+  // --------------------------------------------------------------------------
+  // Shared 64-bit Write Bus to Data & Tag Arrays (8-Beat Refill or Store Hit)
+  // --------------------------------------------------------------------------
+  wire refill_snoop_hit = refill_snoop_inv_q || (snoop_valid_q && (snoop_index_q == refill_index));
+  wire refill_b0_fire   = (state_q == S_REFILL_WAIT) && l2_resp_valid_i && !refill_snoop_hit;
+  wire refill_bx_fire   = (state_q == S_REFILL_WR);
+  wire refill_wr_fire   = refill_b0_fire || refill_bx_fire;
+  wire refill_vld_fire  = (state_q == S_REFILL_WR) && (ref_beat_q == 3'd7) && !refill_snoop_hit;
+
+  wire [INDEX_BITS+2:0] shared_waddr = refill_b0_fire ? {refill_index, 3'd0} :
+                                       refill_bx_fire ? {refill_index, ref_beat_q} :
+                                                        {sw_idx_q, sw_dw_q};
+  wire [63:0]           shared_wdata = refill_b0_fire ? l2_rline_data_i[63:0] :
+                                       refill_bx_fire ? refill_shift_q[63:0]  :
+                                                        sw_wdata_q;
+  wire [7:0]            shared_wstrb = refill_wr_fire ? 8'hFF : sw_be_q;
+
+  // --------------------------------------------------------------------------
+  // Tag (LUTRAM PIPE=1), Data (64-bit Byte-WE BRAM, 0 read DW mux), Valid
+  // --------------------------------------------------------------------------
+  wire [TAG_WIDTH-1:0] tag_rdata [0:WAYS-1];
+  wire [63:0]          way_dword [0:WAYS-1];
+  wire [WAYS-1:0]      way_hit;
+
+  genvar w;
+  generate
+    for (w = 0; w < WAYS; w = w + 1) begin : gen_dway
+      reg [SETS-1:0] valid_q;
+      reg            way_vld_s2_q;
+
+      wire way_is_victim  = (victim_ptr_q == w[WAY_BITS-1:0]);
+      wire way_tag_wen    = refill_b0_fire  && way_is_victim;
+      wire way_vld_set    = refill_vld_fire && way_is_victim;
+      wire way_data_wen   = (refill_wr_fire && way_is_victim) || sw_hit_way_q[w];
+
+      always @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          valid_q      <= {SETS{1'b0}};
+          way_vld_s2_q <= 1'b0;
+        end else begin
+          way_vld_s2_q <= !(snoop_valid_q && (snoop_index_q == look_idx)) && valid_q[look_idx];
+          if (way_vld_set) begin
+            valid_q[refill_index] <= 1'b1;
+          end
+          if (snoop_valid_q) begin
+            valid_q[snoop_index_q] <= 1'b0;
+          end
+        end
+      end
+
+      am_ram_dist #(
+        .W        (TAG_WIDTH),
+        .ADDR_W   (INDEX_BITS),
+        .DEPTH    (SETS),
+        .PIPE     (1),
+        .FWD_WRITE(0),
+        .INIT_ZERO(1)
+      ) u_dtag_ram (
+        .clk  (clk_i),
+        .rst_n(rst_ni),
+        .we   (way_tag_wen),
+        .waddr(refill_index),
+        .wdata(refill_tag),
+        .re   (1'b1),
+        .raddr(look_idx),
+        .rdata(tag_rdata[w])
+      );
+
+      // Single 64-bit wide Byte-WE BRAM per way (1024 x 64 = 2 RAMB36E2) — direct 64-bit output!
+      am_bram_sdp_be #(
+        .W        (64),
+        .AW       (INDEX_BITS + 3),
+        .DEPTH    (SETS * 8),
+        .WE_W     (8),
+        .PIPE     (1),
+        .INIT_ZERO(1)
+      ) u_ddata_ram (
+        .clk  (clk_i),
+        .we   (way_data_wen),
+        .wstrb(shared_wstrb),
+        .waddr(shared_waddr),
+        .wdata(shared_wdata),
+        .re   (1'b1),
+        .raddr({look_idx, look_dw}),
+        .rdata(way_dword[w])
+      );
+
+      // 1-CARRY8 (24-bit) + parallel high-bit tag compare for 400 MHz
+      wire tag_lo_eq = (tag_rdata[w][23:0] == req_tag_s2[23:0]);
+      wire tag_hi_eq = (tag_rdata[w][TAG_WIDTH-1:24] == req_tag_s2[TAG_WIDTH-1:24]);
+      assign way_hit[w] = way_vld_s2_q && tag_hi_eq && tag_lo_eq;
+    end
+  endgenerate
+
+  wire any_hit = |way_hit;
+
+  // Single-LUT5 3:1 output mux for 2-way VIPT (refill vs way1 vs way0, registered at output)
+  wire [63:0] resp_rdata_comb;
+  generate
+    if (WAYS == 2) begin : gen_dout_2w
+      (* max_fanout = 16 *) wire way1_data_sel = way_hit[1];
+      assign resp_rdata_comb = refill_done_q ? refill_rdata64_q :
+                               way1_data_sel ? way_dword[1]     : way_dword[0];
+    end else begin : gen_dout_nw
+      reg [63:0] hit_way_dword;
+      integer wi;
+      always @(*) begin
+        hit_way_dword = 64'd0;
+        for (wi = 0; wi < WAYS; wi = wi + 1) begin
+          if (way_hit[wi])
+            hit_way_dword = hit_way_dword | way_dword[wi];
+        end
+      end
+      assign resp_rdata_comb = refill_done_q ? refill_rdata64_q : hit_way_dword;
+    end
+  endgenerate
+
+  // --------------------------------------------------------------------------
+  // Completion Handshake & Stall Outputs (FF-registered for 400 MHz closure)
+  // --------------------------------------------------------------------------
+  wire atomic_ready      = sbuf_empty && !wr_pipe_busy_q && (!req_is_amo_rw || amo_lock_grant_q);
+  wire load_can_complete = (state_q == S_IDLE) && req_valid_q && !req_write_q && (!req_is_atomic || atomic_ready);
+  wire load_hit_done     = load_can_complete && any_hit;
+  wire idle_store_done   = sbuf_push && !req_is_atomic;
+  wire amo_drain_done    = (state_q == S_AMO_DRAIN) && sbuf_empty && !wr_pipe_busy_q;
+  wire req_complete_now  = idle_store_done || refill_done_q || amo_drain_done || load_hit_done;
+
+  assign amo_lock_req_o   = amo_lock_q;
+  assign mem_resp_valid_o = resp_valid_q;
+  assign mem_rdata_o      = resp_rdata_q;
+  assign mem_miss_stall_o = req_valid_q && !req_complete_now;
+
+  // --------------------------------------------------------------------------
+  // MSHR, 8-Beat Refill, and Atomic State Machine
+  // --------------------------------------------------------------------------
+  wire demand_miss = (state_q == S_IDLE) && req_valid_q && !req_write_q && atomic_ready && !any_hit;
+
+  wire [WAY_BITS-1:0] victim_ptr_next =
+    (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
+
+  wire amo_lock_idle = (state_q == S_IDLE) && !req_valid_q;
+  wire amo_lock_s1   = req_is_amo_rw_s1 || req_is_sc_s1;
+  wire amo_lock_clr  = amo_drain_done || (amo_lock_idle && !amo_rw_pend_q && !is_sc_pipe_q);
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      state_q            <= S_IDLE;
+      victim_ptr_q       <= {WAY_BITS{1'b0}};
+      refill_is_mshr_q   <= 1'b0;
+      refill_snoop_inv_q <= 1'b0;
+      ref_beat_q         <= 3'd0;
+      refill_shift_q     <= 448'd0;
+      refill_done_q      <= 1'b0;
+      refill_rdata64_q   <= 64'd0;
+      refill_paddr_w_q   <= {(PADDR_WIDTH-2){1'b0}};
+      req_valid_q        <= 1'b0;
+      req_write_q        <= 1'b0;
+      req_op_q           <= 4'd0;
+      req_byte_en_q      <= 8'd0;
+      req_paddr_w_q      <= {(PADDR_WIDTH-2){1'b0}};
+      req_wdata_q        <= {XLEN{1'b0}};
+      wr_pipe_busy_q     <= 1'b0;
+      sw_hit_way_q       <= {WAYS{1'b0}};
+      sw_idx_q           <= {INDEX_BITS{1'b0}};
+      sw_dw_q            <= 3'd0;
+      sw_be_q            <= 8'd0;
+      sw_wdata_q         <= {XLEN{1'b0}};
+      store_miss_q       <= 1'b0;
+      store_line_q       <= {(PADDR_WIDTH-6){1'b0}};
+      mshr_valid_q       <= 1'b0;
+      mshr_line_q        <= {(PADDR_WIDTH-6){1'b0}};
+      mshr_match_req_q   <= 1'b0;
+      amo_lock_q         <= 1'b0;
+      amo_rw_pend_q      <= 1'b0;
+      resp_valid_q       <= 1'b0;
+      resp_rdata_q       <= 64'd0;
+    end else begin
+      // Registered Stage-3 response outputs (pure FF boundary to u_agu_eu)
+      resp_valid_q <= req_complete_now;
+      if (req_valid_q || refill_done_q) begin
+        resp_rdata_q <= resp_rdata_comb;
+      end
+      // Pipelined store-hit write to data BRAM (1 cycle after sbuf_push)
+      wr_pipe_busy_q <= sbuf_push;
+      sw_hit_way_q   <= sbuf_push ? way_hit : {WAYS{1'b0}};
+      sw_idx_q       <= req_idx_s2;
+      sw_dw_q        <= req_dw_s2;
+      sw_be_q        <= req_byte_en_q;
+      sw_wdata_q     <= req_wdata_q;
+
+      // Store-miss detection & 1-entry MSHR capture
+      store_miss_q     <= sbuf_push && !any_hit;
+      store_line_q     <= req_paddr_w_q[PADDR_WIDTH-1:6];
+      mshr_match_req_q <= (mshr_line_q == req_paddr_w_q[PADDR_WIDTH-1:6]);
+
+      if (store_miss_q && !mshr_valid_q &&
+          !(snoop_valid_q && (snoop_index_q == store_line_q[5+INDEX_BITS:6]))) begin
+        mshr_valid_q <= 1'b1;
+        mshr_line_q  <= store_line_q;
+      end else if (mshr_snoop_cancel ||
+                   ((state_q == S_REFILL_REQ) && (refill_is_mshr_q || mshr_match_req_q))) begin
+        mshr_valid_q <= 1'b0;
+      end
+
+      // Atomic lock management
+      if (accept_req && req_is_amo_rw_s1) begin
+        amo_rw_pend_q <= 1'b1;
+      end else if (amo_drain_done) begin
+        amo_rw_pend_q <= 1'b0;
+      end
+
+      if (amo_lock_idle && ((mem_req_valid_i && amo_lock_s1) || is_sc_pipe_q)) begin
+        amo_lock_q <= 1'b1;
+      end else if (amo_lock_clr && !mem_req_valid_i) begin
+        amo_lock_q <= 1'b0;
+      end
+
+      // Stage 1 -> Stage 2 request capture (single final LUT3 on mem_req_valid_i -> req_valid_q/D!)
+      if (!req_valid_q) begin
+        req_write_q   <= mem_req_write_i;
+        req_op_q      <= mem_req_op_i;
+        req_byte_en_q <= mem_byte_en_i;
+        req_paddr_w_q <= mem_paddr_w_i;
+        req_wdata_q   <= mem_wdata_i;
+      end
+      req_valid_q <= (req_valid_q && !req_complete_now) || (mem_req_valid_i && mem_req_ready_o);
+
+      // Decouple 448-bit refill_shift_q CE from l2_resp_valid_i / refill_snoop_hit / ref_beat_q!
+      if (state_q == S_REFILL_WAIT) begin
+        refill_shift_q <= l2_rline_data_i[511:64];
+      end else if (state_q == S_REFILL_WR) begin
+        refill_shift_q <= {64'd0, refill_shift_q[447:64]};
+      end
+
+      // Default clear 1-cycle refill done pulse
+      refill_done_q <= 1'b0;
+
+      // Track snoop invalidation arriving while a refill is in flight
+      if ((state_q == S_REFILL_REQ || state_q == S_REFILL_WAIT || state_q == S_REFILL_WR) &&
+          snoop_valid_q && (snoop_index_q == refill_index)) begin
+        refill_snoop_inv_q <= 1'b1;
+      end
+
+      // Main Refill / Atomic Drain FSM
+      case (state_q)
+        S_IDLE: begin
+          refill_snoop_inv_q <= 1'b0;
+          if (sbuf_push && req_is_atomic) begin
+            state_q <= S_AMO_DRAIN;
+          end else if (demand_miss) begin
+            refill_is_mshr_q <= 1'b0;
+            refill_paddr_w_q <= req_paddr_w_q;
+            state_q          <= S_REFILL_REQ;
+          end else if (mshr_ready) begin
+            refill_is_mshr_q <= 1'b1;
+            refill_paddr_w_q <= {mshr_line_q, 4'b0000};
+            state_q          <= S_REFILL_REQ;
+          end
+        end
+
+        S_REFILL_REQ: begin
+          if (sbuf_empty && l2_req_ready_i) begin
+            state_q <= S_REFILL_WAIT;
+          end
+        end
+
+        S_REFILL_WAIT: begin
+          if (l2_resp_valid_i) begin
+            if (refill_snoop_hit) begin
+              refill_snoop_inv_q <= 1'b0;
+              state_q            <= refill_is_mshr_q ? S_IDLE : S_REFILL_REQ;
+            end else begin
+              // Beat 0 written on this edge; capture if req_dw_s2==0 (refill_shift_q updated unconditionally above)
+              if (req_dw_s2 == 3'd0) begin
+                refill_rdata64_q <= l2_rline_data_i[63:0];
+              end
+              ref_beat_q       <= 3'd1;
+              state_q          <= S_REFILL_WR;
+            end
+          end
+        end
+
+        S_REFILL_WR: begin
+          if (ref_beat_q == req_dw_s2) begin
+            refill_rdata64_q <= refill_shift_q[63:0];
+          end
+          if (ref_beat_q == 3'd7) begin
+            if (refill_snoop_hit) begin
+              refill_snoop_inv_q <= 1'b0;
+              state_q            <= refill_is_mshr_q ? S_IDLE : S_REFILL_REQ;
+            end else if (refill_is_mshr_q) begin
+              victim_ptr_q <= victim_ptr_next;
+              state_q      <= S_IDLE;
+            end else begin
+              refill_done_q <= 1'b1;
+              state_q       <= S_REFILL_DONE;
+            end
+          end else begin
+            ref_beat_q     <= ref_beat_q + 3'd1;
+          end
+        end
+
+        S_REFILL_DONE: begin
+          victim_ptr_q <= victim_ptr_next;
+          state_q      <= S_IDLE;
+        end
+
+        S_AMO_DRAIN: begin
+          if (sbuf_empty && !wr_pipe_busy_q) begin
+            state_q <= S_IDLE;
+          end
+        end
+
+        default: state_q <= S_IDLE;
+      endcase
+    end
+  end
+
+  wire [31:0] _unused_hid = HART_ID;
+  wire _unused_l1d = &{1'b0, _unused_hid, snoop_paddr_w_i[5:2], snoop_paddr_w_i[PADDR_WIDTH-1:6+INDEX_BITS], mem_paddr_w_i[2], 1'b0};
+
+endmodule
+
+`default_nettype wire

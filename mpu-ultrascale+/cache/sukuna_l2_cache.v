@@ -1,0 +1,334 @@
+// ============================================================================
+// Sukuna-RISC: Parametric N-Way Set Associative Shared L2 Cache (Verilog 2005)
+// UltraScale+ Optimized:
+//   - Default 256KB 4-way (128 sets x 4 ways x 64B)
+//   - Strictly Inclusive of L1D/L1I (eviction back-invalidation)
+//   - Sub-line write-back for L1D Write-Through Store Buffer drains
+//   - Single shared 512-bit write-data & 64-bit byte-strobe bus across all ways
+//   - Data BRAM uses am_bram_sdp_be(PIPE=2) -> DOB_REG enabled for 400 MHz!
+//   - Clean dirty eviction handshake (waits for AXI write B-resp before refill)
+//   - Zero dont_touch / manual replica bloat
+// ============================================================================
+
+`timescale 1ns / 1ps
+`default_nettype none
+
+`include "sukuna_defines.vh"
+
+module sukuna_l2_cache #(
+  parameter PADDR_WIDTH     = `PADDR_WIDTH,
+  parameter CACHE_LINE_BITS = `CACHE_LINE_BITS,  // 512 bits = 64 bytes
+  parameter CACHE_SIZE      = `L2_SIZE_BYTES,    // 262144 bytes = 256 KB
+  parameter WAYS            = `L2_WAYS           // Default 4
+)(
+  input  wire                       clk_i,
+  input  wire                       rst_ni,
+
+  // Request from L2 Arbiter (Word-aligned: bits [1:0] omitted)
+  input  wire                       req_valid_i,
+  input  wire                       req_write_i,
+  input  wire [3:0]                 req_source_i,
+  input  wire [PADDR_WIDTH-1:2]     req_paddr_w_i,
+  input  wire [CACHE_LINE_BITS-1:0] req_wdata_i,
+  output wire                       req_ready_o,
+
+  output reg                        resp_valid_o,
+  output reg  [3:0]                 resp_source_o,
+  output reg  [CACHE_LINE_BITS-1:0] resp_rdata_o,
+
+  // Inclusive L2 Eviction Back-Invalidation Port
+  output reg                        back_inv_valid_o,
+  output reg  [PADDR_WIDTH-1:2]     back_inv_paddr_w_o,
+  output wire                       write_pending_o,
+
+  // Interface to External Memory Controller (AXI4 BIU)
+  output reg                        mem_req_valid_o,
+  output reg                        mem_req_write_o,
+  output reg  [PADDR_WIDTH-1:2]     mem_req_paddr_w_o,
+  output reg  [CACHE_LINE_BITS-1:0] mem_req_wdata_o,
+  input  wire                       mem_req_ready_i,
+  input  wire                       mem_resp_valid_i,
+  input  wire [CACHE_LINE_BITS-1:0] mem_resp_rdata_i
+);
+
+  // --------------------------------------------------------------------------
+  // Cache Geometry
+  // --------------------------------------------------------------------------
+  localparam SETS        = CACHE_SIZE / (WAYS * 64);
+  localparam INDEX_BITS  = (SETS <= 64)   ? 6  :
+                           (SETS <= 128)  ? 7  :
+                           (SETS <= 256)  ? 8  :
+                           (SETS <= 512)  ? 9  :
+                           (SETS <= 1024) ? 10 : 11;
+  localparam OFFSET_BITS = 6;
+  localparam TAG_WIDTH   = PADDR_WIDTH - INDEX_BITS - OFFSET_BITS;
+  localparam WAY_BITS    = (WAYS <= 2)  ? 1 :
+                           (WAYS <= 4)  ? 2 :
+                           (WAYS <= 8)  ? 3 : 4;
+  localparam integer MAX_WAY_IDX = WAYS - 1;
+
+  // --------------------------------------------------------------------------
+  // State Machine
+  // --------------------------------------------------------------------------
+  localparam [2:0] S_IDLE       = 3'd0;
+  localparam [2:0] S_READ       = 3'd1;
+  localparam [2:0] S_COMPARE    = 3'd2;
+  localparam [2:0] S_ACTION     = 3'd3;
+  localparam [2:0] S_EVICT      = 3'd4;
+  localparam [2:0] S_EVICT_WAIT = 3'd5;
+  localparam [2:0] S_REFILL     = 3'd6;
+
+  reg [2:0]             state_q;
+  reg [WAY_BITS-1:0]    victim_ptr_q;
+
+  // Latched Request Registers
+  reg                   req_write_q;
+  reg [3:0]             req_src_q;
+  reg [INDEX_BITS-1:0]  req_idx_q;
+  reg [TAG_WIDTH-1:0]   req_tag_q;
+  reg [2:0]             req_dw_q;
+  reg [7:0]             req_be_q;
+  reg [63:0]            req_wdata64_q;
+
+  // Registered Tag Comparison & Victim Metadata (S_COMPARE -> S_ACTION)
+  reg [WAYS-1:0]        way_hit_q;
+  reg [WAY_BITS-1:0]    sel_way_q;
+  reg                   victim_valid_q;
+  reg                   victim_dirty_q;
+  reg [TAG_WIDTH-1:0]   victim_tag_q;
+
+  wire hit = |way_hit_q;
+
+  assign req_ready_o     = (state_q == S_IDLE);
+  assign write_pending_o = (state_q != S_IDLE) && req_write_q;
+
+  wire [WAY_BITS-1:0] victim_ptr_next =
+    (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
+
+  // --------------------------------------------------------------------------
+  // Shared Write Data & Byte-Strobe Bus (ONE 512-bit merge shared across WAYS)
+  // --------------------------------------------------------------------------
+  reg [63:0] subline_strb64;
+  always @(*) begin
+    subline_strb64 = 64'd0;
+    if (req_write_q)
+      subline_strb64[req_dw_q*8 +: 8] = req_be_q;
+  end
+
+  wire is_refill_wr = (state_q == S_REFILL) && mem_resp_valid_i;
+  wire is_hit_wr    = (state_q == S_ACTION) && req_write_q && hit;
+
+  wire [63:0] shared_wstrb = is_refill_wr ? 64'hFFFF_FFFF_FFFF_FFFF : subline_strb64;
+
+  // Unified 512-bit byte-merge bus (for both Write-Hit and Write-Allocate Refill)
+  wire [CACHE_LINE_BITS-1:0] shared_wdata;
+  genvar mb;
+  generate
+    for (mb = 0; mb < 64; mb = mb + 1) begin : gen_bmerge
+      localparam integer DW_B = mb % 8;
+      assign shared_wdata[mb*8 +: 8] =
+        subline_strb64[mb] ? req_wdata64_q[DW_B*8 +: 8] : mem_resp_rdata_i[mb*8 +: 8];
+    end
+  endgenerate
+
+  // --------------------------------------------------------------------------
+  // Tag (BRAM) and Data (4x128-bit BRAM w/ DOB_REG PIPE=2) Arrays
+  // --------------------------------------------------------------------------
+  wire [TAG_WIDTH+1:0]       tag_rdata  [0:WAYS-1]; // {dirty, valid, tag}
+  wire [CACHE_LINE_BITS-1:0] data_rdata [0:WAYS-1];
+  wire [WAYS-1:0]            way_tag_match;
+
+  wire ram_ren = (state_q == S_READ);
+
+  genvar w, gb;
+  generate
+    for (w = 0; w < WAYS; w = w + 1) begin : gen_l2way
+      wire way_refill_wen = is_refill_wr && (victim_ptr_q == w[WAY_BITS-1:0]);
+      wire way_hit_wen    = is_hit_wr    && way_hit_q[w];
+      wire way_wen        = way_refill_wen || way_hit_wen;
+
+      am_bram_sdp #(
+        .W        (TAG_WIDTH + 2),
+        .ADDR_W   (INDEX_BITS),
+        .INIT_ZERO(1)
+      ) u_l2_tag_ram (
+        .clk  (clk_i),
+        .we   (way_wen),
+        .waddr(req_idx_q),
+        .wdata({(way_hit_wen || req_write_q), 1'b1, req_tag_q}),
+        .re   (ram_ren),
+        .raddr(req_idx_q),
+        .rdata(tag_rdata[w])
+      );
+
+      // 4 x 128-bit Data BRAMs with PIPE=2 (maps into UltraScale+ DOB_REG!)
+      // S_READ (re=1) -> S_COMPARE (rdata_s1) -> S_ACTION (rdata_s2 = DOB_REG, ~0.4ns CLK->Q!)
+      for (gb = 0; gb < 4; gb = gb + 1) begin : gen_dbank
+        am_bram_sdp_be #(
+          .W        (128),
+          .AW       (INDEX_BITS),
+          .DEPTH    (SETS),
+          .WE_W     (16),
+          .PIPE     (2),
+          .INIT_ZERO(1)
+        ) u_l2_data_bank (
+          .clk  (clk_i),
+          .we   (way_wen),
+          .wstrb(shared_wstrb[gb*16 +: 16]),
+          .waddr(req_idx_q),
+          .wdata(shared_wdata[gb*128 +: 128]),
+          .re   (ram_ren),
+          .raddr(req_idx_q),
+          .rdata(data_rdata[w][gb*128 +: 128])
+        );
+      end
+
+      assign way_tag_match[w] = tag_rdata[w][TAG_WIDTH] && (tag_rdata[w][TAG_WIDTH-1:0] == req_tag_q);
+    end
+  endgenerate
+
+  // Single Shared 512-bit Way Read Mux (serves both Hit Response and Dirty Eviction)
+  reg [WAY_BITS-1:0] hit_way_idx_comb;
+  integer hi;
+  always @(*) begin
+    hit_way_idx_comb = {WAY_BITS{1'b0}};
+    for (hi = 0; hi < WAYS; hi = hi + 1) begin
+      if (way_tag_match[hi])
+        hit_way_idx_comb = hi[WAY_BITS-1:0];
+    end
+  end
+
+  wire [CACHE_LINE_BITS-1:0] selected_line_mux = data_rdata[sel_way_q];
+  wire [PADDR_WIDTH-1:2]     vic_paddr_w       = {victim_tag_q, req_idx_q, 4'b0000};
+  wire [PADDR_WIDTH-1:2]     ref_paddr_w       = {req_tag_q, req_idx_q, 4'b0000};
+
+  // --------------------------------------------------------------------------
+  // Main Control FSM
+  // --------------------------------------------------------------------------
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      state_q            <= S_IDLE;
+      victim_ptr_q       <= {WAY_BITS{1'b0}};
+      req_write_q        <= 1'b0;
+      req_src_q          <= 4'd0;
+      req_idx_q          <= {INDEX_BITS{1'b0}};
+      req_tag_q          <= {TAG_WIDTH{1'b0}};
+      req_dw_q           <= 3'd0;
+      req_be_q           <= 8'd0;
+      req_wdata64_q      <= 64'd0;
+      way_hit_q          <= {WAYS{1'b0}};
+      sel_way_q          <= {WAY_BITS{1'b0}};
+      victim_valid_q     <= 1'b0;
+      victim_dirty_q     <= 1'b0;
+      victim_tag_q       <= {TAG_WIDTH{1'b0}};
+      resp_valid_o       <= 1'b0;
+      resp_source_o      <= 4'd0;
+      resp_rdata_o       <= {CACHE_LINE_BITS{1'b0}};
+      back_inv_valid_o   <= 1'b0;
+      back_inv_paddr_w_o <= {(PADDR_WIDTH-2){1'b0}};
+      mem_req_valid_o    <= 1'b0;
+      mem_req_write_o    <= 1'b0;
+      mem_req_paddr_w_o  <= {(PADDR_WIDTH-2){1'b0}};
+      mem_req_wdata_o    <= {CACHE_LINE_BITS{1'b0}};
+    end else begin
+      resp_valid_o     <= 1'b0;
+      back_inv_valid_o <= 1'b0;
+
+      case (state_q)
+        S_IDLE: begin
+          mem_req_valid_o <= 1'b0;
+          if (req_valid_i) begin
+            req_write_q   <= req_write_i;
+            req_src_q     <= req_source_i;
+            req_idx_q     <= req_paddr_w_i[5+INDEX_BITS:6];
+            req_tag_q     <= req_paddr_w_i[PADDR_WIDTH-1:6+INDEX_BITS];
+            req_dw_q      <= req_paddr_w_i[5:3];
+            req_be_q      <= req_wdata_i[71:64];
+            req_wdata64_q <= req_wdata_i[63:0];
+            state_q       <= S_READ;
+          end
+        end
+
+        S_READ: begin
+          state_q <= S_COMPARE;
+        end
+
+        S_COMPARE: begin
+          way_hit_q      <= way_tag_match;
+          sel_way_q      <= (|way_tag_match) ? hit_way_idx_comb : victim_ptr_q;
+          victim_valid_q <= tag_rdata[victim_ptr_q][TAG_WIDTH];
+          victim_dirty_q <= tag_rdata[victim_ptr_q][TAG_WIDTH] && tag_rdata[victim_ptr_q][TAG_WIDTH+1];
+          victim_tag_q   <= tag_rdata[victim_ptr_q][TAG_WIDTH-1:0];
+          state_q        <= S_ACTION;
+        end
+
+        S_ACTION: begin
+          if (hit) begin
+            if (!req_write_q) begin
+              resp_valid_o  <= 1'b1;
+              resp_source_o <= req_src_q;
+              resp_rdata_o  <= selected_line_mux;
+            end
+            state_q <= S_IDLE;
+          end else begin
+            if (victim_valid_q) begin
+              back_inv_valid_o   <= 1'b1;
+              back_inv_paddr_w_o <= vic_paddr_w;
+            end
+            if (victim_dirty_q) begin
+              mem_req_valid_o   <= 1'b1;
+              mem_req_write_o   <= 1'b1;
+              mem_req_paddr_w_o <= vic_paddr_w;
+              mem_req_wdata_o   <= selected_line_mux;
+              state_q           <= S_EVICT;
+            end else begin
+              mem_req_valid_o   <= 1'b1;
+              mem_req_write_o   <= 1'b0;
+              mem_req_paddr_w_o <= ref_paddr_w;
+              state_q           <= S_REFILL;
+            end
+          end
+        end
+
+        S_EVICT: begin
+          if (mem_req_ready_i) begin
+            mem_req_valid_o <= 1'b0;
+            state_q         <= S_EVICT_WAIT;
+          end
+        end
+
+        S_EVICT_WAIT: begin
+          if (mem_resp_valid_i) begin
+            mem_req_valid_o   <= 1'b1;
+            mem_req_write_o   <= 1'b0;
+            mem_req_paddr_w_o <= ref_paddr_w;
+            state_q           <= S_REFILL;
+          end
+        end
+
+        S_REFILL: begin
+          if (mem_req_ready_i) begin
+            mem_req_valid_o <= 1'b0;
+          end
+          if (mem_resp_valid_i) begin
+            mem_req_valid_o <= 1'b0;
+            victim_ptr_q    <= victim_ptr_next;
+            if (!req_write_q) begin
+              resp_valid_o  <= 1'b1;
+              resp_source_o <= req_src_q;
+              resp_rdata_o  <= mem_resp_rdata_i;
+            end
+            state_q <= S_IDLE;
+          end
+        end
+
+        default: state_q <= S_IDLE;
+      endcase
+    end
+  end
+
+  wire _unused_l2 = &{1'b0, req_paddr_w_i[2], req_wdata_i[CACHE_LINE_BITS-1:72], 1'b0};
+
+endmodule
+
+`default_nettype wire

@@ -1,0 +1,472 @@
+// ============================================================================
+// Sukuna-RISC: Dedicated Integer Execution Unit (INT-EU) (Verilog 2005)
+// Complies with design-rule.md
+// ============================================================================
+// Features:
+//   - Resource sharing:
+//     * Single am_addsub for ADD, SUB, SLT, SLTU, Branch Compares
+//     * Single am_shift for SLL, SRL, SRA (both 64-bit and 32-bit Word shifts)
+//     * Single am_mul (parameterizable LAT) for all MUL instructions
+//     * Single am_div_signed for DIV, REM
+//   - 32-bit Word operations (RV64I OP-32/OP-IMM-32): 64-bit sign-extension
+//   - Multi-cycle busy generation for Hazard Unit backpressure (stall_o)
+// ============================================================================
+
+`include "sukuna_defines.vh"
+
+module sukuna_int_eu #(
+  parameter XLEN    = `XLEN,
+  parameter MUL_LAT = 4
+)(
+  input  wire            clk_i,
+  input  wire            rst_ni,
+  input  wire            flush_i,
+  input  wire            stall_i,
+
+  input  wire            valid_i,
+  input  wire [4:0]      alu_op_i,
+  input  wire            is_sub_i,
+  input  wire            is_word_i,
+  input  wire [XLEN-1:0] src1_i,
+  input  wire [XLEN-1:0] src2_i,
+  input  wire [4:0]      rd_i,
+
+  // Unified Lane-0 external writeback injection (CSR / JAL / Shared FPU -> single result_o FF)
+  input  wire            ext_wb_valid_i,
+  input  wire            ext_wb_sel_i,
+  input  wire [4:0]      ext_wb_rd_i,
+  input  wire [XLEN-1:0] ext_wb_data_i,
+
+  // Multi-cycle stall request to EX stage / Hazard Unit
+  output wire            busy_o,
+
+  // Result outputs
+  output reg             valid_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg  [4:0]      rd_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg  [XLEN-1:0] result_o,  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  // Combinational result for zero-cycle EX bypass to ID3
+  output wire            comb_valid_o,
+  output wire [4:0]      comb_rd_o,
+  output wire [XLEN-1:0] comb_result_o,
+
+  // Comparison flags for branch resolution
+  output wire            cmp_eq_o,
+  output wire            cmp_lt_o,
+  output wire            cmp_ltu_o
+);
+
+  // --------------------------------------------------------------------------
+  // 1. Unified Shared Adder/Subtractor (ADD, SUB, SLT, SLTU, Branch Compares)
+  // --------------------------------------------------------------------------
+  wire is_sub = is_sub_i;
+
+  wire [XLEN-1:0] addsub_res;
+  wire            addsub_cb;
+
+  am_addsub #(
+    .W      (XLEN),
+    .USE_DSP(0)
+  ) u_shared_addsub (
+    .a  (src1_i),
+    .b  (src2_i),
+    .sub(is_sub),
+    .s  (addsub_res),
+    .co (addsub_cb)
+  );
+
+  // Signed & unsigned comparison evaluation
+  wire sign1 = src1_i[XLEN-1];
+  wire sign2 = src2_i[XLEN-1];
+  wire sltu_val = ~addsub_cb; // No carry = borrow in subtraction
+  wire slt_val  = (sign1 != sign2) ? sign1 : sltu_val;
+
+  assign cmp_eq_o  = (src1_i == src2_i);
+  assign cmp_lt_o  = slt_val;
+  assign cmp_ltu_o = sltu_val;
+
+  // --------------------------------------------------------------------------
+  // 2. True 2-Stage Split Barrel Shifter (SLL, SRL, SRA -> 400 MHz closure)
+  //    Stage 1 (Cycle 1): Coarse byte shift amt[5:3] (0..56 by 8) -> sh_mid_q
+  //    Stage 2 (Cycle 2): Fine bit shift amt[2:0] (0..7) -> 2 LUT6 levels!
+  // --------------------------------------------------------------------------
+  wire is_shift_op = (alu_op_i == `ALU_SLL) || (alu_op_i == `ALU_SRL) || (alu_op_i == `ALU_SRA);
+  wire shift_left  = (alu_op_i == `ALU_SLL);
+  wire shift_arith = (alu_op_i == `ALU_SRA);
+
+  wire [5:0]      effective_shamt = is_word_i ? {1'b0, src2_i[4:0]} : src2_i[5:0];
+  wire [XLEN-1:0] shift_operand   = is_word_i ?
+                                    ((alu_op_i == `ALU_SRA) ? {{32{src1_i[31]}}, src1_i[31:0]} :
+                                                              {32'd0, src1_i[31:0]}) : src1_i;
+
+  wire sh_fill_s1 = shift_arith ? shift_operand[XLEN-1] : 1'b0;
+  reg [XLEN-1:0] sh_coarse_s1;
+  always @(*) begin
+    if (shift_left) begin
+      case (effective_shamt[5:3])
+        3'd0: sh_coarse_s1 = shift_operand;
+        3'd1: sh_coarse_s1 = {shift_operand[55:0], 8'd0};
+        3'd2: sh_coarse_s1 = {shift_operand[47:0], 16'd0};
+        3'd3: sh_coarse_s1 = {shift_operand[39:0], 24'd0};
+        3'd4: sh_coarse_s1 = {shift_operand[31:0], 32'd0};
+        3'd5: sh_coarse_s1 = {shift_operand[23:0], 40'd0};
+        3'd6: sh_coarse_s1 = {shift_operand[15:0], 48'd0};
+        3'd7: sh_coarse_s1 = {shift_operand[7:0],  56'd0};
+      endcase
+    end else begin
+      case (effective_shamt[5:3])
+        3'd0: sh_coarse_s1 = shift_operand;
+        3'd1: sh_coarse_s1 = {{8{sh_fill_s1}},  shift_operand[63:8]};
+        3'd2: sh_coarse_s1 = {{16{sh_fill_s1}}, shift_operand[63:16]};
+        3'd3: sh_coarse_s1 = {{24{sh_fill_s1}}, shift_operand[63:24]};
+        3'd4: sh_coarse_s1 = {{32{sh_fill_s1}}, shift_operand[63:32]};
+        3'd5: sh_coarse_s1 = {{40{sh_fill_s1}}, shift_operand[63:40]};
+        3'd6: sh_coarse_s1 = {{48{sh_fill_s1}}, shift_operand[63:48]};
+        3'd7: sh_coarse_s1 = {{56{sh_fill_s1}}, shift_operand[63:56]};
+      endcase
+    end
+  end
+
+  reg                        sh_busy_q;
+  (* max_fanout = 16 *) reg  sh_left_q;
+  reg                        sh_arith_q;
+  (* max_fanout = 16 *) reg  sh_word_q;
+  reg [4:0]                  sh_rd_q;
+  (* max_fanout = 16 *) reg [2:0] sh_amt_lo_q;
+  reg [XLEN-1:0]             sh_mid_q;
+
+  wire sh_fill_s2 = sh_arith_q ? sh_mid_q[XLEN-1] : 1'b0;
+  reg [XLEN-1:0] shift_res;
+  always @(*) begin
+    if (sh_left_q) begin
+      case (sh_amt_lo_q)
+        3'd0: shift_res = sh_mid_q;
+        3'd1: shift_res = {sh_mid_q[62:0], 1'd0};
+        3'd2: shift_res = {sh_mid_q[61:0], 2'd0};
+        3'd3: shift_res = {sh_mid_q[60:0], 3'd0};
+        3'd4: shift_res = {sh_mid_q[59:0], 4'd0};
+        3'd5: shift_res = {sh_mid_q[58:0], 5'd0};
+        3'd6: shift_res = {sh_mid_q[57:0], 6'd0};
+        3'd7: shift_res = {sh_mid_q[56:0], 7'd0};
+      endcase
+    end else begin
+      case (sh_amt_lo_q)
+        3'd0: shift_res = sh_mid_q;
+        3'd1: shift_res = {{1{sh_fill_s2}}, sh_mid_q[63:1]};
+        3'd2: shift_res = {{2{sh_fill_s2}}, sh_mid_q[63:2]};
+        3'd3: shift_res = {{3{sh_fill_s2}}, sh_mid_q[63:3]};
+        3'd4: shift_res = {{4{sh_fill_s2}}, sh_mid_q[63:4]};
+        3'd5: shift_res = {{5{sh_fill_s2}}, sh_mid_q[63:5]};
+        3'd6: shift_res = {{6{sh_fill_s2}}, sh_mid_q[63:6]};
+        3'd7: shift_res = {{7{sh_fill_s2}}, sh_mid_q[63:7]};
+      endcase
+    end
+  end
+
+  // --------------------------------------------------------------------------
+  // 3. Unified Shared Multiplier (4x 33x33 DSP tiles + 1-stage sum @ 400 MHz)
+  //    Uses 16 DSP48E2 (identical to 65x65) with 4-term tile sums instead of 16!
+  // --------------------------------------------------------------------------
+  wire is_mul_any = (alu_op_i == `ALU_MUL) ||
+                    (alu_op_i == `ALU_MULH) ||
+                    (alu_op_i == `ALU_MULHSU) ||
+                    (alu_op_i == `ALU_MULHU);
+  wire [127:0] mul_full_prod;
+
+  wire mul_a_signed = (alu_op_i != `ALU_MULHU);
+  wire mul_b_signed = (alu_op_i == `ALU_MUL) || (alu_op_i == `ALU_MULH);
+
+  wire [64:0] mul_a = mul_a_signed ? (is_word_i ? {{33{src1_i[31]}}, src1_i[31:0]} : {src1_i[XLEN-1], src1_i})
+                                   : (is_word_i ? {{33{1'b0}}, src1_i[31:0]} : {1'b0, src1_i});
+  wire [64:0] mul_b = mul_b_signed ? (is_word_i ? {{33{src2_i[31]}}, src2_i[31:0]} : {src2_i[XLEN-1], src2_i})
+                                   : (is_word_i ? {{33{1'b0}}, src2_i[31:0]} : {1'b0, src2_i});
+
+  generate
+    if (MUL_LAT >= 4) begin : gen_mul_split
+      wire [32:0] mul_a_lo = {1'b0, mul_a[31:0]};
+      wire [32:0] mul_a_hi = mul_a[64:32];
+      wire [32:0] mul_b_lo = {1'b0, mul_b[31:0]};
+      wire [32:0] mul_b_hi = mul_b[64:32];
+
+      wire [65:0] p_ll, p_lh, p_hl, p_hh;
+
+      // Free-running DSP pipeline (stall_i==0 whenever mul_busy_q==1 -> removes load_hazard from all 16 DSP CEs!)
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 1)) u_mul_ll (
+        .clk(clk_i), .en(1'b1), .a(mul_a_lo), .b(mul_b_lo), .p(p_ll)
+      );
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 1)) u_mul_lh (
+        .clk(clk_i), .en(1'b1), .a(mul_a_lo), .b(mul_b_hi), .p(p_lh)
+      );
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 1)) u_mul_hl (
+        .clk(clk_i), .en(1'b1), .a(mul_a_hi), .b(mul_b_lo), .p(p_hl)
+      );
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 1)) u_mul_hh (
+        .clk(clk_i), .en(1'b1), .a(mul_a_hi), .b(mul_b_hi), .p(p_hh)
+      );
+
+      reg [66:0]  mul_mid_q;
+      reg [127:0] mul_hilo_q;
+
+      always @(posedge clk_i) begin
+        mul_mid_q  <= {p_lh[65], p_lh} + {p_hl[65], p_hl};
+        mul_hilo_q <= {p_hh[63:0], p_ll[63:0]};
+      end
+
+      wire [95:0] mul_hi96 = mul_hilo_q[127:32] + {{29{mul_mid_q[66]}}, mul_mid_q};
+      assign mul_full_prod = {mul_hi96, mul_hilo_q[31:0]};
+      wire _unused_p = &{1'b0, p_ll[65:64], p_hh[65:64], 1'b0};
+    end else begin : gen_mul_mono
+      wire [129:0] mul_raw_130;
+      am_mul #(
+        .AW    (65),
+        .BW    (65),
+        .SIGNED(1),
+        .LAT   (MUL_LAT)
+      ) u_shared_mul (
+        .clk(clk_i),
+        .en (!stall_i),
+        .a  (mul_a),
+        .b  (mul_b),
+        .p  (mul_raw_130)
+      );
+      assign mul_full_prod = mul_raw_130[127:0];
+      wire _unused_p = &{1'b0, mul_raw_130[129:128], 1'b0};
+    end
+  endgenerate
+
+  // Multiplier pipeline tracking registers
+  reg [MUL_LAT:0] mul_pipe_vld_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0]       mul_rd_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg             mul_busy_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg             mul_word_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg             mul_high_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg             div_busy_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  wire accept_new = valid_i && !mul_busy_q && !div_busy_q && !sh_busy_q;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sh_busy_q   <= 1'b0;
+      sh_left_q   <= 1'b0;
+      sh_arith_q  <= 1'b0;
+      sh_word_q   <= 1'b0;
+      sh_rd_q     <= 5'd0;
+      sh_amt_lo_q <= 3'd0;
+      sh_mid_q    <= {XLEN{1'b0}};
+    end else begin
+      // Decouple 75-bit shifter Stage-1 capture CE from flush_i / stall_i
+      if (!sh_busy_q) begin
+        sh_left_q   <= shift_left;
+        sh_arith_q  <= shift_arith;
+        sh_word_q   <= is_word_i;
+        sh_rd_q     <= rd_i;
+        sh_amt_lo_q <= effective_shamt[2:0];
+        sh_mid_q    <= sh_coarse_s1;
+      end
+      if (flush_i) begin
+        sh_busy_q <= 1'b0;
+      end else if (!stall_i) begin
+        if (accept_new && is_shift_op) begin
+          sh_busy_q <= 1'b1;
+        end else if (sh_busy_q) begin
+          sh_busy_q <= 1'b0;
+        end
+      end
+    end
+  end
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      mul_pipe_vld_q <= {(MUL_LAT+1){1'b0}};
+      mul_rd_q       <= 5'd0;
+      mul_busy_q     <= 1'b0;
+      mul_word_q     <= 1'b0;
+      mul_high_q     <= 1'b0;
+    end else if (flush_i) begin
+      mul_pipe_vld_q <= {(MUL_LAT+1){1'b0}};
+      mul_busy_q     <= 1'b0;
+    end else if (!stall_i) begin
+      mul_pipe_vld_q <= {mul_pipe_vld_q[MUL_LAT-1:0], (accept_new && is_mul_any)};
+      if (!mul_busy_q) begin
+        mul_word_q <= is_word_i;
+        mul_high_q <= (alu_op_i == `ALU_MULH) || (alu_op_i == `ALU_MULHSU) || (alu_op_i == `ALU_MULHU);
+        mul_rd_q   <= rd_i;
+      end
+      if (accept_new && is_mul_any && (MUL_LAT > 1)) begin
+        mul_busy_q <= 1'b1;
+      end else if (mul_pipe_vld_q[MUL_LAT-1]) begin
+        mul_busy_q <= 1'b0;
+      end
+    end
+  end
+
+  // --------------------------------------------------------------------------
+  // 4. Unified Shared Divider (DIV, REM, DIVU, REMU)
+  // --------------------------------------------------------------------------
+  wire is_div_signed = (alu_op_i == `ALU_DIV)  || (alu_op_i == `ALU_REM);
+  wire is_rem_op     = (alu_op_i == `ALU_REM)  || (alu_op_i == `ALU_REMU);
+  wire is_div_op     = (alu_op_i == `ALU_DIV)  || (alu_op_i == `ALU_REM) ||
+                       (alu_op_i == `ALU_DIVU) || (alu_op_i == `ALU_REMU);
+  wire div_start = accept_new && is_div_op && !stall_i;
+  wire div_busy;
+  wire div_done;
+  wire [XLEN-1:0] div_quotient;
+  wire [XLEN-1:0] div_remainder;
+  reg  div_is_rem_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg  div_word_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0] div_rd_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  wire [XLEN-1:0] div_src1 = is_word_i ? (is_div_signed ? {{32{src1_i[31]}}, src1_i[31:0]} : {{32{1'b0}}, src1_i[31:0]}) : src1_i;
+  wire [XLEN-1:0] div_src2 = is_word_i ? (is_div_signed ? {{32{src2_i[31]}}, src2_i[31:0]} : {{32{1'b0}}, src2_i[31:0]}) : src2_i;
+
+  // 1-cycle input pipeline register + registered flush to am_div_signed (breaks WB->flush->rem_reg/CE!)
+  reg            div_start_q;
+  reg            div_flush_q;
+  reg            div_signed_q;
+  reg [XLEN-1:0] div_a_q;
+  reg [XLEN-1:0] div_b_q;
+
+  am_div_signed #(
+    .W(XLEN)
+  ) u_shared_div (
+    .clk        (clk_i),
+    .rst_n      (rst_ni),
+    .flush      (div_flush_q),
+    .start      (div_start_q),
+    .signed_mode(div_signed_q),
+    .a          (div_a_q),
+    .b          (div_b_q),
+    .busy       (div_busy),
+    .done       (div_done),
+    .q          (div_quotient),
+    .r          (div_remainder),
+    .div_by_zero()
+  );
+
+  wire div_done_eff = div_done && div_busy_q;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      div_busy_q   <= 1'b0;
+      div_start_q  <= 1'b0;
+      div_flush_q  <= 1'b0;
+      div_signed_q <= 1'b0;
+      div_a_q      <= {XLEN{1'b0}};
+      div_b_q      <= {XLEN{1'b0}};
+      div_is_rem_q <= 1'b0;
+      div_word_q   <= 1'b0;
+      div_rd_q     <= 5'd0;
+    end else begin
+      div_flush_q <= flush_i;
+      // Decouple 129-bit divider operand CE from flush_i / stall_i / div_start
+      if (!div_busy_q) begin
+        div_signed_q <= is_div_signed;
+        div_a_q      <= div_src1;
+        div_b_q      <= div_src2;
+        div_is_rem_q <= is_rem_op;
+        div_word_q   <= is_word_i;
+        div_rd_q     <= rd_i;
+      end
+      if (flush_i) begin
+        div_busy_q   <= 1'b0;
+        div_start_q  <= 1'b0;
+      end else begin
+        div_start_q <= div_start;
+        if (div_start) begin
+          div_busy_q <= 1'b1;
+        end else if (div_done_eff) begin
+          div_busy_q <= 1'b0;
+        end
+      end
+    end
+  end
+
+  // Stall output to EX outer box
+  assign busy_o = mul_busy_q || div_busy_q || sh_busy_q;
+
+  // --------------------------------------------------------------------------
+  // 5. Result Selection & Output Latching
+  // --------------------------------------------------------------------------
+  wire [XLEN-1:0] logic_and = src1_i & src2_i;
+  wire [XLEN-1:0] logic_or  = src1_i | src2_i;
+  wire [XLEN-1:0] logic_xor = src1_i ^ src2_i;
+
+  wire is_slt_op = (alu_op_i == `ALU_SLT) || (alu_op_i == `ALU_SLTU);
+  wire slt_bit0  = (alu_op_i == `ALU_SLT) ? slt_val : sltu_val;
+
+  // Exclude late SLT/SLTU bit 0 from main ALU mux; inject at final 2:1 mux before result_o[0]/D
+  reg [XLEN-1:0] alu_raw_no_slt;
+  always @(*) begin
+    case (alu_op_i)
+      `ALU_ADD:  alu_raw_no_slt = addsub_res;
+      `ALU_SUB:  alu_raw_no_slt = addsub_res;
+      `ALU_SLT:  alu_raw_no_slt = {XLEN{1'b0}};
+      `ALU_SLTU: alu_raw_no_slt = {XLEN{1'b0}};
+      `ALU_XOR:  alu_raw_no_slt = logic_xor;
+      `ALU_OR:   alu_raw_no_slt = logic_or;
+      `ALU_AND:  alu_raw_no_slt = logic_and;
+      default:   alu_raw_no_slt = addsub_res;
+    endcase
+  end
+
+  // RV64I 1-cycle word ops are strictly ADDW/ADDIW/SUBW -> sign bit is addsub_res[31] directly!
+  (* max_fanout = 16 *) wire addw_sign = addsub_res[31];
+  (* max_fanout = 16 *) wire sh_sign   = shift_res[31];
+
+  wire [XLEN-1:0] final_alu_res = {is_word_i ? {32{addw_sign}} : alu_raw_no_slt[XLEN-1:32],
+                                   alu_raw_no_slt[31:1],
+                                   is_slt_op ? slt_bit0 : alu_raw_no_slt[0]};
+  wire [XLEN-1:0] sh_final_res  = sh_word_q ? {{32{sh_sign}}, shift_res[31:0]} : shift_res;
+  wire [XLEN-1:0] div_res_raw   = div_is_rem_q ? div_remainder : div_quotient;
+  wire [XLEN-1:0] div_final_res = div_word_q ? {{32{div_res_raw[31]}}, div_res_raw[31:0]} : div_res_raw;
+  wire [XLEN-1:0] mul_raw_res   = mul_high_q ? mul_full_prod[127:64] : mul_full_prod[63:0];
+  wire [XLEN-1:0] mul_final_res = mul_word_q ? {{32{mul_raw_res[31]}}, mul_raw_res[31:0]} : mul_raw_res;
+
+  assign comb_valid_o  = valid_i && !is_mul_any && !is_div_op && !is_shift_op;
+  assign comb_rd_o     = rd_i;
+  assign comb_result_o = final_alu_res;
+
+  wire mul_done_now = (MUL_LAT > 0) && mul_pipe_vld_q[MUL_LAT-1];
+  wire alu_done_now = accept_new && !is_mul_any && !is_div_op && !is_shift_op;
+  // Data-mux select decoupled from ex_freeze (ext_wb_sel_i has 0 hazard/stall dependency!)
+  (* max_fanout = 16 *) wire use_slow_wb = sh_busy_q || div_done_eff || mul_done_now || ext_wb_sel_i;
+
+  // Priority: multi-cycle INT (sh/div/mul) > ext_wb (ext_wb_valid_i is always 0 while int_busy==1!)
+  wire [XLEN-1:0] slow_wb_res =
+    sh_busy_q    ? sh_final_res  :
+    div_done_eff ? div_final_res :
+    mul_done_now ? mul_final_res :
+                   ext_wb_data_i;
+
+  wire [4:0] next_rd =
+    sh_busy_q    ? sh_rd_q  :
+    div_done_eff ? div_rd_q :
+    mul_done_now ? ((MUL_LAT > 1) ? mul_rd_q : rd_i) :
+    ext_wb_sel_i ? ext_wb_rd_i :
+                   rd_i;
+
+  wire res_wb_en = ext_wb_valid_i || (!stall_i && (sh_busy_q || div_done_eff || mul_done_now || alu_done_now));
+  // Pure !stall_i CE for 69-bit result_o/rd_o (holds WB forwarding whenever stalled, 0 extra LUTs!)
+  (* max_fanout = 16 *) wire res_data_en = !stall_i;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      valid_o  <= 1'b0;
+      rd_o     <= 5'd0;
+      result_o <= {XLEN{1'b0}};
+    end else begin
+      valid_o <= !flush_i && res_wb_en;
+      if (res_data_en) begin
+        rd_o                <= next_rd;
+        result_o[XLEN-1:32] <= use_slow_wb ? slow_wb_res[XLEN-1:32] :
+                               (is_word_i  ? {32{addw_sign}} : alu_raw_no_slt[XLEN-1:32]);
+        result_o[31:1]      <= use_slow_wb ? slow_wb_res[31:1] : alu_raw_no_slt[31:1];
+        result_o[0]         <= use_slow_wb ? slow_wb_res[0]    : (is_slt_op ? slt_bit0 : alu_raw_no_slt[0]);
+      end
+    end
+  end
+
+  // Avoid unused variable warnings
+  wire _unused = &{1'b0, div_busy, 1'b0};
+
+endmodule

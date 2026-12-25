@@ -1,0 +1,481 @@
+// ============================================================================
+// Per-Hart Control and Status Register (CSR) Unit (Verilog 2005)
+// Complies with design-rule.md
+// Implements RISC-V Privileged Architecture (Machine & Supervisor Modes):
+//   - CSRs: mstatus, misa, medeleg, mideleg, mie, mtvec, mscratch, mepc,
+//           mcause, mtval, mip, mhartid
+//   - S-mode CSRs: sstatus, sie, sip, stvec, sscratch, sepc, scause, stval, satp
+//   - Trap entry (M-mode / S-mode delegated) and return (MRET / SRET)
+//   - WFI (Wait For Interrupt) low-power sleep / wakeup
+//   - Privilege check (U / S / M) and Illegal Instruction generation
+// ============================================================================
+
+`include "sukuna_defines.vh"
+
+module sukuna_csr_unit #(
+  parameter HART_ID = 0,
+  parameter XLEN    = `XLEN
+)(
+  input  wire                   clk_i,
+  input  wire                   rst_ni,
+
+  // --------------------------------------------------------------------------
+  // Pipeline CSR Read / Pre-Check Interface (Lane 0 EX stage)
+  // --------------------------------------------------------------------------
+  input  wire                   csr_req_valid_i,
+  input  wire [11:0]            csr_raddr_i,
+  input  wire                   csr_rwen_i,       // 1 if instruction intends to write
+  output reg  [XLEN-1:0]        csr_rdata_o,
+  output wire                   csr_illegal_o,
+
+  // --------------------------------------------------------------------------
+  // Pipeline CSR Commit Interface (Lane 0 WB stage)
+  // --------------------------------------------------------------------------
+  input  wire                   csr_commit_wen_i,
+  input  wire                   csr_commit_flushes_i, // Pre-decoded flush on mstatus/sstatus/mie/sie/mip/sip/mideleg/satp
+  input  wire [11:0]            csr_commit_addr_i,
+  input  wire [XLEN-1:0]        csr_commit_wdata_i,
+
+  // Global mtime & retired instruction / FP dirty notifications
+  input  wire [63:0]            mtime_i,
+  input  wire [1:0]             retired_cnt_i,
+  input  wire                   fpr_wen_i,
+
+  // --------------------------------------------------------------------------
+  // Interrupt Signals from CLINT / PLIC
+  // --------------------------------------------------------------------------
+  input  wire                   meip_i,          // Machine External Interrupt
+  input  wire                   seip_i,          // Supervisor External Interrupt
+  input  wire                   mtip_i,          // Machine Timer Interrupt
+  input  wire                   msip_i,          // Machine Software Interrupt
+
+  // --------------------------------------------------------------------------
+  // Trap / Exception / Privileged Instruction Interface from Pipeline
+  // --------------------------------------------------------------------------
+  input  wire                   exception_valid_i,
+  input  wire                   exception_is_irq_i,
+  input  wire [3:0]             exception_exc_code_i,
+  input  wire [5:0]             exception_cause_i,
+  input  wire [XLEN-1:0]        exception_pc_i,
+  input  wire [XLEN-1:0]        exception_tval_i,
+
+  input  wire                   mret_valid_i,
+  input  wire                   sret_valid_i,
+  input  wire                   wfi_valid_i,
+  input  wire                   sfence_valid_i,
+  input  wire                   fence_i_valid_i,
+
+  // --------------------------------------------------------------------------
+  // Control outputs to Frontend / MMU / Pipeline
+  // --------------------------------------------------------------------------
+  output wire                   trap_flush_o,
+  output wire [XLEN-1:0]        trap_target_pc_o,
+  output reg  [XLEN-1:0]        satp_o,          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg  [1:0]             priv_mode_o,     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */ // 11: M, 01: S, 00: U
+  output wire                   mstatus_mprv_o,
+  output wire [1:0]             mstatus_mpp_o,
+  output wire                   mstatus_sum_o,
+  output wire                   mstatus_mxr_o,
+  output wire [1:0]             mstatus_fs_o,
+  output wire                   mstatus_tvm_o,
+  output wire                   mip_seip_sw_o,
+  output wire                   sfence_flush_o,
+  output reg                    wfi_sleep_o,     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  // Asynchronous interrupt notification to Hazard Unit
+  output wire                   interrupt_pending_o,
+  output wire [5:0]             interrupt_cause_o
+);
+
+  // --------------------------------------------------------------------------
+  // CSR Register Storage
+  // --------------------------------------------------------------------------
+  // Machine-mode registers
+  reg [XLEN-1:0] mstatus_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [15:0]     medeleg_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [15:0]     mideleg_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [11:0]     mie_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] mtvec_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] mscratch_q;/* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] mepc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] mcause_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] mtval_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [31:0]     mcounteren_q;
+  reg [63:0]     mcycle_q;
+  reg [63:0]     minstret_q;
+
+  // Supervisor-mode registers
+  reg [XLEN-1:0] stvec_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] sscratch_q;/* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] sepc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] scause_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0] stval_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [31:0]     scounteren_q;
+
+  // Software-writable Supervisor interrupt pending bits (SSIP, STIP, SEIP_SW)
+  reg ssip_q;               /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg stip_q;
+  reg seip_sw_q;
+
+  // Floating-point CSR storage (fcsr, frm, fflags)
+  reg [7:0] fcsr_q;         /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  // Status exports to MMU / EX
+  assign mstatus_mprv_o = mstatus_q[17];
+  assign mstatus_mpp_o  = mstatus_q[12:11];
+  assign mstatus_sum_o  = mstatus_q[18];
+  assign mstatus_mxr_o  = mstatus_q[19];
+  assign mstatus_fs_o   = mstatus_q[14:13];
+  assign mstatus_tvm_o  = mstatus_q[20];
+  assign mip_seip_sw_o  = seip_sw_q;
+
+  // --------------------------------------------------------------------------
+  // MIP & MIE Bitmap Definitions (with SD reflection on mstatus/sstatus bit 63)
+  // --------------------------------------------------------------------------
+  wire mstatus_sd = (mstatus_q[14:13] == 2'b11);
+  wire [XLEN-1:0] mstatus_view = {mstatus_sd, mstatus_q[62:0]};
+
+  wire [XLEN-1:0] mip_wire = {
+    {(XLEN-12){1'b0}},
+    meip_i,                // 11: MEIP
+    1'b0,                  // 10: Reserved
+    (seip_i || seip_sw_q), //  9: SEIP (external OR software-injected)
+    1'b0,                  //  8: Reserved
+    mtip_i,                //  7: MTIP
+    1'b0,                  //  6: Reserved
+    stip_q,                //  5: STIP (M-mode writable for S-mode timer injection)
+    1'b0,                  //  4: Reserved
+    msip_i,                //  3: MSIP
+    1'b0,                  //  2: Reserved
+    ssip_q,                //  1: SSIP
+    1'b0                   //  0: Reserved
+  };
+
+  wire [XLEN-1:0] mie_wire = {{(XLEN-12){1'b0}}, mie_q};
+
+  // S-mode view of status, ie, ip (S-mode mask of mstatus including SD bit 63)
+  wire [XLEN-1:0] sstatus_wire = mstatus_view & 64'h80000003_000DE162;
+
+  wire [XLEN-1:0] sie_wire = mie_wire & {{(XLEN-16){1'b0}}, mideleg_q};
+  wire [XLEN-1:0] sip_wire = mip_wire & {{(XLEN-16){1'b0}}, mideleg_q};
+
+  // --------------------------------------------------------------------------
+  // Privilege Level & Legality Checking (incl. FS=0, TVM, mcounteren/scounteren)
+  // --------------------------------------------------------------------------
+  wire [1:0] csr_min_priv  = csr_raddr_i[9:8];
+  wire       csr_read_only = (csr_raddr_i[11:10] == 2'b11);
+
+  wire priv_insufficient = (priv_mode_o < csr_min_priv);
+  wire write_to_ro       = csr_rwen_i && csr_read_only;
+
+  wire is_fp_csr    = (csr_raddr_i == 12'h001) || (csr_raddr_i == 12'h002) || (csr_raddr_i == 12'h003);
+  wire fp_csr_off   = is_fp_csr && (mstatus_q[14:13] == 2'b00);
+  wire tvm_satp_ill = (csr_raddr_i == 12'h180) && (priv_mode_o == 2'b01) && mstatus_q[20];
+
+  wire is_ucnt_csr  = (csr_raddr_i == 12'hC00) || (csr_raddr_i == 12'hC01) || (csr_raddr_i == 12'hC02);
+  wire mcnt_en_bit  = (csr_raddr_i[1:0] == 2'd0) ? mcounteren_q[0] :
+                      (csr_raddr_i[1:0] == 2'd1) ? mcounteren_q[1] : mcounteren_q[2];
+  wire scnt_en_bit  = (csr_raddr_i[1:0] == 2'd0) ? scounteren_q[0] :
+                      (csr_raddr_i[1:0] == 2'd1) ? scounteren_q[1] : scounteren_q[2];
+  wire ucnt_ill     = is_ucnt_csr && (
+                      ((priv_mode_o == 2'b01) && !mcnt_en_bit) ||
+                      ((priv_mode_o == 2'b00) && (!mcnt_en_bit || !scnt_en_bit)));
+
+  reg csr_exists;
+  always @(*) begin
+    case (csr_raddr_i)
+      12'h001, 12'h002, 12'h003,
+      12'h300, 12'h301, 12'h302, 12'h303, 12'h304, 12'h305, 12'h306, 12'h320,
+      12'h340, 12'h341, 12'h342, 12'h343, 12'h344,
+      12'hB00, 12'hB02,
+      12'hC00, 12'hC01, 12'hC02,
+      12'hF11, 12'hF12, 12'hF13, 12'hF14,
+      12'h100, 12'h104, 12'h105, 12'h106, 12'h140, 12'h141, 12'h142,
+      12'h143, 12'h144, 12'h180: csr_exists = 1'b1;
+      default:                    csr_exists = 1'b0;
+    endcase
+  end
+
+  assign csr_illegal_o = csr_req_valid_i && (!csr_exists || priv_insufficient || write_to_ro ||
+                                             fp_csr_off || tvm_satp_ill || ucnt_ill);
+
+  // --------------------------------------------------------------------------
+  // Balanced CSR Read Mux (registered in EX Cycle-1 -> huge 400 MHz margin!)
+  // --------------------------------------------------------------------------
+  always @(*) begin
+    case (csr_raddr_i)
+      12'h001: csr_rdata_o = {{(XLEN-5){1'b0}}, fcsr_q[4:0]};
+      12'h002: csr_rdata_o = {{(XLEN-3){1'b0}}, fcsr_q[7:5]};
+      12'h003: csr_rdata_o = {{(XLEN-8){1'b0}}, fcsr_q[7:0]};
+      12'h100: csr_rdata_o = sstatus_wire;
+      12'h104: csr_rdata_o = sie_wire;
+      12'h105: csr_rdata_o = stvec_q;
+      12'h106: csr_rdata_o = {32'd0, scounteren_q};
+      12'h140: csr_rdata_o = sscratch_q;
+      12'h141: csr_rdata_o = sepc_q;
+      12'h142: csr_rdata_o = scause_q;
+      12'h143: csr_rdata_o = stval_q;
+      12'h144: csr_rdata_o = sip_wire;
+      12'h180: csr_rdata_o = satp_o;
+      12'h300: csr_rdata_o = mstatus_view;
+      12'h301: csr_rdata_o = 64'h80000000_00141129; // RV64IMAFDSU
+      12'h302: csr_rdata_o = {{(XLEN-16){1'b0}}, medeleg_q};
+      12'h303: csr_rdata_o = {{(XLEN-16){1'b0}}, mideleg_q};
+      12'h304: csr_rdata_o = mie_wire;
+      12'h305: csr_rdata_o = mtvec_q;
+      12'h306: csr_rdata_o = {32'd0, mcounteren_q};
+      12'h320: csr_rdata_o = 64'd0; // mcountinhibit
+      12'h340: csr_rdata_o = mscratch_q;
+      12'h341: csr_rdata_o = mepc_q;
+      12'h342: csr_rdata_o = mcause_q;
+      12'h343: csr_rdata_o = mtval_q;
+      12'h344: csr_rdata_o = mip_wire;
+      12'hB00: csr_rdata_o = mcycle_q;
+      12'hB02: csr_rdata_o = minstret_q;
+      12'hC00: csr_rdata_o = mcycle_q;
+      12'hC01: csr_rdata_o = mtime_i;
+      12'hC02: csr_rdata_o = minstret_q;
+      12'hF11: csr_rdata_o = 64'd0; // mvendorid
+      12'hF12: csr_rdata_o = 64'd0; // marchid
+      12'hF13: csr_rdata_o = 64'd0; // mimpid
+      12'hF14: csr_rdata_o = {{(XLEN-2){1'b0}}, HART_ID[1:0]}; // mhartid
+      default: csr_rdata_o = 64'd0;
+    endcase
+  end
+
+  // --------------------------------------------------------------------------
+  // Delegation & Trap Destination Determination
+  // --------------------------------------------------------------------------
+  reg       interrupt_pending_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [5:0] interrupt_cause_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg       irq_deleg_q;         /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  wire is_interrupt_trap = exception_cause_i[5]; // Bit 5 denotes interrupt
+
+  // Decouple 16:1 medeleg_q MUX from irq_taken (exception_exc_code_i is FF-driven, irq_deleg_q is FF!)
+  wire exc_deleg = medeleg_q[exception_exc_code_i];
+  (* max_fanout = 16 *) wire trap_to_s = (priv_mode_o < 2'b11) &&
+                                         (exception_is_irq_i ? irq_deleg_q : exc_deleg);
+  (* max_fanout = 16 *) wire trap_m_en = exception_valid_i && !trap_to_s;
+  (* max_fanout = 16 *) wire trap_s_en = exception_valid_i &&  trap_to_s;
+
+  assign trap_flush_o   = exception_valid_i || mret_valid_i || sret_valid_i ||
+                          sfence_valid_i    || fence_i_valid_i || (csr_commit_wen_i && csr_commit_flushes_i);
+  assign sfence_flush_o = sfence_valid_i;
+
+  wire [XLEN-1:0] s_trap_pc = (stvec_q[1:0] == 2'b01 && is_interrupt_trap) ?
+                              {stvec_q[XLEN-1:7], stvec_q[6:2] + exception_cause_i[4:0], 2'b00} :
+                              {stvec_q[XLEN-1:2], 2'b00};
+  wire [XLEN-1:0] m_trap_pc = (mtvec_q[1:0] == 2'b01 && is_interrupt_trap) ?
+                              {mtvec_q[XLEN-1:7], mtvec_q[6:2] + exception_cause_i[4:0], 2'b00} :
+                              {mtvec_q[XLEN-1:2], 2'b00};
+
+  assign trap_target_pc_o = exception_valid_i ? (trap_to_s ? s_trap_pc : m_trap_pc) :
+                            mret_valid_i      ? mepc_q :
+                            sret_valid_i      ? sepc_q :
+                            (exception_pc_i + 64'd4);
+
+  // --------------------------------------------------------------------------
+  // Interrupt Evaluation & Prioritization
+  // --------------------------------------------------------------------------
+  wire m_int_enable = (priv_mode_o < 2'b11) || (priv_mode_o == 2'b11 && mstatus_q[3]); // mstatus.MIE
+  wire s_int_enable = (priv_mode_o < 2'b01) || (priv_mode_o == 2'b01 && mstatus_q[1]); // mstatus.SIE
+
+  wire [XLEN-1:0] m_pending_masked = mip_wire & mie_wire & ~{{(XLEN-16){1'b0}}, mideleg_q};
+  wire [XLEN-1:0] s_pending_masked = mip_wire & mie_wire & {{(XLEN-16){1'b0}}, mideleg_q};
+
+  wire has_m_interrupt = m_int_enable && (|m_pending_masked);
+  wire has_s_interrupt = s_int_enable && (|s_pending_masked);
+
+  wire       interrupt_pending_d = (has_m_interrupt || has_s_interrupt) && !wfi_sleep_o;
+  wire [5:0] interrupt_cause_d   = has_m_interrupt ?
+    (m_pending_masked[11] ? {1'b1, 5'd11} : // MEIP
+     m_pending_masked[3]  ? {1'b1, 5'd3}  : // MSIP
+     m_pending_masked[7]  ? {1'b1, 5'd7}  : // MTIP
+     {1'b1, 5'd0}) :
+    (s_pending_masked[9]  ? {1'b1, 5'd9}  : // SEIP
+     s_pending_masked[1]  ? {1'b1, 5'd1}  : // SSIP
+     s_pending_masked[5]  ? {1'b1, 5'd5}  : // STIP
+     {1'b1, 5'd0});
+
+  assign interrupt_pending_o = interrupt_pending_q;
+  assign interrupt_cause_o   = interrupt_cause_q;
+
+  // --------------------------------------------------------------------------
+  // State Machine & Register Updates
+  // --------------------------------------------------------------------------
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      priv_mode_o      <= 2'b11; // Reset to Machine-mode
+      mstatus_q        <= 64'h0000000a_00001800; // UXL=64, SXL=64, MPP=M
+      medeleg_q        <= 16'd0;
+      mideleg_q        <= 16'd0;
+      mie_q            <= 12'd0;
+      mtvec_q          <= 64'h00000000_80000004; // Standard boot trap handler
+      mscratch_q       <= {XLEN{1'b0}};
+      mepc_q           <= {XLEN{1'b0}};
+      mcause_q         <= {XLEN{1'b0}};
+      mtval_q          <= {XLEN{1'b0}};
+      mcounteren_q     <= 32'd0;
+      mcycle_q         <= 64'd0;
+      minstret_q       <= 64'd0;
+
+      stvec_q          <= 64'h00000000_80000000;
+      sscratch_q       <= {XLEN{1'b0}};
+      sepc_q           <= {XLEN{1'b0}};
+      scause_q         <= {XLEN{1'b0}};
+      stval_q          <= {XLEN{1'b0}};
+      scounteren_q     <= 32'd0;
+      satp_o           <= {XLEN{1'b0}};
+
+      ssip_q              <= 1'b0;
+      stip_q              <= 1'b0;
+      seip_sw_q           <= 1'b0;
+      fcsr_q              <= 8'd0;
+      wfi_sleep_o         <= 1'b0;
+      interrupt_pending_q <= 1'b0;
+      interrupt_cause_q   <= 6'd0;
+      irq_deleg_q         <= 1'b0;
+    end else begin
+      // Hardware performance counters (overridden below on M-mode CSR write)
+      mcycle_q   <= mcycle_q + 64'd1;
+      minstret_q <= minstret_q + {62'd0, retired_cnt_i};
+
+      // Pipelined interrupt pending evaluation (cleared for 1 cycle on trap/ret/CSR write)
+      if (exception_valid_i || mret_valid_i || sret_valid_i || csr_commit_wen_i) begin
+        interrupt_pending_q <= 1'b0;
+      end else begin
+        interrupt_pending_q <= interrupt_pending_d;
+      end
+      interrupt_cause_q <= interrupt_cause_d;
+      irq_deleg_q       <= mideleg_q[interrupt_cause_d[3:0]];
+
+      // WFI sleep management
+      if (wfi_valid_i) begin
+        wfi_sleep_o <= 1'b0; // RISC-V spec: WFI is a hint that can legally execute without hanging
+      end else if (| (mip_wire & mie_wire)) begin
+        wfi_sleep_o <= 1'b0; // Wakeup on any pending & enabled interrupt
+      end
+
+      // 4. CSR Write / Commit (non-trap CSRs, gated by !exception_valid_i)
+      if (!exception_valid_i && csr_commit_wen_i) begin
+        case (csr_commit_addr_i)
+          12'h001: fcsr_q[4:0]  <= csr_commit_wdata_i[4:0];
+          12'h002: fcsr_q[7:5]  <= csr_commit_wdata_i[2:0];
+          12'h003: fcsr_q[7:0]  <= csr_commit_wdata_i[7:0];
+          12'h302: medeleg_q    <= csr_commit_wdata_i[15:0];
+          12'h303: mideleg_q    <= csr_commit_wdata_i[15:0];
+          12'h304: mie_q        <= csr_commit_wdata_i[11:0];
+          12'h305: mtvec_q      <= {csr_commit_wdata_i[XLEN-1:2], csr_commit_wdata_i[1:0]};
+          12'h306: mcounteren_q <= csr_commit_wdata_i[31:0];
+          12'h340: mscratch_q   <= csr_commit_wdata_i;
+          12'h344: begin
+            ssip_q    <= csr_commit_wdata_i[1]; // S-software interrupt
+            stip_q    <= csr_commit_wdata_i[5]; // S-timer interrupt (Item 3!)
+            seip_sw_q <= csr_commit_wdata_i[9]; // S-external software-injected interrupt
+          end
+          12'hB00: mcycle_q     <= csr_commit_wdata_i;
+          12'hB02: minstret_q   <= csr_commit_wdata_i;
+          12'h104: mie_q        <= (mie_q & ~mideleg_q[11:0]) | (csr_commit_wdata_i[11:0] & mideleg_q[11:0]);
+          12'h105: stvec_q      <= {csr_commit_wdata_i[XLEN-1:2], csr_commit_wdata_i[1:0]};
+          12'h106: scounteren_q <= csr_commit_wdata_i[31:0];
+          12'h140: sscratch_q   <= csr_commit_wdata_i;
+          12'h144: ssip_q       <= csr_commit_wdata_i[1];
+          12'h180: satp_o       <= csr_commit_wdata_i;
+          default: ;
+        endcase
+      end
+
+      // Trap-target CSRs (mepc/mcause/mtval & sepc/scause/stval) decoupled from mret/sret CE chain!
+      if (trap_s_en) begin
+        sepc_q   <= exception_pc_i;
+        scause_q <= {is_interrupt_trap, {(XLEN-6){1'b0}}, exception_cause_i[4:0]};
+        stval_q  <= exception_tval_i;
+      end else if (!exception_valid_i && csr_commit_wen_i) begin
+        case (csr_commit_addr_i)
+          12'h141: sepc_q   <= {csr_commit_wdata_i[XLEN-1:1], 1'b0};
+          12'h142: scause_q <= csr_commit_wdata_i;
+          12'h143: stval_q  <= csr_commit_wdata_i;
+          default: ;
+        endcase
+      end
+
+      if (trap_m_en) begin
+        mepc_q   <= exception_pc_i;
+        mcause_q <= {is_interrupt_trap, {(XLEN-6){1'b0}}, exception_cause_i[4:0]};
+        mtval_q  <= exception_tval_i;
+      end else if (!exception_valid_i && csr_commit_wen_i) begin
+        case (csr_commit_addr_i)
+          12'h341: mepc_q   <= {csr_commit_wdata_i[XLEN-1:1], 1'b0};
+          12'h342: mcause_q <= csr_commit_wdata_i;
+          12'h343: mtval_q  <= csr_commit_wdata_i;
+          default: ;
+        endcase
+      end
+
+      // Mark mstatus.FS Dirty on FPR commit or fcsr write (when FS != Off)
+      if ((fpr_wen_i || (!exception_valid_i && csr_commit_wen_i &&
+           (csr_commit_addr_i == 12'h001 || csr_commit_addr_i == 12'h002 || csr_commit_addr_i == 12'h003))) &&
+          (mstatus_q[14:13] != 2'b00)) begin
+        mstatus_q[14:13] <= 2'b11;
+      end
+
+      // Privilege mode & mstatus/sstatus updates
+      if (exception_valid_i) begin
+        if (trap_to_s) begin
+          mstatus_q[8]     <= priv_mode_o[0];    // SPP <= previous priv
+          mstatus_q[5]     <= mstatus_q[1];      // SPIE <= SIE
+          mstatus_q[1]     <= 1'b0;              // SIE <= 0
+          priv_mode_o      <= 2'b01;             // To S-mode
+        end else begin
+          mstatus_q[12:11] <= priv_mode_o;       // MPP <= previous priv
+          mstatus_q[7]     <= mstatus_q[3];      // MPIE <= MIE
+          mstatus_q[3]     <= 1'b0;              // MIE <= 0
+          priv_mode_o      <= 2'b11;             // To M-mode
+        end
+      end else if (mret_valid_i && (priv_mode_o == 2'b11)) begin
+        priv_mode_o      <= mstatus_q[12:11]; // Restore priv from MPP
+        mstatus_q[3]     <= mstatus_q[7];     // MIE <= MPIE
+        mstatus_q[7]     <= 1'b1;             // MPIE <= 1
+        mstatus_q[12:11] <= 2'b00;            // MPP <= U
+        if (mstatus_q[12:11] != 2'b11) begin
+          mstatus_q[17]  <= 1'b0;             // RISC-V Spec §3.1.6.3: clear MPRV when returning to < M
+        end
+      end else if (sret_valid_i && (priv_mode_o >= 2'b01) && !mstatus_q[22]) begin // TSR check
+        priv_mode_o      <= {1'b0, mstatus_q[8]}; // Restore priv from SPP
+        mstatus_q[1]     <= mstatus_q[5];         // SIE <= SPIE
+        mstatus_q[5]     <= 1'b1;                 // SPIE <= 1
+        mstatus_q[8]     <= 1'b0;                 // SPP <= U
+        mstatus_q[17]    <= 1'b0;                 // Clear MPRV when returning to S/U
+      end else if (csr_commit_wen_i) begin
+        case (csr_commit_addr_i)
+          12'h300: begin // mstatus (Bug E + Blocker B: SIE[1], SPIE[5], MPRV[17] all writable!)
+            mstatus_q[1]     <= csr_commit_wdata_i[1];     // SIE
+            mstatus_q[3]     <= csr_commit_wdata_i[3];     // MIE
+            mstatus_q[5]     <= csr_commit_wdata_i[5];     // SPIE
+            mstatus_q[7]     <= csr_commit_wdata_i[7];     // MPIE
+            mstatus_q[8]     <= csr_commit_wdata_i[8];     // SPP
+            mstatus_q[12:11] <= csr_commit_wdata_i[12:11]; // MPP
+            mstatus_q[14:13] <= csr_commit_wdata_i[14:13]; // FS
+            mstatus_q[17]    <= csr_commit_wdata_i[17];    // MPRV
+            mstatus_q[18]    <= csr_commit_wdata_i[18];    // SUM
+            mstatus_q[19]    <= csr_commit_wdata_i[19];    // MXR
+            mstatus_q[20]    <= csr_commit_wdata_i[20];    // TVM
+            mstatus_q[21]    <= csr_commit_wdata_i[21];    // TW
+            mstatus_q[22]    <= csr_commit_wdata_i[22];    // TSR
+          end
+          12'h100: begin // sstatus
+            mstatus_q[1]     <= csr_commit_wdata_i[1];     // SIE
+            mstatus_q[5]     <= csr_commit_wdata_i[5];     // SPIE
+            mstatus_q[8]     <= csr_commit_wdata_i[8];     // SPP
+            mstatus_q[14:13] <= csr_commit_wdata_i[14:13]; // FS
+            mstatus_q[18]    <= csr_commit_wdata_i[18];    // SUM
+            mstatus_q[19]    <= csr_commit_wdata_i[19];    // MXR
+          end
+          default: ;
+        endcase
+      end
+    end
+  end
+
+endmodule

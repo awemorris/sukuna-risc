@@ -1,0 +1,811 @@
+// ============================================================================
+// Pipeline Stage: EX (Execution Stage Outer Box) (Verilog 2005)
+// UltraScale+ Optimized:
+//   - Shared FPU client handshake (moves sukuna_fp_unit to core-level shared EU)
+//   - Removes dead Lane 1 INT path (Lane 1 is MA-only per dual-issue pairing)
+//   - Keeps dedicated INT-EU, MA-EU (AGU), Branch/Jump, CSR/Priv evaluation
+// ============================================================================
+
+`include "sukuna_defines.vh"
+
+module sukuna_stage_ex #(
+  parameter XLEN        = `XLEN,
+  parameter VADDR_WIDTH = `VADDR_WIDTH,
+  parameter PADDR_WIDTH = `PADDR_WIDTH,
+  parameter MUL_LAT     = `MUL_LAT
+)(
+  input  wire                   clk_i,
+  input  wire                   rst_ni,
+
+  // Pipeline flow controls
+  input  wire                   stall_i,
+  input  wire                   flush_i,
+
+  // Lane 0 Bus from ID (older)
+  input  wire                   l0_valid_i,
+  input  wire [XLEN-1:0]        l0_pc_i,
+  input  wire [31:0]            l0_inst_i,
+  input  wire                   l0_fetch_fault_i,
+  input  wire                   l0_illegal_i,
+  input  wire                   l0_is_fp_mem_i,
+  input  wire [4:0]             l0_rd_i,
+  input  wire [XLEN-1:0]        l0_src1_i,
+  input  wire [XLEN-1:0]        l0_src2_i,
+  input  wire [XLEN-1:0]        l0_imm_i,
+  input  wire [4:0]             l0_alu_op_i,
+  input  wire [7:0]             l0_mem_op_i,
+  input  wire [2:0]             l0_sys_op_i,
+  input  wire [2:0]             l0_priv_op_i,
+  input  wire [11:0]            l0_csr_addr_i,
+  input  wire                   l0_csr_is_imm_i,
+  input  wire [2:0]             l0_br_type_i,
+  input  wire [1:0]             l0_jump_type_i,
+  input  wire                   l0_is_word_i,
+  input  wire                   l0_use_imm_i,
+  input  wire                   l0_use_pc_i,
+
+  // Lane 1 Bus from ID (younger, MA-only)
+  input  wire                   l1_valid_i,
+  input  wire [XLEN-1:0]        l1_pc_i,
+  input  wire [4:0]             l1_rd_i,
+  input  wire [XLEN-1:0]        l1_src1_i,
+  input  wire [XLEN-1:0]        l1_src2_i,
+  input  wire [XLEN-1:0]        l1_imm_i,
+  input  wire [7:0]             l1_mem_op_i,
+
+  // Source register numbers for load-use hazard detection
+  input  wire [4:0]             l0_rs1_i,
+  input  wire [4:0]             l0_rs2_i,
+  input  wire [4:0]             l1_rs1_i,
+  input  wire [4:0]             l1_rs2_i,
+
+  // Enable Bits & Pre-decoded Hazard Flags from ID
+  input  wire                   int_en_l0_i,
+  input  wire                   ma_en_l0_i,
+  input  wire                   ma_en_l1_i,
+  input  wire                   l0_is_fp_i,
+  input  wire                   l0_is_sys_i,
+  input  wire                   l0_uses_gpr_rs2_i,
+  input  wire                   l0_writes_gpr_i,
+
+  // Floating-Point Register File Inputs
+  input  wire [XLEN-1:0]        fpr_src1_i,
+  input  wire [XLEN-1:0]        fpr_src2_i,
+
+  // Shared FPU Client Interface (FF-to-FF to sukuna_core shared FPU arbiter)
+  output wire                   fp_req_valid_o,
+  output wire [4:0]             fp_req_rd_o,
+  output wire [6:0]             fp_req_funct7_o,
+  output wire [2:0]             fp_req_funct3_o,
+  output wire [4:0]             fp_req_rs2_o,
+  output wire [XLEN-1:0]        fp_req_fpr1_o,
+  output wire [XLEN-1:0]        fp_req_fpr2_o,
+  output wire [XLEN-1:0]        fp_req_gpr1_o,
+  input  wire                   fp_grant_i,
+  input  wire                   fp_resp_valid_i,
+  input  wire [4:0]             fp_resp_rd_i,
+  input  wire [XLEN-1:0]        fp_resp_data_i,
+  input  wire                   fp_resp_wfpr_i,
+  input  wire                   fp_resp_wgpr_i,
+
+  // CSR Unit Read / Legality Interface (Lane 0 EX stage)
+  output wire                   csr_req_valid_o,
+  output wire [11:0]            csr_raddr_o,
+  output wire                   csr_rwen_o,
+  input  wire [XLEN-1:0]        csr_rdata_i,
+  input  wire                   csr_illegal_i,
+  input  wire [1:0]             priv_mode_i,
+  input  wire [1:0]             mstatus_fs_i,
+  input  wire                   mstatus_tvm_i,
+  input  wire                   mip_seip_sw_i,
+  input  wire                   interrupt_pending_i,
+  input  wire [5:0]             interrupt_cause_i,
+
+  // Branch / Mispredict Redirection to IF1 & Hazard Unit
+  output wire                   branch_mispredict_o,
+  output wire [XLEN-1:0]        branch_target_o,
+
+  // Stall Output to Hazard Unit
+  output wire                   ex_stall_o,
+
+  // DTLB Interface
+  output wire                   dtlb_lookup_valid_o,
+  output wire                   dtlb_is_store_o,
+  output wire [VADDR_WIDTH-1:2] dtlb_vaddr_w_o,
+  input  wire                   dtlb_hit_i,
+  input  wire [PADDR_WIDTH-1:2] dtlb_paddr_w_i,
+  input  wire                   dtlb_fault_i,
+
+  // L1D Cache Interface
+  output wire                   l1d_req_valid_o,
+  output wire                   l1d_req_write_o,
+  output wire [3:0]             l1d_req_op_o,
+  output wire [7:0]             l1d_req_byte_en_o,
+  output wire [PADDR_WIDTH-1:2] l1d_paddr_w_o,
+  output wire [XLEN-1:0]        l1d_wdata_o,
+  input  wire                   l1d_req_ready_i,
+  input  wire                   l1d_resp_valid_i,
+  input  wire [XLEN-1:0]        l1d_rdata_i,
+  input  wire                   l1d_miss_stall_i,
+  input  wire                   l1d_sbuf_empty_i,
+  input  wire                   snoop_inv_valid_i,
+  input  wire [PADDR_WIDTH-1:2] snoop_inv_paddr_w_i,
+
+  // Dedicated Uncached / MMIO Port
+  output wire                   uncached_req_valid_o,
+  output wire                   uncached_req_write_o,
+  output wire [3:0]             uncached_req_op_o,
+  output wire [7:0]             uncached_req_byte_en_o,
+  output wire [PADDR_WIDTH-1:2] uncached_req_paddr_w_o,
+  output wire [XLEN-1:0]        uncached_req_wdata_o,
+  input  wire                   uncached_req_ready_i,
+  input  wire                   uncached_resp_valid_i,
+  input  wire [XLEN-1:0]        uncached_resp_rdata_i,
+  input  wire                   uncached_resp_err_i,
+
+  // Output to WB Stage: Lane 0
+  output wire                   ex_wb_l0_valid_o,
+  output wire [XLEN-1:0]        ex_wb_l0_pc_o,
+  output wire [4:0]             ex_wb_l0_rd_o,
+  output wire [XLEN-1:0]        ex_wb_l0_data_o,
+  output wire                   ex_wb_l0_exc_o,
+  output wire [5:0]             ex_wb_l0_cause_o,
+  output wire [XLEN-1:0]        ex_wb_l0_tval_o,
+  output wire                   ex_wb_l0_csr_wen_o,
+  output wire                   ex_wb_l0_csr_flushes_o,
+  output wire [11:0]            ex_wb_l0_csr_addr_o,
+  output wire [XLEN-1:0]        ex_wb_l0_csr_wdata_o,
+  output wire                   ex_wb_l0_mret_o,
+  output wire                   ex_wb_l0_sret_o,
+  output wire                   ex_wb_l0_wfi_o,
+  output wire                   ex_wb_l0_sfence_o,
+  output wire                   ex_wb_l0_fence_i_o,
+  output wire                   ex_wb_l0_writes_fpr_o,
+  output wire                   ex_wb_l0_force_irq_o,
+  output wire [5:0]             ex_wb_l0_force_irq_cause_o,
+  output wire                   ma_busy_o,
+
+  // Output to WB Stage: Lane 1
+  output wire                   ex_wb_l1_valid_o,
+  output wire [XLEN-1:0]        ex_wb_l1_pc_o,
+  output wire [4:0]             ex_wb_l1_rd_o,
+  output wire [XLEN-1:0]        ex_wb_l1_data_o,
+  output wire                   ex_wb_l1_exc_o,
+  output wire [5:0]             ex_wb_l1_cause_o,
+  output wire [XLEN-1:0]        ex_wb_l1_tval_o,
+  output wire                   ex_wb_l1_writes_fpr_o,
+  output wire                   ex_wb_slot1_older_o,
+
+  // Pre-decoded Forwarding Select Inputs from ID
+  input  wire [1:0]             fwd_sel_l0_rs1_i,
+  input  wire [1:0]             fwd_sel_l0_rs2_i,
+  input  wire [1:0]             fwd_sel_l1_rs1_i,
+  input  wire [1:0]             fwd_sel_l1_rs2_i,
+  input  wire [1:0]             fwd_sel_fpr_rs1_i,
+  input  wire [1:0]             fwd_sel_fpr_rs2_i,
+
+  // In-flight MA1 / MA2 destination specifiers to ID
+  output wire                   ma_s1_valid_o,
+  output wire [4:0]             ma_s1_rd_o,
+  output wire                   ma_s2_valid_o,
+  output wire [4:0]             ma_s2_rd_o
+);
+
+  // --------------------------------------------------------------------------
+  // Operand Forwarding / Bypass Network
+  // --------------------------------------------------------------------------
+  localparam FWD_NONE   = 2'd0;
+  localparam FWD_INT_WB = 2'd1;
+  localparam FWD_MA_WB  = 2'd2;
+
+  wire [XLEN-1:0] int_wb_data;
+  wire [XLEN-1:0] ma_wb_data;
+
+  wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? ma_wb_data  :
+                                l0_src1_i;
+
+  wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? ma_wb_data  :
+                                l0_src2_i;
+
+  wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? ma_wb_data  :
+                                l1_src1_i;
+
+  wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? ma_wb_data  :
+                                l1_src2_i;
+
+  // --------------------------------------------------------------------------
+  // Shared FPU Client FSM & Operand Capture (FF-to-FF Core Boundary)
+  // --------------------------------------------------------------------------
+  wire fp_fs_off   = (mstatus_fs_i == 2'b00);
+  wire fp_fs_exc   = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i && (l0_is_fp_i || l0_is_fp_mem_i) && fp_fs_off;
+  wire is_fp_op    = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i && l0_is_fp_i && !fp_fs_off;
+  wire is_fp_store = (l0_mem_op_i[7:4] == `AMO_FP) && l0_mem_op_i[3];
+
+  localparam [1:0] FP_IDLE = 2'd0;
+  localparam [1:0] FP_REQ  = 2'd1;
+  localparam [1:0] FP_WAIT = 2'd2;
+  localparam [1:0] FP_HOLD = 2'd3;
+
+  reg [1:0]      fp_state_q;
+  reg            fp_discard_q;
+  reg [4:0]      fp_req_rd_q;
+  reg [6:0]      fp_req_funct7_q;
+  reg [2:0]      fp_req_funct3_q;
+  reg [4:0]      fp_req_rs2_q;
+  reg [XLEN-1:0] fp_req_fpr1_q;
+  reg [XLEN-1:0] fp_req_fpr2_q;
+  reg [XLEN-1:0] fp_req_gpr1_q;
+
+  reg            fp_out_valid_q;
+  reg [4:0]      fp_out_rd_q;
+  reg [XLEN-1:0] fp_unit_res_q;
+  reg            fp_wfpr_q;
+
+  wire [XLEN-1:0] fwd_fpr_src1 = (fwd_sel_fpr_rs1_i == FWD_INT_WB) ? fp_unit_res_q :
+                                 (fwd_sel_fpr_rs1_i == FWD_MA_WB)  ? ma_wb_data    :
+                                 fpr_src1_i;
+  wire [XLEN-1:0] fwd_fpr_src2 = (fwd_sel_fpr_rs2_i == FWD_INT_WB) ? fp_unit_res_q :
+                                 (fwd_sel_fpr_rs2_i == FWD_MA_WB)  ? ma_wb_data    :
+                                 fpr_src2_i;
+
+  // Forward declarations for stall control
+  wire int_busy;
+  wire non_eu_stall;
+  wire ex_freeze;
+  wire int_freeze;
+
+  wire fp_wait_commit = (fp_state_q == FP_WAIT) && fp_resp_valid_i && !fp_discard_q && !int_busy && !non_eu_stall;
+  wire fp_hold_commit = (fp_state_q == FP_HOLD) && !int_busy && !non_eu_stall;
+  // Decouple fp_commit_now from flush_i (u_int_eu already gates valid_o on !flush_i -> breaks WB->EX->result_o/CE!)
+  wire fp_commit_now  = fp_wait_commit || fp_hold_commit;
+  wire [4:0]      fp_commit_rd   = fp_hold_commit ? fp_out_rd_q   : fp_resp_rd_i;
+  wire [XLEN-1:0] fp_commit_data = fp_hold_commit ? fp_unit_res_q : fp_resp_data_i;
+
+  wire fp_resp_ready = ((fp_state_q == FP_WAIT) && fp_resp_valid_i && !fp_discard_q) ||
+                       (fp_state_q == FP_HOLD);
+  wire fp_busy = is_fp_op && !fp_resp_ready;
+
+  // Decouple fp_req_valid_o from flush_i (breaks cross-thread trap -> shared FPU arbiter path!)
+  assign fp_req_valid_o  = (fp_state_q == FP_REQ);
+  assign fp_req_rd_o     = fp_req_rd_q;
+  assign fp_req_funct7_o = fp_req_funct7_q;
+  assign fp_req_funct3_o = fp_req_funct3_q;
+  assign fp_req_rs2_o    = fp_req_rs2_q;
+  assign fp_req_fpr1_o   = fp_req_fpr1_q;
+  assign fp_req_fpr2_o   = fp_req_fpr2_q;
+  assign fp_req_gpr1_o   = fp_req_gpr1_q;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      fp_state_q      <= FP_IDLE;
+      fp_discard_q    <= 1'b0;
+      fp_req_rd_q     <= 5'd0;
+      fp_req_funct7_q <= 7'd0;
+      fp_req_funct3_q <= 3'd0;
+      fp_req_rs2_q    <= 5'd0;
+      fp_req_fpr1_q   <= {XLEN{1'b0}};
+      fp_req_fpr2_q   <= {XLEN{1'b0}};
+      fp_req_gpr1_q   <= {XLEN{1'b0}};
+      fp_out_valid_q  <= 1'b0;
+      fp_out_rd_q     <= 5'd0;
+      fp_unit_res_q   <= {XLEN{1'b0}};
+      fp_wfpr_q       <= 1'b0;
+    end else begin
+      // Clear discarded in-flight response if it arrives
+      if (fp_discard_q && fp_resp_valid_i) begin
+        fp_discard_q <= 1'b0;
+      end
+
+      // Decouple 212-bit FPU operand capture CE from flush_i / non_eu_stall / load_hazard_stall!
+      if (fp_state_q == FP_IDLE) begin
+        fp_req_rd_q     <= l0_rd_i;
+        fp_req_funct7_q <= l0_csr_addr_i[11:5];
+        fp_req_funct3_q <= l0_mem_op_i[2:0];
+        fp_req_rs2_q    <= l0_rs2_i;
+        fp_req_fpr1_q   <= fwd_fpr_src1;
+        fp_req_fpr2_q   <= fwd_fpr_src2;
+        fp_req_gpr1_q   <= fwd_l0_src1;
+      end
+
+      if (flush_i) begin
+        fp_out_valid_q <= 1'b0;
+        if ((fp_state_q == FP_WAIT && !fp_resp_valid_i) ||
+            (fp_state_q == FP_REQ  && fp_grant_i)) begin
+          fp_discard_q <= 1'b1;
+        end
+        fp_state_q <= FP_IDLE;
+      end else begin
+        // Default: clear 1-cycle commit pulse (holds fp_unit_res_q for forwarding!)
+        fp_out_valid_q <= 1'b0;
+
+        case (fp_state_q)
+          FP_IDLE: begin
+            if (is_fp_op && !int_busy && !non_eu_stall && !fp_discard_q) begin
+              fp_state_q <= FP_REQ;
+            end
+          end
+
+          FP_REQ: begin
+            if (fp_grant_i) begin
+              fp_state_q <= FP_WAIT;
+            end
+          end
+
+          FP_WAIT: begin
+            if (fp_resp_valid_i && !fp_discard_q) begin
+              fp_out_rd_q   <= fp_resp_rd_i;
+              fp_unit_res_q <= fp_resp_data_i;
+              fp_wfpr_q     <= fp_resp_wfpr_i;
+              if (!int_busy && !non_eu_stall) begin
+                fp_out_valid_q <= 1'b1;
+                fp_state_q     <= FP_IDLE;
+              end else begin
+                fp_state_q     <= FP_HOLD;
+              end
+            end
+          end
+
+          FP_HOLD: begin
+            if (!int_busy && !non_eu_stall) begin
+              fp_out_valid_q <= 1'b1;
+              fp_state_q     <= FP_IDLE;
+            end
+          end
+        endcase
+      end
+    end
+  end
+
+  // --------------------------------------------------------------------------
+  // 2-Cycle Registered CSR Read & Privileged / Exception Evaluation (Lane 0)
+  // Cycle 1: Register csr_rdata_i / csr_illegal_i (eliminates CSR->result_o path!)
+  // Cycle 2: Commit csr_rdata_q to result_o & csr_calc_wdata to sys_csr_wdata_q
+  // RISC-V Spec §9.1: CSRRS/CSRRC suppresses write iff rs1==x0 (or uimm==0), NOT runtime value!
+  // --------------------------------------------------------------------------
+  wire is_csr_op  = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i &&
+                    (l0_sys_op_i == `SYS_CSRRW || l0_sys_op_i == `SYS_CSRRS || l0_sys_op_i == `SYS_CSRRC);
+  wire is_priv_op = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i && (l0_sys_op_i == `SYS_PRIV);
+
+  wire csr_w_is_zero     = l0_csr_is_imm_i ? (l0_imm_i[4:0] == 5'd0) : (l0_rs1_i == 5'd0);
+  wire csr_intends_write = (l0_sys_op_i == `SYS_CSRRW) || !csr_w_is_zero;
+
+  assign csr_req_valid_o = is_csr_op;
+  assign csr_raddr_o     = l0_csr_addr_i;
+  assign csr_rwen_o      = csr_intends_write;
+
+  reg            csr_done_q;
+  reg [XLEN-1:0] csr_rdata_q;
+  reg            csr_illegal_q;
+  reg            mip_seip_sw_q;
+  wire           csr_stall = is_csr_op && !csr_done_q;
+
+  // RISC-V Spec §3.1.9: For mip (0x344), rd gets (seip_i | seip_sw_q), while csrrs/csrrc
+  // read-modify-write MUST use only seip_sw_q for bit 9 so external PLIC seip_i is never latched!
+  wire [XLEN-1:0] csr_rmw_base   = (l0_csr_addr_i == 12'h344) ?
+                                   {csr_rdata_q[XLEN-1:10], mip_seip_sw_q, csr_rdata_q[8:0]} :
+                                   csr_rdata_q;
+  wire [XLEN-1:0] csr_in_wdata   = l0_csr_is_imm_i ? {{(XLEN-5){1'b0}}, l0_imm_i[4:0]} : fwd_l0_src1;
+  wire [XLEN-1:0] csr_calc_wdata = (l0_sys_op_i == `SYS_CSRRW) ? csr_in_wdata :
+                                   (l0_sys_op_i == `SYS_CSRRS) ? (csr_rmw_base | csr_in_wdata) :
+                                   (l0_sys_op_i == `SYS_CSRRC) ? (csr_rmw_base & ~csr_in_wdata) :
+                                   csr_in_wdata;
+
+  // Pre-decode CSR addresses whose write must flush the pipeline for immediate visibility (Item C + Blocker B)
+  wire csr_addr_flushes = (l0_csr_addr_i == 12'h180) || // satp
+                          (l0_csr_addr_i == 12'h300) || // mstatus
+                          (l0_csr_addr_i == 12'h100) || // sstatus
+                          (l0_csr_addr_i == 12'h303) || // mideleg
+                          (l0_csr_addr_i == 12'h304) || // mie
+                          (l0_csr_addr_i == 12'h104) || // sie
+                          (l0_csr_addr_i == 12'h344) || // mip
+                          (l0_csr_addr_i == 12'h144);   // sip
+
+  wire is_ecall   = is_priv_op && (l0_priv_op_i == `PRIV_ECALL);
+  wire is_ebreak  = is_priv_op && (l0_priv_op_i == `PRIV_EBREAK);
+  wire is_mret    = is_priv_op && (l0_priv_op_i == `PRIV_MRET);
+  wire is_sret    = is_priv_op && (l0_priv_op_i == `PRIV_SRET);
+  wire is_wfi     = is_priv_op && (l0_priv_op_i == `PRIV_WFI);
+  wire is_sfence  = is_priv_op && (l0_priv_op_i == `PRIV_SFENCE_VMA);
+  wire is_fence_i = is_priv_op && (l0_priv_op_i == `PRIV_FENCE_I);
+
+  wire illegal_mret   = is_mret && (priv_mode_i < 2'b11);
+  wire illegal_sret   = is_sret && (priv_mode_i < 2'b01);
+  wire illegal_sfence = is_sfence && (priv_mode_i == 2'b01) && mstatus_tvm_i;
+  wire illegal_priv   = illegal_mret || illegal_sret || illegal_sfence;
+  wire csr_illegal    = is_csr_op && csr_done_q && csr_illegal_q;
+
+  wire l0_fetch_fault = l0_valid_i && l0_fetch_fault_i;
+  wire l0_illegal_exc = l0_valid_i && (l0_illegal_i || fp_fs_exc || illegal_priv || csr_illegal);
+
+  wire [5:0] priv_cause = l0_fetch_fault ? `EXC_INST_PAGE_FAULT :
+                          l0_illegal_exc ? `EXC_ILLEGAL_INST :
+                          is_ecall       ? ((priv_mode_i == 2'b11) ? `EXC_ECALL_M :
+                                            (priv_mode_i == 2'b01) ? `EXC_ECALL_S : `EXC_ECALL_U) :
+                          is_ebreak      ? `EXC_BREAKPOINT : 6'd0;
+
+  wire priv_has_exc = l0_fetch_fault || l0_illegal_exc || is_ecall || is_ebreak;
+  wire [XLEN-1:0] priv_tval = (l0_fetch_fault || is_ebreak) ? l0_pc_i :
+                              l0_illegal_exc                ? {32'd0, l0_inst_i} :
+                                                              {XLEN{1'b0}};
+
+  // --------------------------------------------------------------------------
+  // Control Flow: Branch Condition & Jump Evaluation (Pre-evaluated cb0/cb1!)
+  // Computes branch outcome for both cmp_ltu==1 (cb0) and cmp_ltu==0 (cb1) in
+  // parallel with the 64-bit subtractor so cmp_ltu hits only 1 final LUT4!
+  // --------------------------------------------------------------------------
+  wire is_branch0 = l0_valid_i && (l0_br_type_i != `BR_NONE);
+  wire is_jump0   = l0_valid_i && (l0_jump_type_i != `JUMP_NONE);
+
+  wire cmp_eq, cmp_lt, cmp_ltu;
+  wire br_s1 = fwd_l0_src1[XLEN-1];
+  wire br_s2 = fwd_l0_src2[XLEN-1];
+  wire br_diff_sign = (br_s1 != br_s2);
+
+  reg br_take_if_ltu1;
+  reg br_take_if_ltu0;
+  always @(*) begin
+    if (is_jump0) begin
+      br_take_if_ltu1 = 1'b1;
+      br_take_if_ltu0 = 1'b1;
+    end else begin
+      case (l0_br_type_i)
+        `BR_BEQ:  begin br_take_if_ltu1 = cmp_eq;                        br_take_if_ltu0 = cmp_eq;                         end
+        `BR_BNE:  begin br_take_if_ltu1 = !cmp_eq;                       br_take_if_ltu0 = !cmp_eq;                        end
+        `BR_BLT:  begin br_take_if_ltu1 = br_diff_sign ? br_s1  : 1'b1;  br_take_if_ltu0 = br_diff_sign ? br_s1  : 1'b0;   end
+        `BR_BGE:  begin br_take_if_ltu1 = br_diff_sign ? !br_s1 : 1'b0;  br_take_if_ltu0 = br_diff_sign ? !br_s1 : 1'b1;   end
+        `BR_BLTU: begin br_take_if_ltu1 = 1'b1;                          br_take_if_ltu0 = 1'b0;                           end
+        `BR_BGEU: begin br_take_if_ltu1 = 1'b0;                          br_take_if_ltu0 = 1'b1;                           end
+        default:  begin br_take_if_ltu1 = 1'b0;                          br_take_if_ltu0 = 1'b0;                           end
+      endcase
+    end
+  end
+
+  wire br_go_en = l0_valid_i && !priv_has_exc && !ex_freeze && !flush_i;
+
+  // --------------------------------------------------------------------------
+  // INT-EU Operand Routing (Lane 0 only — 0-MUX direct from fwd_l0_src1/2!)
+  // AUIPC PC & OP-IMM/LUI/AUIPC imm are pre-muxed in ID; JAL/JALR/CSR/FP
+  // inject into u_int_eu/result_o via ext_wb_* so int_wb_data has 0 muxes!
+  // --------------------------------------------------------------------------
+  wire l0_op_is_fp  = l0_is_fp_i;
+  wire l0_op_is_sys = l0_is_sys_i;
+  wire ma_irq_preempt;
+  wire int_valid    = !int_freeze && l0_valid_i && int_en_l0_i && !l0_op_is_fp && !l0_op_is_sys &&
+                      !is_jump0 && !priv_has_exc && !ma_irq_preempt;
+
+  wire [XLEN-1:0] int_src1    = fwd_l0_src1;
+  wire [XLEN-1:0] int_src2    = fwd_l0_src2;
+  wire            int_is_word = l0_is_word_i;
+  wire            int_is_sub  = (l0_alu_op_i == `ALU_SUB) || (l0_alu_op_i == `ALU_SLT) ||
+                                (l0_alu_op_i == `ALU_SLTU) || is_branch0;
+
+  wire [XLEN-1:0] jump_link_pc = l0_pc_i + 64'd4;
+  wire            ext_wb_valid = (!ex_freeze && ((is_csr_op && !csr_illegal) || is_jump0)) || fp_commit_now;
+  // Data-mux select decoupled from ex_freeze AND fp_resp_valid_i (uses registered csr_rdata_q!)
+  wire            fp_in_ex     = (fp_state_q == FP_WAIT) || (fp_state_q == FP_HOLD);
+  wire            ext_wb_sel   = is_csr_op || is_jump0 || fp_in_ex;
+  wire [4:0]      ext_wb_rd    = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_out_rd_q   : fp_resp_rd_i)   : l0_rd_i;
+  wire [XLEN-1:0] ext_wb_data  = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_unit_res_q : fp_resp_data_i) :
+                                 is_jump0 ? jump_link_pc : csr_rdata_q;
+
+  wire            int_out_valid;
+  wire [4:0]      int_out_rd;
+  wire [XLEN-1:0] int_out_result;
+  wire            ma_busy;
+
+  sukuna_int_eu #(
+    .XLEN   (XLEN),
+    .MUL_LAT(MUL_LAT)
+  ) u_int_eu (
+    .clk_i         (clk_i),
+    .rst_ni        (rst_ni),
+    .flush_i       (flush_i),
+    .stall_i       (int_freeze),
+    .valid_i       (int_valid),
+    .alu_op_i      (l0_alu_op_i),
+    .is_sub_i      (int_is_sub),
+    .is_word_i     (int_is_word),
+    .src1_i        (int_src1),
+    .src2_i        (int_src2),
+    .rd_i          (l0_rd_i),
+    .ext_wb_valid_i(ext_wb_valid),
+    .ext_wb_sel_i  (ext_wb_sel),
+    .ext_wb_rd_i   (ext_wb_rd),
+    .ext_wb_data_i (ext_wb_data),
+    .busy_o        (int_busy),
+    .valid_o       (int_out_valid),
+    .rd_o          (int_out_rd),
+    .result_o      (int_out_result),
+    .comb_valid_o  (),
+    .comb_rd_o     (),
+    .comb_result_o (),
+    .cmp_eq_o      (cmp_eq),
+    .cmp_lt_o      (cmp_lt),
+    .cmp_ltu_o     (cmp_ltu)
+  );
+
+  // Branch / Jump Redirection Target Generation
+  wire [XLEN-1:0] branch_base = (l0_jump_type_i == `JUMP_JALR) ? fwd_l0_src1 : l0_pc_i;
+  wire [XLEN-1:0] calc_target_pc;
+
+  am_add #(
+    .W      (XLEN),
+    .USE_DSP(0)
+  ) u_branch_adder (
+    .a (branch_base),
+    .b (l0_imm_i),
+    .ci(1'b0),
+    .s (calc_target_pc),
+    .co()
+  );
+
+  assign branch_mispredict_o = br_go_en && (cmp_ltu ? br_take_if_ltu1 : br_take_if_ltu0);
+  assign branch_target_o     = (l0_jump_type_i == `JUMP_JALR) ? {calc_target_pc[XLEN-1:1], 1'b0} : calc_target_pc;
+
+  // --------------------------------------------------------------------------
+  // MA-EU Selection & In-Order Memory Commit (Blocker A + Blocker 2 Precise!)
+  // --------------------------------------------------------------------------
+  wire            ma_valid  = ((ma_en_l0_i && l0_valid_i && !priv_has_exc) || (ma_en_l1_i && l1_valid_i && !priv_has_exc));
+  wire [XLEN-1:0] ma_pc     = ma_en_l0_i ? l0_pc_i     : l1_pc_i;
+  wire [7:0]      ma_op     = ma_en_l0_i ? l0_mem_op_i : l1_mem_op_i;
+  wire [4:0]      ma_rd     = ma_en_l0_i ? l0_rd_i     : l1_rd_i;
+  wire [XLEN-1:0] ma_base   = ma_en_l0_i ? fwd_l0_src1 : fwd_l1_src1;
+  wire [XLEN-1:0] ma_offset = ma_en_l0_i ? l0_imm_i    : l1_imm_i;
+  wire [XLEN-1:0] ma_wdata  = ma_en_l0_i ? (is_fp_store ? fwd_fpr_src2 : fwd_l0_src2) : fwd_l1_src2;
+
+  // Preempt memory ops BEFORE entering MA-EU when an asynchronous interrupt is pending!
+  // Ensures zero double-execution on amoadd/LR/SC/MMIO/ld+addi and dual-issue (INT, LD/ST).
+  assign ma_irq_preempt = ma_valid && !ex_freeze && !flush_i && interrupt_pending_i;
+  wire ma_req_valid   = ma_valid && !ex_freeze && !flush_i && !interrupt_pending_i;
+
+  wire            ma_s1_valid, ma_s1_is_fp, ma_s1_has_gpr_rd;
+  wire [4:0]      ma_s1_rd;
+  wire            ma_s2_valid, ma_s2_is_fp, ma_s2_has_gpr_rd;
+  wire [4:0]      ma_s2_rd;
+  wire            ma_miss_or_amo_stall;
+
+  wire            ma_out_valid, ma_out_writes_fpr, ma_out_exc;
+  wire [XLEN-1:0] ma_out_pc, ma_out_rdata, ma_out_tval;
+  wire [4:0]      ma_out_rd;
+  wire [5:0]      ma_out_cause;
+
+  sukuna_agu_eu #(
+    .XLEN       (XLEN),
+    .VADDR_WIDTH(VADDR_WIDTH),
+    .PADDR_WIDTH(PADDR_WIDTH)
+  ) u_agu_eu (
+    .clk_i                 (clk_i),
+    .rst_ni                (rst_ni),
+    .req_valid_i           (ma_req_valid),
+    .req_pc_i              (ma_pc),
+    .req_op_i              (ma_op),
+    .req_rd_i              (ma_rd),
+    .req_base_i            (ma_base),
+    .req_offset_i          (ma_offset),
+    .req_wdata_i           (ma_wdata),
+    .busy_o                (ma_busy),
+    .s1_valid_o            (ma_s1_valid),
+    .s1_rd_o               (ma_s1_rd),
+    .s1_is_fp_o            (ma_s1_is_fp),
+    .s1_has_gpr_rd_o       (ma_s1_has_gpr_rd),
+    .s2_valid_o            (ma_s2_valid),
+    .s2_rd_o               (ma_s2_rd),
+    .s2_is_fp_o            (ma_s2_is_fp),
+    .s2_has_gpr_rd_o       (ma_s2_has_gpr_rd),
+    .miss_or_amo_stall_o   (ma_miss_or_amo_stall),
+    .snoop_inv_valid_i     (snoop_inv_valid_i),
+    .snoop_inv_paddr_w_i   (snoop_inv_paddr_w_i),
+    .dtlb_lookup_valid_o   (dtlb_lookup_valid_o),
+    .dtlb_is_store_o       (dtlb_is_store_o),
+    .dtlb_vaddr_w_o        (dtlb_vaddr_w_o),
+    .dtlb_hit_i            (dtlb_hit_i),
+    .dtlb_paddr_w_i        (dtlb_paddr_w_i),
+    .dtlb_fault_i          (dtlb_fault_i),
+    .l1d_req_valid_o       (l1d_req_valid_o),
+    .l1d_req_write_o       (l1d_req_write_o),
+    .l1d_req_op_o          (l1d_req_op_o),
+    .l1d_req_byte_en_o     (l1d_req_byte_en_o),
+    .l1d_paddr_w_o         (l1d_paddr_w_o),
+    .l1d_wdata_o           (l1d_wdata_o),
+    .l1d_req_ready_i       (l1d_req_ready_i),
+    .l1d_resp_valid_i      (l1d_resp_valid_i),
+    .l1d_rdata_i           (l1d_rdata_i),
+    .l1d_miss_stall_i      (l1d_miss_stall_i),
+    .uncached_req_valid_o  (uncached_req_valid_o),
+    .uncached_req_write_o  (uncached_req_write_o),
+    .uncached_req_op_o     (uncached_req_op_o),
+    .uncached_req_byte_en_o(uncached_req_byte_en_o),
+    .uncached_req_paddr_w_o(uncached_req_paddr_w_o),
+    .uncached_req_wdata_o  (uncached_req_wdata_o),
+    .uncached_req_ready_i  (uncached_req_ready_i),
+    .uncached_resp_valid_i (uncached_resp_valid_i),
+    .uncached_resp_rdata_i (uncached_resp_rdata_i),
+    .uncached_resp_err_i   (uncached_resp_err_i),
+    .resp_valid_o          (ma_out_valid),
+    .resp_pc_o             (ma_out_pc),
+    .resp_rd_o             (ma_out_rd),
+    .resp_rdata_o          (ma_out_rdata),
+    .resp_writes_fpr_o     (ma_out_writes_fpr),
+    .resp_exc_o            (ma_out_exc),
+    .resp_cause_o          (ma_out_cause),
+    .resp_tval_o           (ma_out_tval)
+  );
+
+  assign ma_s1_valid_o = 1'b0;
+  assign ma_s1_rd_o    = 5'd0;
+  assign ma_s2_valid_o = 1'b0;
+  assign ma_s2_rd_o    = 5'd0;
+  assign ma_wb_data    = ma_out_rdata;
+  assign ma_busy_o     = ma_busy;
+
+  // Pure In-Order Memory Commit: hold younger EX instructions while MA-EU is active!
+  // Eliminates load_hazard_stall (6x5b comparators) & guarantees 100% precise interrupts/page faults!
+  wire sys_ma_stall      = l0_valid_i && (l0_op_is_sys || priv_has_exc) && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
+  assign non_eu_stall    = ma_busy || sys_ma_stall || csr_stall;
+  wire other_ex_stall    = fp_busy || non_eu_stall;
+
+  assign ex_stall_o = int_busy || other_ex_stall;
+  assign int_freeze = !int_busy && other_ex_stall;
+  assign ex_freeze  = int_busy || other_ex_stall;
+
+  // --------------------------------------------------------------------------
+  // Pipeline Registers to WB Stage (Lane 0: INT/CSR/FP, Lane 1: MA)
+  // --------------------------------------------------------------------------
+  reg            sys_was_l0_q;
+  reg            sys_valid_q;
+  reg [4:0]      sys_rd_q;
+  reg            sys_exc_q;
+  reg [5:0]      sys_cause_q;
+  reg            sys_csr_wen_q;
+  reg            sys_csr_flushes_q;
+  reg [11:0]     sys_csr_addr_q;
+  reg [XLEN-1:0] sys_csr_wdata_q;
+  reg            sys_mret_q;
+  reg            sys_sret_q;
+  reg            sys_wfi_q;
+  reg            sys_sfence_q;
+  reg            sys_fence_i_q;
+  reg            is_fp_op_q;
+  reg            l0_force_irq_q;
+  reg [5:0]      l0_force_irq_cause_q;
+  reg [XLEN-1:0] int_pc_q;
+  reg [XLEN-1:0] l0_tval_q;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      csr_done_q           <= 1'b0;
+      csr_rdata_q          <= {XLEN{1'b0}};
+      csr_illegal_q        <= 1'b0;
+      mip_seip_sw_q        <= 1'b0;
+      sys_was_l0_q         <= 1'b0;
+      sys_valid_q          <= 1'b0;
+      sys_rd_q             <= 5'd0;
+      sys_exc_q            <= 1'b0;
+      sys_cause_q          <= 6'd0;
+      sys_csr_wen_q        <= 1'b0;
+      sys_csr_flushes_q    <= 1'b0;
+      sys_csr_addr_q       <= 12'd0;
+      sys_csr_wdata_q      <= {XLEN{1'b0}};
+      sys_mret_q           <= 1'b0;
+      sys_sret_q           <= 1'b0;
+      sys_wfi_q            <= 1'b0;
+      sys_sfence_q         <= 1'b0;
+      sys_fence_i_q        <= 1'b0;
+      is_fp_op_q           <= 1'b0;
+      l0_force_irq_q       <= 1'b0;
+      l0_force_irq_cause_q <= 6'd0;
+      int_pc_q             <= {XLEN{1'b0}};
+      l0_tval_q            <= {XLEN{1'b0}};
+    end else begin
+      // 2-cycle registered CSR read (captures after MA/sbuf drain so mtime/mcycle/mstatus are fresh)
+      if (!csr_done_q) begin
+        csr_rdata_q   <= csr_rdata_i;
+        csr_illegal_q <= csr_illegal_i;
+        mip_seip_sw_q <= mip_seip_sw_i;
+      end
+      if (flush_i) begin
+        csr_done_q <= 1'b0;
+      end else if (is_csr_op && !csr_done_q && !int_busy && !ma_busy && !sys_ma_stall) begin
+        csr_done_q <= 1'b1;
+      end else if (!ex_freeze) begin
+        csr_done_q <= 1'b0;
+      end
+
+      // Unconditional datapath captures (removes 150+ FFs from ex_freeze CE!)
+      sys_rd_q             <= l0_rd_i;
+      sys_cause_q          <= priv_cause;
+      sys_csr_addr_q       <= l0_csr_addr_i;
+      sys_csr_flushes_q    <= csr_addr_flushes;
+      sys_csr_wdata_q      <= csr_calc_wdata;
+      l0_force_irq_cause_q <= interrupt_cause_i;
+      int_pc_q             <= l0_pc_i;
+      l0_tval_q            <= priv_tval;
+
+      if (flush_i) begin
+        sys_was_l0_q   <= 1'b0;
+        sys_valid_q    <= 1'b0;
+        sys_exc_q      <= 1'b0;
+        sys_csr_wen_q  <= 1'b0;
+        sys_mret_q     <= 1'b0;
+        sys_sret_q     <= 1'b0;
+        sys_wfi_q      <= 1'b0;
+        sys_sfence_q   <= 1'b0;
+        sys_fence_i_q  <= 1'b0;
+        is_fp_op_q     <= 1'b0;
+        l0_force_irq_q <= 1'b0;
+      end else if (!ex_freeze) begin
+        sys_was_l0_q   <= is_csr_op || is_priv_op || priv_has_exc;
+        sys_valid_q    <= l0_valid_i && (is_csr_op || is_priv_op || priv_has_exc || ma_irq_preempt);
+        sys_exc_q      <= priv_has_exc;
+        sys_csr_wen_q  <= is_csr_op && csr_intends_write && !priv_has_exc;
+        sys_mret_q     <= is_mret && !illegal_mret;
+        sys_sret_q     <= is_sret && !illegal_sret;
+        sys_wfi_q      <= is_wfi;
+        sys_sfence_q   <= is_sfence && !illegal_sfence;
+        sys_fence_i_q  <= is_fence_i;
+        is_fp_op_q     <= is_fp_op;
+        l0_force_irq_q <= ma_irq_preempt;
+      end else begin
+        sys_valid_q    <= 1'b0;
+        sys_exc_q      <= 1'b0;
+        sys_csr_wen_q  <= 1'b0;
+        sys_mret_q     <= 1'b0;
+        sys_sret_q     <= 1'b0;
+        sys_wfi_q      <= 1'b0;
+        sys_sfence_q   <= 1'b0;
+        sys_fence_i_q  <= 1'b0;
+        l0_force_irq_q <= 1'b0;
+      end
+    end
+  end
+
+  // Single unified Lane-0 WB data register (int_out_result holds INT/JAL/CSR/FP -> 0 MUX!)
+  assign int_wb_data = int_out_result;
+
+  wire int_wb_valid = sys_valid_q || int_out_valid;
+
+  // Pure FF-driven WB lane outputs (decouples ma_out_writes_fpr from Lane 0 & u_wb/u_csr!)
+  assign ex_wb_l0_valid_o           = int_wb_valid;
+  assign ex_wb_l0_pc_o              = int_pc_q;
+  assign ex_wb_l0_rd_o              = sys_was_l0_q ? sys_rd_q    :
+                                      is_fp_op_q   ? fp_out_rd_q :
+                                                     int_out_rd;
+  assign ex_wb_l0_data_o            = int_out_result;
+  assign ex_wb_l0_exc_o             = sys_exc_q;
+  assign ex_wb_l0_cause_o           = sys_cause_q;
+  assign ex_wb_l0_tval_o            = l0_tval_q;
+
+  assign ex_wb_l0_csr_wen_o         = sys_csr_wen_q;
+  assign ex_wb_l0_csr_flushes_o     = sys_csr_flushes_q;
+  assign ex_wb_l0_csr_addr_o        = sys_csr_addr_q;
+  assign ex_wb_l0_csr_wdata_o       = sys_csr_wdata_q;
+  assign ex_wb_l0_mret_o            = sys_mret_q;
+  assign ex_wb_l0_sret_o            = sys_sret_q;
+  assign ex_wb_l0_wfi_o             = sys_wfi_q;
+  assign ex_wb_l0_sfence_o          = sys_sfence_q;
+  assign ex_wb_l0_fence_i_o         = sys_fence_i_q;
+  assign ex_wb_l0_writes_fpr_o      = is_fp_op_q && fp_wfpr_q;
+  assign ex_wb_l0_force_irq_o       = l0_force_irq_q;
+  assign ex_wb_l0_force_irq_cause_o = l0_force_irq_cause_q;
+
+  assign ex_wb_l1_valid_o      = ma_out_valid;
+  assign ex_wb_l1_pc_o         = ma_out_pc;
+  assign ex_wb_l1_rd_o         = ma_out_rd;
+  assign ex_wb_l1_data_o       = ma_out_rdata;
+  assign ex_wb_l1_exc_o        = ma_out_exc;
+  assign ex_wb_l1_cause_o      = ma_out_cause;
+  assign ex_wb_l1_tval_o       = ma_out_tval;
+  assign ex_wb_l1_writes_fpr_o = ma_out_writes_fpr;
+  assign ex_wb_slot1_older_o   = ma_out_valid;
+
+  wire _unused = &{1'b0, stall_i, fp_resp_wgpr_i, l0_use_imm_i, l0_use_pc_i, fp_out_valid_q,
+                   cmp_lt, fp_commit_rd, fp_commit_data,
+                   l0_rs2_i, l1_rs1_i, l1_rs2_i, l0_uses_gpr_rs2_i, l0_writes_gpr_i,
+                   ma_s1_valid, ma_s1_rd, ma_s1_is_fp, ma_s1_has_gpr_rd,
+                   ma_s2_valid, ma_s2_rd, ma_s2_is_fp, ma_s2_has_gpr_rd, ma_miss_or_amo_stall, 1'b0};
+
+endmodule
