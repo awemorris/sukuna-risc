@@ -757,7 +757,7 @@ module sukuna_agu_eu #(
         s1_is_cbo_q       <= req_is_cbo;
         s1_l1d_elig_q     <= (req_op_i[7:4] != `AMO_SC) && !req_is_cbo && !calc_misaligned;
         s1_cbo_op_q       <= req_cbo_op_enc;
-        s1_is_store_amo_q <= req_is_cbo ? (req_op_i[7:4] == `AMO_CBO_INVAL) : req_is_st_amo;
+        s1_is_store_amo_q <= req_is_cbo ? 1'b0 : req_is_st_amo;
         s1_misaligned_q   <= calc_misaligned;
         s1_pc_q           <= req_pc_i;
         s1_op_q           <= req_op_i;

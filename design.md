@@ -578,8 +578,7 @@ DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスし�
 - **アドレス**: `rs1` を仮想アドレス（VA）として使用し、64B 境界アラインされたキャッシュブロック `{PA[39:6], 6'b0}` に作用します。アドレス非整列例外（cause 4/6）は発生しません。
 - **Sv39 変換 & `MPRV`**: DTLB 経由で Sv39 変換を実行し、M-mode バイパスおよび `mstatus.MPRV=1` 時の `MPP` 変換を通常ロード/ストアと同一に尊重します。
 - **ページ権限検査**:
-  - `cbo.clean` / `cbo.flush` / `CBIE=2'b01` による flush 実行時の `cbo.inval`: 読出または書込権限（`A=1`, `U/SUM`, `R || (MXR && X)`）を検査（読出専用ページでも成功）。
-  - 真の破棄を実行する `cbo.inval`（M-mode または `CBIE=2'b11`）: 書込権限（`A=1`, `D=1`, `U/SUM`, `W=1`）を必須検査。
+  - `cbo.clean` / `cbo.flush` / `cbo.inval`（全モード共通、`V28-2` 修正済）: RISC-V CMO 仕様 §2.3 に準拠し、読出または書込権限（`A=1`, `U/SUM`, `R || (MXR && X)`）を検査し、**Dirty ビット（`D`）は検査・更新しません**（読出専用ページや `D=0` ページでも `cbo.inval` が成功します）。
   - いずれの権限違反・未マップ・非正規 VA でも **Store/AMO Page Fault（cause 15）** を送出し、`mtval`/`stval` には `rs1` の元仮想アドレスを格納します。
 - **非キャッシュ／非 DDR 物理アドレス (PMA)**: 変換後 PA が DDR4 ウィンドウ外（`PA < 0x8000_0000` または `PA >= 0xC000_0000`：BootROM/OCM/CLINT/PLIC/MMIO 等）の場合、L2 要求・AXI トラフィックを一切発行せず安全な no-op として即座にリタイアします。
 
@@ -594,14 +593,20 @@ DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスし�
 
 ---
 
-## 9. RV64FD ハードウェア `FMA` & `FSQRT`（WS037 `Q-41`）
+## 9. RV64FD 完全 IEEE-754 準拠共有 FPU（WS037 `Q-41` + WS040 `V28-1`）
 
-UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）に以下をハードウェア実装しています：
-- **Fused Multiply-Add (`fmadd`/`fmsub`/`fnmsub`/`fnmadd` `.S`/`.D`)**:
-  - 既存の 4-DSP 53×53 `am_mul`（全 106-bit 積保持）を共用し、追加 DSP ゼロで IEEE-754 単一丸め（164-bit 累算フレーム・2 段分割正規化・2 段分割シフト・共有 82-bit 加減算・2 段丸め/パック・RISC-V after-rounding tininess 判定）を実行（19 サイクル）。
-  - 全 5 丸めモード（`RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`）、`.S` NaN-boxing 検査、正規 qNaN（`0x7FC00000` / `0x7FF8000000000000`）、`Inf*0+qNaN` の `NV` 設定、非正規化数入出力、および `fflags`（`NV/OF/UF/NX`）の `fcsr` 累積に対応。
-- **Square Root (`fsqrt.s`, `fsqrt.d`)**:
-  - 1-bit/cycle 回復型開平 FSM（`.S`: 32 サイクル、`.D`: 61 サイクル、追加 DSP ゼロ）。全 5 丸めモード、`sqrt(-0.0) = -0.0`、`sqrt(負値) = qNaN (NV)`、`sqrt(+Inf) = +Inf`、非正規化数入力、および `fflags`（`NV/NX`）に対応。
-- **特権・状態連動**: `mstatus.FS == 2'b00` では全 FMA/`fsqrt` 命令が Illegal Instruction（cause 2）トラップし、正常コミット時は `mstatus.FS = 2'b11`（Dirty, `SD=1`）と `fcsr.fflags` を更新します（直後の 0-NOP `csrr mstatus/fflags` に対しても WB コミット同期待ちにより最新値を保証）。
+UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）は、**全 RV64FD 命令**について IEEE-754-2008 / RISC-V RV64FD 仕様に完全準拠しています（全 5 丸めモード `RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`、不正 `rm >= 5` トラップ、`.S` 厳格 NaN-boxing、正規 qNaN、非正規化数入出力、after-rounding tininess 判定、および 5 種 `fflags` [`NV/DZ/OF/UF/NX`] の `fcsr` 累積）：
+
+- **FMA / FADD / FSUB / FMUL (`.S`/`.D`, 19 サイクル @ `MUL_LAT=5`)**:
+  - `FADD`/`FSUB`（`a * 1.0 ± b`）および `FMUL`（`a * b + (sign(a)^sign(b))*0.0`）を既存の 4-DSP 53×53 `am_mul`（全 106-bit 積保持）共用 IEEE-754 単一丸め FMA データパスへ統合し、追加 DSP ゼロで全特殊値・符号付きゼロ・丸めモード・`fflags` を完全準拠化。
+- **FDIV (`.S`: 36 サイクル / `.D`: 65 サイクル) & FSQRT (`.S`: 32 サイクル / `.D`: 61 サイクル)**:
+  - 共有 2 段 `norm53` 非正規化正規化器＋1-bit/cycle 回復型除算/開平 FSM＋共有 3 段 IEEE-754 丸め/パック器により、非正規化数入出力・剰余スティッキー・`DZ`/`NV`/`OF`/`UF`/`NX` を完全準拠化（追加 DSP ゼロ）。
+- **FCVT (`FCVT.D.S`: 2 サイクル, `FCVT.S.D`: 6 サイクル, `FCVT.W/WU/L/LU.S/D`: 6 サイクル, `FCVT.S/D.W/WU/L/LU`: 7 サイクル)**:
+  - `FCVT.D.S` は SP 非正規化数の正規化・正規 qNaN・sNaN `NV` に対応。
+  - `FCVT.S.D`・`FCVT.fp.int` は共有 3 段 IEEE-754 丸め器へ接続し全 5 丸めモードと `OF/UF/NX/NV` に対応。
+  - `FCVT.int.fp` は 65-bit スティッキー収集右シフト・全 5 丸めモード・RISC-V 飽和クランプ（`-0` への丸め時の符号なし変換合法性含む）・`NV`/`NX` に対応。
+- **FMIN/FMAX & FEQ/FLT/FLE (`.S`/`.D`, 2 サイクル) / FSGNJ & FCLASS & FMV (1 サイクル)**:
+  - `FMIN`/`FMAX` は `-0.0 < +0.0`・双方 NaN 時の正規 qNaN・sNaN のみ `NV` に対応。`FEQ` は sNaN のみ `NV`、`FLT`/`FLE` は全 NaN で `NV`。`FMV.X.W` を除く全 `.S` 命令で厳格 NaN-boxing を実施。
+- **特権・状態連動**: `mstatus.FS == 2'b00` では全 FP 命令が Illegal Instruction（cause 2）トラップし、正常コミット時は `mstatus.FS = 2'b11`（Dirty, `SD=1`）と `fcsr.fflags` を更新します（直後の 0-NOP `csrr mstatus/fflags` に対しても WB コミット同期待ちにより最新値を保証）。
 
 
