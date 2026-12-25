@@ -170,7 +170,7 @@ module sukuna_mmu #(
   wire                   l2_tlb_req_ready;
   reg                    l2_tlb_req_valid_q;
   reg [1:0]              l2_tlb_req_hart_id_q;
-  reg [15:0]             l2_tlb_req_asid_q;
+  reg [XLEN-1:0]         l2_tlb_req_satp_q;
   reg [VADDR_WIDTH-1:0]  l2_tlb_req_vaddr_q;
 
   wire [2:0] next_grant;
@@ -227,12 +227,12 @@ module sukuna_mmu #(
     end
   end
 
-  reg [15:0] next_grant_asid;
+  reg [XLEN-1:0] next_grant_satp;
   integer ah;
   always @(*) begin
-    next_grant_asid = satp_asid[0];
+    next_grant_satp = satp_i[0 +: XLEN];
     for (ah = 0; ah < NUM_HARTS; ah = ah + 1) begin
-      if (next_grant_hart == ah[1:0]) next_grant_asid = satp_asid[ah];
+      if (next_grant_hart == ah[1:0]) next_grant_satp = satp_i[ah*XLEN +: XLEN];
     end
   end
 
@@ -248,6 +248,7 @@ module sukuna_mmu #(
 
   wire                   l2_ptw_req_valid;
   wire [1:0]             l2_ptw_req_hart_id;
+  wire [XLEN-1:0]        l2_ptw_req_satp;
   wire [VADDR_WIDTH-1:0] l2_ptw_req_vaddr;
   wire                   ptw_req_ready;
 
@@ -261,13 +262,14 @@ module sukuna_mmu #(
   sukuna_l2_tlb #(
     .NUM_ENTRIES(`L2_TLB_ENTRIES),
     .VADDR_WIDTH(VADDR_WIDTH),
-    .PADDR_WIDTH(PADDR_WIDTH)
+    .PADDR_WIDTH(PADDR_WIDTH),
+    .XLEN       (XLEN)
   ) u_l2_tlb (
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
     .req_valid_i        (l2_tlb_req_valid_q),
     .req_hart_id_i      (l2_tlb_req_hart_id_q),
-    .req_asid_i         (l2_tlb_req_asid_q),
+    .req_satp_i         (l2_tlb_req_satp_q),
     .req_vaddr_i        (l2_tlb_req_vaddr_q),
     .req_ready_o        (l2_tlb_req_ready),
     .resp_valid_o       (l2_resp_valid),
@@ -278,6 +280,7 @@ module sukuna_mmu #(
     .resp_acc_fault_o   (l2_resp_acc_fault),
     .ptw_req_valid_o    (l2_ptw_req_valid),
     .ptw_req_hart_id_o  (l2_ptw_req_hart_id),
+    .ptw_req_satp_o     (l2_ptw_req_satp),
     .ptw_req_vaddr_o    (l2_ptw_req_vaddr),
     .ptw_req_ready_i    (ptw_req_ready),
     .ptw_resp_valid_i   (ptw_resp_valid),
@@ -293,7 +296,6 @@ module sukuna_mmu #(
   // Hardware Page Table Walker (PTW)
   // --------------------------------------------------------------------------
   sukuna_ptw #(
-    .NUM_HARTS  (NUM_HARTS),
     .VADDR_WIDTH(VADDR_WIDTH),
     .PADDR_WIDTH(PADDR_WIDTH),
     .XLEN       (XLEN)
@@ -302,6 +304,7 @@ module sukuna_mmu #(
     .rst_ni           (rst_ni),
     .req_valid_i      (l2_ptw_req_valid),
     .req_hart_id_i    (l2_ptw_req_hart_id),
+    .req_satp_i       (l2_ptw_req_satp),
     .req_vaddr_i      (l2_ptw_req_vaddr),
     .req_ready_o      (ptw_req_ready),
     .resp_valid_o     (ptw_resp_valid),
@@ -310,7 +313,6 @@ module sukuna_mmu #(
     .resp_perm_o      (ptw_resp_perm),
     .resp_fault_o     (ptw_resp_fault),
     .resp_acc_fault_o (ptw_resp_acc_fault),
-    .satp_i           (satp_i),
     .mem_req_valid_o  (ptw_mem_req_valid_o),
     .mem_req_paddr_w_o(ptw_mem_req_paddr_w_o),
     .mem_req_ready_i  (ptw_mem_req_ready_i),
@@ -354,7 +356,7 @@ module sukuna_mmu #(
       arb_drop_resp_q      <= 1'b0;
       l2_tlb_req_valid_q   <= 1'b0;
       l2_tlb_req_hart_id_q <= 2'd0;
-      l2_tlb_req_asid_q    <= 16'd0;
+      l2_tlb_req_satp_q    <= {XLEN{1'b0}};
       l2_tlb_req_vaddr_q   <= {VADDR_WIDTH{1'b0}};
     end else begin
       if (arb_busy_q && winner_flushed && !l2_resp_valid) begin
@@ -369,7 +371,7 @@ module sukuna_mmu #(
         arb_drop_resp_q      <= 1'b0;
         l2_tlb_req_valid_q   <= 1'b1;
         l2_tlb_req_hart_id_q <= next_grant_hart;
-        l2_tlb_req_asid_q    <= next_grant_asid;
+        l2_tlb_req_satp_q    <= next_grant_satp;
         l2_tlb_req_vaddr_q   <= {refill_vaddr_flat[next_grant*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)], 2'b00};
       end else begin
         l2_tlb_req_valid_q   <= 1'b0;

@@ -10,7 +10,8 @@
 module sukuna_l2_tlb #(
   parameter NUM_ENTRIES = `L2_TLB_ENTRIES, // 256 entries
   parameter VADDR_WIDTH = `VADDR_WIDTH,
-  parameter PADDR_WIDTH = `PADDR_WIDTH
+  parameter PADDR_WIDTH = `PADDR_WIDTH,
+  parameter XLEN        = `XLEN
 )(
   input  wire                   clk_i,
   input  wire                   rst_ni,
@@ -18,7 +19,7 @@ module sukuna_l2_tlb #(
   // Request Interface from L1-TLB Arbiter
   input  wire                   req_valid_i,
   input  wire [1:0]             req_hart_id_i,
-  input  wire [15:0]            req_asid_i,
+  input  wire [XLEN-1:0]        req_satp_i,
   input  wire [VADDR_WIDTH-1:0] req_vaddr_i,
   output wire                   req_ready_o,
 
@@ -33,6 +34,7 @@ module sukuna_l2_tlb #(
   // Interface to Hardware Page Table Walker (on L2-TLB miss)
   output reg                    ptw_req_valid_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [1:0]             ptw_req_hart_id_o, /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg  [XLEN-1:0]        ptw_req_satp_o,    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [VADDR_WIDTH-1:0] ptw_req_vaddr_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   input  wire                   ptw_req_ready_i,
   input  wire                   ptw_resp_valid_i,
@@ -66,7 +68,9 @@ module sukuna_l2_tlb #(
 
   // Latched request info
   reg [1:0]             hart_id_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  reg [15:0]            asid_q;
+  reg [XLEN-1:0]        satp_q;
+  wire [3:0]            satp_mode_q = satp_q[63:60];
+  wire [15:0]           asid_q      = satp_q[59:44];
   reg [VADDR_WIDTH-1:0] vaddr_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [5:0]             set_idx_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [TAG_WIDTH-1:0]   vaddr_tag_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -77,7 +81,8 @@ module sukuna_l2_tlb #(
   wire [NUM_SETS-1:0] way_valid_wdata [0:NUM_WAYS-1];
   wire [1:0]          repl_way_rdata;
 
-  wire ptw_install = (state_q == S_PTW_WAIT) && ptw_resp_valid_i && !ptw_resp_fault_i && !flush_suppress_q && !flush_i;
+  wire ptw_install = (state_q == S_PTW_WAIT) && ptw_resp_valid_i && !ptw_resp_fault_i &&
+                     (satp_mode_q != 4'd0) && !flush_suppress_q && !flush_i;
 
   genvar gw;
   generate
@@ -200,7 +205,7 @@ module sukuna_l2_tlb #(
       state_q           <= S_IDLE;
       flush_suppress_q  <= 1'b0;
       hart_id_q         <= 2'd0;
-      asid_q            <= 16'd0;
+      satp_q            <= {XLEN{1'b0}};
       vaddr_q           <= {VADDR_WIDTH{1'b0}};
       set_idx_q         <= 6'd0;
       vaddr_tag_q       <= {TAG_WIDTH{1'b0}};
@@ -212,6 +217,7 @@ module sukuna_l2_tlb #(
       resp_acc_fault_o  <= 1'b0;
       ptw_req_valid_o   <= 1'b0;
       ptw_req_hart_id_o <= 2'd0;
+      ptw_req_satp_o    <= {XLEN{1'b0}};
       ptw_req_vaddr_o   <= {VADDR_WIDTH{1'b0}};
       ram_wen           <= {NUM_WAYS{1'b0}};
       ram_waddr         <= 6'd0;
@@ -232,7 +238,7 @@ module sukuna_l2_tlb #(
           flush_suppress_q <= 1'b0;
           if (req_valid_i) begin
             hart_id_q   <= req_hart_id_i;
-            asid_q      <= req_asid_i;
+            satp_q      <= req_satp_i;
             vaddr_q     <= req_vaddr_i;
             set_idx_q   <= req_vaddr_i[17:12];
             vaddr_tag_q <= req_vaddr_i[38:18];
@@ -241,7 +247,7 @@ module sukuna_l2_tlb #(
         end
 
         S_TAG_EVAL: begin
-          if (l2_hit && !flush_i && !flush_suppress_q) begin
+          if (l2_hit && (satp_mode_q != 4'd0) && !flush_i && !flush_suppress_q) begin
             // L2-TLB Hit! Respond immediately with cached PPN + permissions
             resp_valid_o   <= 1'b1;
             resp_hart_id_o <= hart_id_q;
@@ -251,9 +257,10 @@ module sukuna_l2_tlb #(
             resp_acc_fault_o <= 1'b0;
             state_q          <= S_IDLE;
           end else if (ptw_req_ready_i) begin
-            // L2-TLB Miss: Request Hardware PTW
+            // L2-TLB Miss: Request Hardware PTW with the exact latched satp
             ptw_req_valid_o   <= 1'b1;
             ptw_req_hart_id_o <= hart_id_q;
+            ptw_req_satp_o    <= satp_q;
             ptw_req_vaddr_o   <= vaddr_q;
             state_q           <= S_PTW_WAIT;
           end
@@ -261,8 +268,8 @@ module sukuna_l2_tlb #(
 
         S_PTW_WAIT: begin
           if (ptw_resp_valid_i) begin
-            // Only cache NON-FAULTING translations when not invalidated mid-walk!
-            if (!ptw_resp_fault_i && !flush_suppress_q && !flush_i) begin
+            // Only cache NON-FAULTING Sv39 translations when not invalidated mid-walk
+            if (!ptw_resp_fault_i && (satp_mode_q != 4'd0) && !flush_suppress_q && !flush_i) begin
               ram_wen[repl_way_rdata] <= 1'b1;
               ram_waddr               <= set_idx_q;
               ram_wdata               <= {1'b1, hart_id_q, asid_q, vaddr_tag_q,
