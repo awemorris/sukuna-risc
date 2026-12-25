@@ -38,8 +38,10 @@ module sukuna_l1_tlb #(
 
   // L2-TLB Refill Interface (on L1 miss)
   output wire                   refill_req_o,
+  output wire [1:0]             refill_req_id_o,
   output wire [VADDR_WIDTH-1:2] refill_vaddr_w_o,
   input  wire                   refill_resp_valid_i,
+  input  wire [1:0]             refill_resp_id_i,
   input  wire [PADDR_WIDTH-1:2] refill_paddr_w_i,
   input  wire [6:0]             refill_perm_i,    // {D, A, G, U, X, W, R}
   input  wire                   refill_fault_i,
@@ -76,19 +78,21 @@ module sukuna_l1_tlb #(
   localparam PTR_BITS = (NUM_ENTRIES <= 2) ? 1 :
                         (NUM_ENTRIES <= 4) ? 2 : 3;
 
-  // Latch refill request address & transient uncached fault hold
+  // Latch refill request address, tag ID, & transient uncached fault hold
   reg [PTR_BITS-1:0]         repl_ptr_q;
   reg [VADDR_WIDTH-1:2]      pending_vaddr_w_q;
   reg                        refill_busy_q;
+  reg [1:0]                  refill_id_q;
   reg [VADDR_WIDTH-1:2]      refill_vaddr_w_q;
   reg                        refill_fault_hold_q;
   reg                        refill_acc_fault_hold_q;
+  wire                       refill_id_ok = (refill_resp_id_i == refill_id_q);
 
   genvar ge;
   generate
     for (ge = 0; ge < NUM_ENTRIES; ge = ge + 1) begin : gen_cam_entries
-      // Only install NON-FAULTING translations matching the ASID active at refill start (r-1)!
-      assign cam_entry_wen[ge] = refill_resp_valid_i && refill_busy_q && !refill_fault_i && refill_asid_ok &&
+      // Only install NON-FAULTING translations matching the active request ID & ASID
+      assign cam_entry_wen[ge] = refill_resp_valid_i && refill_busy_q && refill_id_ok && !refill_fault_i && refill_asid_ok &&
                                  (repl_ptr_q == ge[PTR_BITS-1:0]);
       am_reg_wide #(
         .W       (CAM_ENTRY_WIDTH),
@@ -199,6 +203,7 @@ module sukuna_l1_tlb #(
 
   // Refill request to L2-TLB on Sv39 miss (level-held while refill_busy_q=1 so concurrent multi-hart misses never drop!)
   assign refill_req_o     = refill_busy_q;
+  assign refill_req_id_o  = refill_id_q;
   assign refill_vaddr_w_o = refill_vaddr_w_q;
 
   // --------------------------------------------------------------------------
@@ -214,6 +219,7 @@ module sukuna_l1_tlb #(
       pending_vaddr_w_q   <= {(VADDR_WIDTH-2){1'b0}};
       refill_asid_q       <= 16'd0;
       refill_busy_q       <= 1'b0;
+      refill_id_q         <= 2'd0;
       refill_vaddr_w_q        <= {(VADDR_WIDTH-2){1'b0}};
       refill_fault_hold_q     <= 1'b0;
       refill_acc_fault_hold_q <= 1'b0;
@@ -233,6 +239,7 @@ module sukuna_l1_tlb #(
         entry_valid_q       <= {NUM_ENTRIES{1'b0}};
         entry_asid_match_q  <= {NUM_ENTRIES{1'b0}};
         refill_busy_q           <= 1'b0;
+        refill_id_q             <= refill_id_q + 2'd1;
         refill_fault_hold_q     <= 1'b0;
         refill_acc_fault_hold_q <= 1'b0;
       end else begin
@@ -252,11 +259,12 @@ module sukuna_l1_tlb #(
         // Track outstanding refill (level-held via refill_busy_q until response or flush)
         if (lookup_valid_i && !is_bare && !tlb_hit && canonical_ok && !refill_fault_hold_q && !refill_busy_q) begin
           refill_busy_q       <= 1'b1;
+          refill_id_q         <= refill_id_q + 2'd1;
           refill_fault_hold_q <= 1'b0;
         end
 
-        // Refill Response Arrival
-        if (refill_resp_valid_i && refill_busy_q) begin
+        // Refill Response Arrival (must match current outstanding request ID)
+        if (refill_resp_valid_i && refill_busy_q && refill_id_ok) begin
           refill_busy_q <= 1'b0;
           if (refill_fault_i) begin
             // NEVER cache faulting walk in CAM; hold transiently until consumed!

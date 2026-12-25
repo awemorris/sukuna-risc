@@ -68,7 +68,8 @@ module sukuna_l2_cache #(
   localparam WAY_BITS    = (WAYS <= 2)  ? 1 :
                            (WAYS <= 4)  ? 2 :
                            (WAYS <= 8)  ? 3 : 4;
-  localparam integer MAX_WAY_IDX = WAYS - 1;
+  localparam integer MAX_WAY_IDX  = WAYS - 1;
+  localparam integer LAST_SET_IDX = SETS - 1;
 
   // --------------------------------------------------------------------------
   // State Machine
@@ -83,6 +84,7 @@ module sukuna_l2_cache #(
   localparam [3:0] S_CBO_WB      = 4'd7;
   localparam [3:0] S_CBO_WB_WAIT = 4'd8;
   localparam [3:0] S_CBO_SYNC    = 4'd9;
+  localparam [3:0] S_INIT        = 4'd10;
 
   reg [3:0]             state_q;
   reg [WAY_BITS-1:0]    victim_ptr_q;
@@ -110,7 +112,7 @@ module sukuna_l2_cache #(
   wire is_cbo    = (req_cbo_op_q != `CBO_NONE);
 
   assign req_ready_o     = (state_q == S_IDLE);
-  assign write_pending_o = (state_q != S_IDLE) && (req_write_q || is_cbo);
+  assign write_pending_o = (state_q != S_IDLE) && (state_q != S_INIT) && (req_write_q || is_cbo);
 
   wire [WAY_BITS-1:0] victim_ptr_next =
     (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
@@ -125,6 +127,7 @@ module sukuna_l2_cache #(
       subline_strb64[req_dw_q*8 +: 8] = req_be_q;
   end
 
+  wire is_init_scrub = (state_q == S_INIT);
   wire is_refill_wr  = (state_q == S_REFILL) && mem_resp_valid_i && !mem_resp_err_i;
   wire is_hit_wr     = (state_q == S_ACTION) && !is_cbo && req_write_q && hit;
   wire is_cbo_tag_wr = (state_q == S_ACTION) && is_cbo && hit &&
@@ -160,9 +163,9 @@ module sukuna_l2_cache #(
       wire way_hit_wen    = is_hit_wr    && way_hit_q[w];
       wire way_cbo_wen    = is_cbo_tag_wr && way_hit_q[w];
       wire way_data_wen   = way_refill_wen || way_hit_wen;
-      wire way_tag_wen    = way_data_wen || way_cbo_wen;
-      wire tag_new_dirty  = way_cbo_wen ? 1'b0 : (way_hit_wen || req_write_q);
-      wire tag_new_valid  = way_cbo_wen ? (req_cbo_op_q == `CBO_CLEAN) : 1'b1;
+      wire way_tag_wen    = way_data_wen || way_cbo_wen || is_init_scrub;
+      wire tag_new_dirty  = (is_init_scrub || way_cbo_wen) ? 1'b0 : (way_hit_wen || req_write_q);
+      wire tag_new_valid  = is_init_scrub ? 1'b0 : (way_cbo_wen ? (req_cbo_op_q == `CBO_CLEAN) : 1'b1);
 
       am_bram_sdp #(
         .W        (TAG_WIDTH + 2),
@@ -226,7 +229,7 @@ module sukuna_l2_cache #(
   // --------------------------------------------------------------------------
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      state_q            <= S_IDLE;
+      state_q            <= S_INIT;
       victim_ptr_q       <= {WAY_BITS{1'b0}};
       req_write_q        <= 1'b0;
       req_cbo_op_q       <= `CBO_NONE;
@@ -258,6 +261,16 @@ module sukuna_l2_cache #(
       back_inv_valid_o <= 1'b0;
 
       case (state_q)
+        S_INIT: begin
+          mem_req_valid_o <= 1'b0;
+          if (req_idx_q == LAST_SET_IDX[INDEX_BITS-1:0]) begin
+            req_idx_q <= {INDEX_BITS{1'b0}};
+            state_q   <= S_IDLE;
+          end else begin
+            req_idx_q <= req_idx_q + {{(INDEX_BITS-1){1'b0}}, 1'b1};
+          end
+        end
+
         S_IDLE: begin
           mem_req_valid_o <= 1'b0;
           if (req_valid_i) begin

@@ -9,7 +9,6 @@
 `include "sukuna_defines.vh"
 
 module sukuna_ptw #(
-  parameter NUM_HARTS   = `NUM_HARTS,
   parameter VADDR_WIDTH = `VADDR_WIDTH,
   parameter PADDR_WIDTH = `PADDR_WIDTH,
   parameter XLEN        = `XLEN
@@ -20,6 +19,7 @@ module sukuna_ptw #(
   // Interface from L2-TLB
   input  wire                   req_valid_i,
   input  wire [1:0]             req_hart_id_i,
+  input  wire [XLEN-1:0]        req_satp_i,
   input  wire [VADDR_WIDTH-1:0] req_vaddr_i,
   output wire                   req_ready_o,
 
@@ -29,9 +29,6 @@ module sukuna_ptw #(
   output reg  [6:0]             resp_perm_o,       // {D, A, G, U, X, W, R} = pte[7:1]
   output reg                    resp_fault_o,
   output reg                    resp_acc_fault_o,
-
-  // Flattened base page table registers (satp) for all Harts
-  input  wire [NUM_HARTS*XLEN-1:0] satp_i,
 
   // Memory interface to L2 cache / Interconnect for PTE reads (word-aligned)
   output reg                    mem_req_valid_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -61,20 +58,9 @@ module sukuna_ptw #(
   reg [VADDR_WIDTH-1:0] vaddr_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [PADDR_WIDTH-1:0] pte_paddr_q;/* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
-  // Selected satp for active Hart
-  wire [1:0] satp_sel = req_valid_i ? req_hart_id_i : hart_id_q;
-  reg [XLEN-1:0] active_satp;
-  integer sh;
-  always @(*) begin
-    active_satp = satp_i[0 +: XLEN];
-    for (sh = 0; sh < NUM_HARTS; sh = sh + 1) begin
-      if (satp_sel == sh[1:0])
-        active_satp = satp_i[sh*XLEN +: XLEN];
-    end
-  end
-
-  wire [3:0]  satp_mode = active_satp[63:60];
-  wire [43:0] satp_ppn  = active_satp[43:0];
+  // Latched satp captured at MMU arbitration grant
+  wire [3:0]  satp_mode = req_satp_i[63:60];
+  wire [43:0] satp_ppn  = req_satp_i[43:0];
 
   // Canonical address check for Sv39 (bits [63:38] must match bit 38)
   wire canonical_ok = (req_vaddr_i[63:38] == {26{req_vaddr_i[38]}});
@@ -287,5 +273,7 @@ module sukuna_ptw #(
       endcase
     end
   end
+
+  wire _unused_ptw = &{1'b0, req_satp_i[59:44], 1'b0};
 
 endmodule
