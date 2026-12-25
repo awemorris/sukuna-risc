@@ -51,9 +51,17 @@ module sukuna_l1_subsys #(
   output wire                                   ptw_resp_valid_o,
   output wire [XLEN-1:0]                        ptw_data_o,
 
+  // Zicbom Cache-Block Management Interface from Harts
+  input  wire [NUM_HARTS-1:0]                   cbo_req_valid_i,
+  input  wire [NUM_HARTS*2-1:0]                 cbo_req_op_i,
+  input  wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0]   cbo_paddr_w_i,
+  output wire [NUM_HARTS-1:0]                   cbo_req_ready_o,
+  output wire [NUM_HARTS-1:0]                   cbo_resp_valid_o,
+
   // Unified Request to Shared L2 Cache (Word-aligned: bits [1:0] omitted)
   output wire                                   l2_req_valid_o,
   output wire                                   l2_req_write_o,
+  output wire [1:0]                             l2_req_cbo_op_o,
   output wire [3:0]                             l2_req_source_o,
   output wire [PADDR_WIDTH-1:2]                 l2_req_paddr_w_o,
   output wire [CACHE_LINE_BITS-1:0]             l2_req_wdata_o,
@@ -205,8 +213,14 @@ module sukuna_l1_subsys #(
     .ptw_req_ready_o  (ptw_req_ready_o),
     .ptw_resp_valid_o (ptw_resp_valid_o),
     .ptw_data_o       (ptw_data_o),
+    .cbo_req_valid_i  (cbo_req_valid_i),
+    .cbo_req_op_i     (cbo_req_op_i),
+    .cbo_paddr_w_i    (cbo_paddr_w_i),
+    .cbo_req_ready_o  (cbo_req_ready_o),
+    .cbo_resp_valid_o (cbo_resp_valid_o),
     .l2_req_valid_o   (l2_req_valid_o),
     .l2_req_write_o   (l2_req_write_o),
+    .l2_req_cbo_op_o  (l2_req_cbo_op_o),
     .l2_req_source_o  (l2_req_source_o),
     .l2_req_paddr_w_o (l2_req_paddr_w_o),
     .l2_req_wdata_o   (l2_req_wdata_o),

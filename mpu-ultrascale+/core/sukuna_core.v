@@ -31,6 +31,7 @@ module sukuna_core #(
   // Interface to Shared L2 Cache (Word-aligned: bits [1:0] omitted)
   output wire                                 l2_req_valid_o,
   output wire                                 l2_req_write_o,
+  output wire [1:0]                           l2_req_cbo_op_o,
   output wire [3:0]                           l2_req_source_o,
   output wire [PADDR_WIDTH-1:2]               l2_req_paddr_w_o,
   output wire [CACHE_LINE_BITS-1:0]           l2_req_wdata_o,
@@ -112,6 +113,7 @@ module sukuna_core #(
   wire [NUM_HARTS*5-1:0]    fp_req_rs2;
   wire [NUM_HARTS*XLEN-1:0] fp_req_fpr1;
   wire [NUM_HARTS*XLEN-1:0] fp_req_fpr2;
+  wire [NUM_HARTS*XLEN-1:0] fp_req_fpr3;
   wire [NUM_HARTS*XLEN-1:0] fp_req_gpr1;
   wire [NUM_HARTS-1:0]      fp_grant;
   wire [NUM_HARTS-1:0]      fp_resp_valid;
@@ -119,6 +121,14 @@ module sukuna_core #(
   wire [XLEN-1:0]           sfpu_out_data;
   wire                      sfpu_out_wfpr;
   wire                      sfpu_out_wgpr;
+  wire [4:0]                sfpu_out_fflags;
+
+  // Zicbom Cache-Block Management Wires (per-Hart AGU <-> L1 Subsys L2 Arbiter)
+  wire [NUM_HARTS-1:0]                 cbo_req_valid;
+  wire [NUM_HARTS*2-1:0]               cbo_req_op;
+  wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] cbo_paddr_w;
+  wire [NUM_HARTS-1:0]                 cbo_req_ready;
+  wire [NUM_HARTS-1:0]                 cbo_resp_valid;
 
   // PTW to L1 Subsys L2 Arbiter
   wire                   ptw_mem_req_valid;
@@ -153,6 +163,7 @@ module sukuna_core #(
   reg [4:0]      sfpu_rs2_q;
   reg [XLEN-1:0] sfpu_fpr1_q;
   reg [XLEN-1:0] sfpu_fpr2_q;
+  reg [XLEN-1:0] sfpu_fpr3_q;
   reg [XLEN-1:0] sfpu_gpr1_q;
 
   wire sfpu_unit_busy;
@@ -198,6 +209,7 @@ module sukuna_core #(
       sfpu_rs2_q    <= 5'd0;
       sfpu_fpr1_q   <= {XLEN{1'b0}};
       sfpu_fpr2_q   <= {XLEN{1'b0}};
+      sfpu_fpr3_q   <= {XLEN{1'b0}};
       sfpu_gpr1_q   <= {XLEN{1'b0}};
     end else begin
       sfpu_valid_q <= 1'b0;
@@ -212,6 +224,7 @@ module sukuna_core #(
         sfpu_rs2_q    <= fp_req_rs2[arb_win_h*5 +: 5];
         sfpu_fpr1_q   <= fp_req_fpr1[arb_win_h*XLEN +: XLEN];
         sfpu_fpr2_q   <= fp_req_fpr2[arb_win_h*XLEN +: XLEN];
+        sfpu_fpr3_q   <= fp_req_fpr3[arb_win_h*XLEN +: XLEN];
         sfpu_gpr1_q   <= fp_req_gpr1[arb_win_h*XLEN +: XLEN];
       end else if (sfpu_busy_q && sfpu_out_valid) begin
         sfpu_busy_q <= 1'b0;
@@ -234,13 +247,15 @@ module sukuna_core #(
     .rd_i        (sfpu_rd_q),
     .fpr_src1_i  (sfpu_fpr1_q),
     .fpr_src2_i  (sfpu_fpr2_q),
+    .fpr_src3_i  (sfpu_fpr3_q),
     .gpr_src1_i  (sfpu_gpr1_q),
     .busy_o      (sfpu_unit_busy),
     .valid_o     (sfpu_out_valid),
     .rd_o        (sfpu_out_rd),
     .fp_result_o (sfpu_out_data),
     .writes_fpr_o(sfpu_out_wfpr),
-    .writes_gpr_o(sfpu_out_wgpr)
+    .writes_gpr_o(sfpu_out_wgpr),
+    .fp_fflags_o (sfpu_out_fflags)
   );
 
   wire _unused_sfpu = sfpu_unit_busy;
@@ -319,6 +334,12 @@ module sukuna_core #(
         .uncached_resp_rdata_i (uncached_resp_rdata_i[h*XLEN +: XLEN]),
         .uncached_resp_err_i   (uncached_resp_err_i[h]),
 
+        .cbo_req_valid_o       (cbo_req_valid[h]),
+        .cbo_req_op_o          (cbo_req_op[h*2 +: 2]),
+        .cbo_paddr_w_o         (cbo_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
+        .cbo_req_ready_i       (cbo_req_ready[h]),
+        .cbo_resp_valid_i      (cbo_resp_valid[h]),
+
         .fp_req_valid_o        (fp_req_valid[h]),
         .fp_req_rd_o           (fp_req_rd[h*5 +: 5]),
         .fp_req_funct7_o       (fp_req_funct7[h*7 +: 7]),
@@ -326,13 +347,15 @@ module sukuna_core #(
         .fp_req_rs2_o          (fp_req_rs2[h*5 +: 5]),
         .fp_req_fpr1_o         (fp_req_fpr1[h*XLEN +: XLEN]),
         .fp_req_fpr2_o         (fp_req_fpr2[h*XLEN +: XLEN]),
+        .fp_req_fpr3_o         (fp_req_fpr3[h*XLEN +: XLEN]),
         .fp_req_gpr1_o         (fp_req_gpr1[h*XLEN +: XLEN]),
         .fp_grant_i            (fp_grant[h]),
         .fp_resp_valid_i       (fp_resp_valid[h]),
         .fp_resp_rd_i          (sfpu_out_rd),
         .fp_resp_data_i        (sfpu_out_data),
         .fp_resp_wfpr_i        (sfpu_out_wfpr),
-        .fp_resp_wgpr_i        (sfpu_out_wgpr)
+        .fp_resp_wgpr_i        (sfpu_out_wgpr),
+        .fp_resp_fflags_i      (sfpu_out_fflags)
       );
     end
   endgenerate
@@ -408,8 +431,14 @@ module sukuna_core #(
     .ptw_req_ready_o      (ptw_mem_req_ready),
     .ptw_resp_valid_o     (ptw_mem_resp_valid),
     .ptw_data_o           (ptw_mem_resp_data),
+    .cbo_req_valid_i      (cbo_req_valid),
+    .cbo_req_op_i         (cbo_req_op),
+    .cbo_paddr_w_i        (cbo_paddr_w),
+    .cbo_req_ready_o      (cbo_req_ready),
+    .cbo_resp_valid_o     (cbo_resp_valid),
     .l2_req_valid_o       (l2_req_valid_o),
     .l2_req_write_o       (l2_req_write_o),
+    .l2_req_cbo_op_o      (l2_req_cbo_op_o),
     .l2_req_source_o      (l2_req_source_o),
     .l2_req_paddr_w_o     (l2_req_paddr_w_o),
     .l2_req_wdata_o       (l2_req_wdata_o),

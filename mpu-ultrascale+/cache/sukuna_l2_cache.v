@@ -27,6 +27,7 @@ module sukuna_l2_cache #(
   // Request from L2 Arbiter (Word-aligned: bits [1:0] omitted)
   input  wire                       req_valid_i,
   input  wire                       req_write_i,
+  input  wire [1:0]                 req_cbo_op_i,
   input  wire [3:0]                 req_source_i,
   input  wire [PADDR_WIDTH-1:2]     req_paddr_w_i,
   input  wire [CACHE_LINE_BITS-1:0] req_wdata_i,
@@ -70,19 +71,23 @@ module sukuna_l2_cache #(
   // --------------------------------------------------------------------------
   // State Machine
   // --------------------------------------------------------------------------
-  localparam [2:0] S_IDLE       = 3'd0;
-  localparam [2:0] S_READ       = 3'd1;
-  localparam [2:0] S_COMPARE    = 3'd2;
-  localparam [2:0] S_ACTION     = 3'd3;
-  localparam [2:0] S_EVICT      = 3'd4;
-  localparam [2:0] S_EVICT_WAIT = 3'd5;
-  localparam [2:0] S_REFILL     = 3'd6;
+  localparam [3:0] S_IDLE        = 4'd0;
+  localparam [3:0] S_READ        = 4'd1;
+  localparam [3:0] S_COMPARE     = 4'd2;
+  localparam [3:0] S_ACTION      = 4'd3;
+  localparam [3:0] S_EVICT       = 4'd4;
+  localparam [3:0] S_EVICT_WAIT  = 4'd5;
+  localparam [3:0] S_REFILL      = 4'd6;
+  localparam [3:0] S_CBO_WB      = 4'd7;
+  localparam [3:0] S_CBO_WB_WAIT = 4'd8;
+  localparam [3:0] S_CBO_SYNC    = 4'd9;
 
-  reg [2:0]             state_q;
+  reg [3:0]             state_q;
   reg [WAY_BITS-1:0]    victim_ptr_q;
 
   // Latched Request Registers
   reg                   req_write_q;
+  reg [1:0]             req_cbo_op_q;
   reg [3:0]             req_src_q;
   reg [INDEX_BITS-1:0]  req_idx_q;
   reg [TAG_WIDTH-1:0]   req_tag_q;
@@ -93,14 +98,17 @@ module sukuna_l2_cache #(
   // Registered Tag Comparison & Victim Metadata (S_COMPARE -> S_ACTION)
   reg [WAYS-1:0]        way_hit_q;
   reg [WAY_BITS-1:0]    sel_way_q;
+  reg                   hit_dirty_q;
   reg                   victim_valid_q;
   reg                   victim_dirty_q;
   reg [TAG_WIDTH-1:0]   victim_tag_q;
+  reg [1:0]             cbo_sync_cnt_q;
 
-  wire hit = |way_hit_q;
+  wire hit    = |way_hit_q;
+  wire is_cbo = (req_cbo_op_q != `CBO_NONE);
 
   assign req_ready_o     = (state_q == S_IDLE);
-  assign write_pending_o = (state_q != S_IDLE) && req_write_q;
+  assign write_pending_o = (state_q != S_IDLE) && (req_write_q || is_cbo);
 
   wire [WAY_BITS-1:0] victim_ptr_next =
     (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
@@ -115,8 +123,10 @@ module sukuna_l2_cache #(
       subline_strb64[req_dw_q*8 +: 8] = req_be_q;
   end
 
-  wire is_refill_wr = (state_q == S_REFILL) && mem_resp_valid_i;
-  wire is_hit_wr    = (state_q == S_ACTION) && req_write_q && hit;
+  wire is_refill_wr  = (state_q == S_REFILL) && mem_resp_valid_i;
+  wire is_hit_wr     = (state_q == S_ACTION) && !is_cbo && req_write_q && hit;
+  wire is_cbo_tag_wr = (state_q == S_ACTION) && is_cbo && hit &&
+                       ((req_cbo_op_q != `CBO_CLEAN) || hit_dirty_q);
 
   wire [63:0] shared_wstrb = is_refill_wr ? 64'hFFFF_FFFF_FFFF_FFFF : subline_strb64;
 
@@ -134,9 +144,10 @@ module sukuna_l2_cache #(
   // --------------------------------------------------------------------------
   // Tag (BRAM) and Data (4x128-bit BRAM w/ DOB_REG PIPE=2) Arrays
   // --------------------------------------------------------------------------
-  wire [TAG_WIDTH+1:0]       tag_rdata  [0:WAYS-1]; // {dirty, valid, tag}
-  wire [CACHE_LINE_BITS-1:0] data_rdata [0:WAYS-1];
+  wire [TAG_WIDTH+1:0]       tag_rdata     [0:WAYS-1]; // {dirty, valid, tag}
+  wire [CACHE_LINE_BITS-1:0] data_rdata    [0:WAYS-1];
   wire [WAYS-1:0]            way_tag_match;
+  wire [WAYS-1:0]            way_dirty_hit;
 
   wire ram_ren = (state_q == S_READ);
 
@@ -145,7 +156,11 @@ module sukuna_l2_cache #(
     for (w = 0; w < WAYS; w = w + 1) begin : gen_l2way
       wire way_refill_wen = is_refill_wr && (victim_ptr_q == w[WAY_BITS-1:0]);
       wire way_hit_wen    = is_hit_wr    && way_hit_q[w];
-      wire way_wen        = way_refill_wen || way_hit_wen;
+      wire way_cbo_wen    = is_cbo_tag_wr && way_hit_q[w];
+      wire way_data_wen   = way_refill_wen || way_hit_wen;
+      wire way_tag_wen    = way_data_wen || way_cbo_wen;
+      wire tag_new_dirty  = way_cbo_wen ? 1'b0 : (way_hit_wen || req_write_q);
+      wire tag_new_valid  = way_cbo_wen ? (req_cbo_op_q == `CBO_CLEAN) : 1'b1;
 
       am_bram_sdp #(
         .W        (TAG_WIDTH + 2),
@@ -153,9 +168,9 @@ module sukuna_l2_cache #(
         .INIT_ZERO(1)
       ) u_l2_tag_ram (
         .clk  (clk_i),
-        .we   (way_wen),
+        .we   (way_tag_wen),
         .waddr(req_idx_q),
-        .wdata({(way_hit_wen || req_write_q), 1'b1, req_tag_q}),
+        .wdata({tag_new_dirty, tag_new_valid, req_tag_q}),
         .re   (ram_ren),
         .raddr(req_idx_q),
         .rdata(tag_rdata[w])
@@ -173,7 +188,7 @@ module sukuna_l2_cache #(
           .INIT_ZERO(1)
         ) u_l2_data_bank (
           .clk  (clk_i),
-          .we   (way_wen),
+          .we   (way_data_wen),
           .wstrb(shared_wstrb[gb*16 +: 16]),
           .waddr(req_idx_q),
           .wdata(shared_wdata[gb*128 +: 128]),
@@ -184,6 +199,7 @@ module sukuna_l2_cache #(
       end
 
       assign way_tag_match[w] = tag_rdata[w][TAG_WIDTH] && (tag_rdata[w][TAG_WIDTH-1:0] == req_tag_q);
+      assign way_dirty_hit[w] = way_tag_match[w] && tag_rdata[w][TAG_WIDTH+1];
     end
   endgenerate
 
@@ -210,6 +226,7 @@ module sukuna_l2_cache #(
       state_q            <= S_IDLE;
       victim_ptr_q       <= {WAY_BITS{1'b0}};
       req_write_q        <= 1'b0;
+      req_cbo_op_q       <= `CBO_NONE;
       req_src_q          <= 4'd0;
       req_idx_q          <= {INDEX_BITS{1'b0}};
       req_tag_q          <= {TAG_WIDTH{1'b0}};
@@ -218,9 +235,11 @@ module sukuna_l2_cache #(
       req_wdata64_q      <= 64'd0;
       way_hit_q          <= {WAYS{1'b0}};
       sel_way_q          <= {WAY_BITS{1'b0}};
+      hit_dirty_q        <= 1'b0;
       victim_valid_q     <= 1'b0;
       victim_dirty_q     <= 1'b0;
       victim_tag_q       <= {TAG_WIDTH{1'b0}};
+      cbo_sync_cnt_q     <= 2'd0;
       resp_valid_o       <= 1'b0;
       resp_source_o      <= 4'd0;
       resp_rdata_o       <= {CACHE_LINE_BITS{1'b0}};
@@ -239,6 +258,7 @@ module sukuna_l2_cache #(
           mem_req_valid_o <= 1'b0;
           if (req_valid_i) begin
             req_write_q   <= req_write_i;
+            req_cbo_op_q  <= req_cbo_op_i;
             req_src_q     <= req_source_i;
             req_idx_q     <= req_paddr_w_i[5+INDEX_BITS:6];
             req_tag_q     <= req_paddr_w_i[PADDR_WIDTH-1:6+INDEX_BITS];
@@ -250,12 +270,18 @@ module sukuna_l2_cache #(
         end
 
         S_READ: begin
+          // Broadcast all-hart L1D invalidation immediately on cbo.flush / cbo.inval
+          if (req_cbo_op_q == `CBO_FLUSH || req_cbo_op_q == `CBO_INVAL) begin
+            back_inv_valid_o   <= 1'b1;
+            back_inv_paddr_w_o <= ref_paddr_w;
+          end
           state_q <= S_COMPARE;
         end
 
         S_COMPARE: begin
           way_hit_q      <= way_tag_match;
           sel_way_q      <= (|way_tag_match) ? hit_way_idx_comb : victim_ptr_q;
+          hit_dirty_q    <= |way_dirty_hit;
           victim_valid_q <= tag_rdata[victim_ptr_q][TAG_WIDTH];
           victim_dirty_q <= tag_rdata[victim_ptr_q][TAG_WIDTH] && tag_rdata[victim_ptr_q][TAG_WIDTH+1];
           victim_tag_q   <= tag_rdata[victim_ptr_q][TAG_WIDTH-1:0];
@@ -263,7 +289,36 @@ module sukuna_l2_cache #(
         end
 
         S_ACTION: begin
-          if (hit) begin
+          if (is_cbo) begin
+            if (req_cbo_op_q == `CBO_CLEAN) begin
+              if (hit && hit_dirty_q) begin
+                mem_req_valid_o   <= 1'b1;
+                mem_req_write_o   <= 1'b1;
+                mem_req_paddr_w_o <= ref_paddr_w;
+                mem_req_wdata_o   <= selected_line_mux;
+                state_q           <= S_CBO_WB;
+              end else begin
+                resp_valid_o  <= 1'b1;
+                resp_source_o <= req_src_q;
+                state_q       <= S_IDLE;
+              end
+            end else if (req_cbo_op_q == `CBO_FLUSH) begin
+              if (hit && hit_dirty_q) begin
+                mem_req_valid_o   <= 1'b1;
+                mem_req_write_o   <= 1'b1;
+                mem_req_paddr_w_o <= ref_paddr_w;
+                mem_req_wdata_o   <= selected_line_mux;
+                state_q           <= S_CBO_WB;
+              end else begin
+                cbo_sync_cnt_q <= 2'd2;
+                state_q        <= S_CBO_SYNC;
+              end
+            end else begin
+              // CBO_INVAL: tag already invalidated without writeback; wait for L1D snoop sync
+              cbo_sync_cnt_q <= 2'd2;
+              state_q        <= S_CBO_SYNC;
+            end
+          end else if (hit) begin
             if (!req_write_q) begin
               resp_valid_o  <= 1'b1;
               resp_source_o <= req_src_q;
@@ -287,6 +342,31 @@ module sukuna_l2_cache #(
               mem_req_paddr_w_o <= ref_paddr_w;
               state_q           <= S_REFILL;
             end
+          end
+        end
+
+        S_CBO_WB: begin
+          if (mem_req_ready_i) begin
+            mem_req_valid_o <= 1'b0;
+            state_q         <= S_CBO_WB_WAIT;
+          end
+        end
+
+        S_CBO_WB_WAIT: begin
+          if (mem_resp_valid_i) begin
+            resp_valid_o  <= 1'b1;
+            resp_source_o <= req_src_q;
+            state_q       <= S_IDLE;
+          end
+        end
+
+        S_CBO_SYNC: begin
+          if (cbo_sync_cnt_q == 2'd0) begin
+            resp_valid_o  <= 1'b1;
+            resp_source_o <= req_src_q;
+            state_q       <= S_IDLE;
+          end else begin
+            cbo_sync_cnt_q <= cbo_sync_cnt_q - 2'd1;
           end
         end
 

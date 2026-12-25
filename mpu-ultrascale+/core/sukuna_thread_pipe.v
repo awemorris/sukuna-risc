@@ -85,6 +85,13 @@ module sukuna_thread_pipe #(
   input  wire [XLEN-1:0]            uncached_resp_rdata_i,
   input  wire                       uncached_resp_err_i,
 
+  // Zicbom Cache-Block Management Port
+  output wire                       cbo_req_valid_o,
+  output wire [1:0]                 cbo_req_op_o,
+  output wire [PADDR_WIDTH-1:2]     cbo_paddr_w_o,
+  input  wire                       cbo_req_ready_i,
+  input  wire                       cbo_resp_valid_i,
+
   // Shared FPU Client Interface
   output wire                       fp_req_valid_o,
   output wire [4:0]                 fp_req_rd_o,
@@ -93,13 +100,15 @@ module sukuna_thread_pipe #(
   output wire [4:0]                 fp_req_rs2_o,
   output wire [XLEN-1:0]            fp_req_fpr1_o,
   output wire [XLEN-1:0]            fp_req_fpr2_o,
+  output wire [XLEN-1:0]            fp_req_fpr3_o,
   output wire [XLEN-1:0]            fp_req_gpr1_o,
   input  wire                       fp_grant_i,
   input  wire                       fp_resp_valid_i,
   input  wire [4:0]                 fp_resp_rd_i,
   input  wire [XLEN-1:0]            fp_resp_data_i,
   input  wire                       fp_resp_wfpr_i,
-  input  wire                       fp_resp_wgpr_i
+  input  wire                       fp_resp_wgpr_i,
+  input  wire [4:0]                 fp_resp_fflags_i
 );
 
   wire wb_fence_i_valid;
@@ -168,11 +177,11 @@ module sukuna_thread_pipe #(
   wire            if2_fault0;
 
   // ID -> RegFiles
-  wire [4:0]      rf_raddr_l0_rs1, rf_raddr_l0_rs2;
+  wire [4:0]      rf_raddr_l0_rs1, rf_raddr_l0_rs2, fpr_raddr_l0_rs3;
   wire [4:0]      rf_raddr_l1_rs1, rf_raddr_l1_rs2;
   wire [XLEN-1:0] rf_rdata_l0_rs1, rf_rdata_l0_rs2;
   wire [XLEN-1:0] rf_rdata_l1_rs1, rf_rdata_l1_rs2;
-  wire [XLEN-1:0] fpr_rdata_rs1, fpr_rdata_rs2;
+  wire [XLEN-1:0] fpr_rdata_rs1, fpr_rdata_rs2, fpr_rdata_rs3;
 
   // ID -> EX
   wire            ex_l0_valid, ex_l1_valid;
@@ -194,7 +203,8 @@ module sukuna_thread_pipe #(
   wire            ex_l0_is_word;
   wire            ex_l0_use_imm;
   wire            ex_l0_use_pc;
-  wire [XLEN-1:0] ex_l0_fpr_src1, ex_l0_fpr_src2;
+  wire [XLEN-1:0] ex_l0_fpr_src1, ex_l0_fpr_src2, ex_l0_fpr_src3;
+  wire            ex_l0_fp_uses_rm;
   wire            ex_int_en_l0, ex_ma_en_l0, ex_ma_en_l1;
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
@@ -202,7 +212,7 @@ module sukuna_thread_pipe #(
   // Forwarding Selects (ID -> EX) & MA1/MA2 Status (EX -> ID)
   wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
   wire [1:0]      fwd_sel_l1_rs1, fwd_sel_l1_rs2;
-  wire [1:0]      fwd_sel_fpr_rs1, fwd_sel_fpr_rs2;
+  wire [1:0]      fwd_sel_fpr_rs1, fwd_sel_fpr_rs2, fwd_sel_fpr_rs3;
   wire            ma_s1_valid, ma_s2_valid;
   wire [4:0]      ma_s1_rd, ma_s2_rd;
 
@@ -218,6 +228,11 @@ module sukuna_thread_pipe #(
   wire [1:0]      mstatus_fs;
   wire            mstatus_tvm;
   wire            mip_seip_sw;
+  wire [2:0]      fcsr_frm;
+  wire [1:0]      menvcfg_cbie;
+  wire            menvcfg_cbcfe;
+  wire [1:0]      senvcfg_cbie;
+  wire            senvcfg_cbcfe;
 
   // Effective privilege modes for ITLB (always priv_mode) and DTLB (MPRV ? MPP : priv_mode in M-mode)
   assign itlb_priv_o = priv_mode;
@@ -238,6 +253,8 @@ module sukuna_thread_pipe #(
   wire            ex_wb_l0_mret, ex_wb_l0_sret, ex_wb_l0_wfi;
   wire            ex_wb_l0_sfence, ex_wb_l0_fence_i;
   wire            ex_wb_l0_writes_fpr;
+  wire            ex_wb_l0_fp_fflags_wen;
+  wire [4:0]      ex_wb_l0_fp_fflags;
   wire            ex_wb_l0_force_irq;
   wire [5:0]      ex_wb_l0_force_irq_cause;
   wire            ex_ma_busy;
@@ -251,6 +268,8 @@ module sukuna_thread_pipe #(
   wire            wb_fpr_wen;
   wire [4:0]      wb_fpr_waddr;
   wire [XLEN-1:0] wb_fpr_wdata;
+  wire            wb_fp_fflags_wen;
+  wire [4:0]      wb_fp_fflags;
 
   // WB -> CSR Unit Commit
   wire            wb_csr_commit_wen;
@@ -354,6 +373,8 @@ module sukuna_thread_pipe #(
     .rdata_rs1_o(fpr_rdata_rs1),
     .raddr_rs2_i(rf_raddr_l0_rs2),
     .rdata_rs2_o(fpr_rdata_rs2),
+    .raddr_rs3_i(fpr_raddr_l0_rs3),
+    .rdata_rs3_o(fpr_rdata_rs3),
     .wen_i      (wb_fpr_wen),
     .waddr_i    (wb_fpr_waddr),
     .wdata_i    (wb_fpr_wdata)
@@ -379,6 +400,7 @@ module sukuna_thread_pipe #(
     .if2_inst1_i          (if2_inst1),
     .rf_raddr_l0_rs1_o    (rf_raddr_l0_rs1),
     .rf_raddr_l0_rs2_o    (rf_raddr_l0_rs2),
+    .fpr_raddr_l0_rs3_o   (fpr_raddr_l0_rs3),
     .rf_raddr_l1_rs1_o    (rf_raddr_l1_rs1),
     .rf_raddr_l1_rs2_o    (rf_raddr_l1_rs2),
     .rf_rdata_l0_rs1_i    (rf_rdata_l0_rs1),
@@ -387,6 +409,7 @@ module sukuna_thread_pipe #(
     .rf_rdata_l1_rs2_i    (rf_rdata_l1_rs2),
     .fpr_rdata_l0_rs1_i   (fpr_rdata_rs1),
     .fpr_rdata_l0_rs2_i   (fpr_rdata_rs2),
+    .fpr_rdata_l0_rs3_i   (fpr_rdata_rs3),
     .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
     .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd),
     .fwd_ex_fpr_data_i    (ex_wb_l1_writes_fpr ? ex_wb_l1_data : ex_wb_l0_data),
@@ -424,6 +447,8 @@ module sukuna_thread_pipe #(
     .ex_l0_use_pc_o       (ex_l0_use_pc),
     .ex_l0_fpr_src1_o     (ex_l0_fpr_src1),
     .ex_l0_fpr_src2_o     (ex_l0_fpr_src2),
+    .ex_l0_fpr_src3_o     (ex_l0_fpr_src3),
+    .ex_l0_fp_uses_rm_o   (ex_l0_fp_uses_rm),
     .ex_l1_valid_o        (ex_l1_valid),
     .ex_l1_pc_o           (ex_l1_pc),
     .ex_l1_rd_o           (ex_l1_rd),
@@ -447,7 +472,8 @@ module sukuna_thread_pipe #(
     .ex_fwd_sel_l1_rs1_o  (fwd_sel_l1_rs1),
     .ex_fwd_sel_l1_rs2_o  (fwd_sel_l1_rs2),
     .ex_fwd_sel_fpr_rs1_o (fwd_sel_fpr_rs1),
-    .ex_fwd_sel_fpr_rs2_o (fwd_sel_fpr_rs2)
+    .ex_fwd_sel_fpr_rs2_o (fwd_sel_fpr_rs2),
+    .ex_fwd_sel_fpr_rs3_o (fwd_sel_fpr_rs3)
   );
 
   // --------------------------------------------------------------------------
@@ -503,6 +529,8 @@ module sukuna_thread_pipe #(
     .l0_writes_gpr_i       (ex_l0_writes_gpr),
     .fpr_src1_i            (ex_l0_fpr_src1),
     .fpr_src2_i            (ex_l0_fpr_src2),
+    .fpr_src3_i            (ex_l0_fpr_src3),
+    .l0_fp_uses_rm_i       (ex_l0_fp_uses_rm),
     .fp_req_valid_o        (fp_req_valid_o),
     .fp_req_rd_o           (fp_req_rd_o),
     .fp_req_funct7_o       (fp_req_funct7_o),
@@ -510,6 +538,7 @@ module sukuna_thread_pipe #(
     .fp_req_rs2_o          (fp_req_rs2_o),
     .fp_req_fpr1_o         (fp_req_fpr1_o),
     .fp_req_fpr2_o         (fp_req_fpr2_o),
+    .fp_req_fpr3_o         (fp_req_fpr3_o),
     .fp_req_gpr1_o         (fp_req_gpr1_o),
     .fp_grant_i            (fp_grant_i),
     .fp_resp_valid_i       (fp_resp_valid_i),
@@ -517,6 +546,7 @@ module sukuna_thread_pipe #(
     .fp_resp_data_i        (fp_resp_data_i),
     .fp_resp_wfpr_i        (fp_resp_wfpr_i),
     .fp_resp_wgpr_i        (fp_resp_wgpr_i),
+    .fp_resp_fflags_i      (fp_resp_fflags_i),
     .csr_req_valid_o       (csr_req_valid),
     .csr_raddr_o           (csr_raddr),
     .csr_rwen_o            (csr_rwen),
@@ -526,6 +556,11 @@ module sukuna_thread_pipe #(
     .mstatus_fs_i          (mstatus_fs),
     .mstatus_tvm_i         (mstatus_tvm),
     .mip_seip_sw_i         (mip_seip_sw),
+    .fcsr_frm_i            (fcsr_frm),
+    .menvcfg_cbie_i        (menvcfg_cbie),
+    .menvcfg_cbcfe_i       (menvcfg_cbcfe),
+    .senvcfg_cbie_i        (senvcfg_cbie),
+    .senvcfg_cbcfe_i       (senvcfg_cbcfe),
     .interrupt_pending_i   (interrupt_pending),
     .interrupt_cause_i     (interrupt_cause),
     .branch_mispredict_o   (branch_mispredict),
@@ -560,6 +595,11 @@ module sukuna_thread_pipe #(
     .uncached_resp_valid_i (uncached_resp_valid_i),
     .uncached_resp_rdata_i (uncached_resp_rdata_i),
     .uncached_resp_err_i   (uncached_resp_err_i),
+    .cbo_req_valid_o       (cbo_req_valid_o),
+    .cbo_req_op_o          (cbo_req_op_o),
+    .cbo_paddr_w_o         (cbo_paddr_w_o),
+    .cbo_req_ready_i       (cbo_req_ready_i),
+    .cbo_resp_valid_i      (cbo_resp_valid_i),
     .ex_wb_l0_valid_o      (ex_wb_l0_valid),
     .ex_wb_l0_pc_o         (ex_wb_l0_pc),
     .ex_wb_l0_rd_o         (ex_wb_l0_rd),
@@ -577,6 +617,8 @@ module sukuna_thread_pipe #(
     .ex_wb_l0_sfence_o     (ex_wb_l0_sfence),
     .ex_wb_l0_fence_i_o    (ex_wb_l0_fence_i),
     .ex_wb_l0_writes_fpr_o (ex_wb_l0_writes_fpr),
+    .ex_wb_l0_fp_fflags_wen_o(ex_wb_l0_fp_fflags_wen),
+    .ex_wb_l0_fp_fflags_o  (ex_wb_l0_fp_fflags),
     .ex_wb_l0_force_irq_o  (ex_wb_l0_force_irq),
     .ex_wb_l0_force_irq_cause_o(ex_wb_l0_force_irq_cause),
     .ma_busy_o             (ex_ma_busy),
@@ -595,6 +637,7 @@ module sukuna_thread_pipe #(
     .fwd_sel_l1_rs2_i      (fwd_sel_l1_rs2),
     .fwd_sel_fpr_rs1_i     (fwd_sel_fpr_rs1),
     .fwd_sel_fpr_rs2_i     (fwd_sel_fpr_rs2),
+    .fwd_sel_fpr_rs3_i     (fwd_sel_fpr_rs3),
     .ma_s1_valid_o         (ma_s1_valid),
     .ma_s1_rd_o            (ma_s1_rd),
     .ma_s2_valid_o         (ma_s2_valid),
@@ -626,6 +669,8 @@ module sukuna_thread_pipe #(
     .l0_sfence_i        (ex_wb_l0_sfence),
     .l0_fence_i_i       (ex_wb_l0_fence_i),
     .l0_writes_fpr_i    (ex_wb_l0_writes_fpr),
+    .l0_fp_fflags_wen_i (ex_wb_l0_fp_fflags_wen),
+    .l0_fp_fflags_i     (ex_wb_l0_fp_fflags),
     .l0_force_irq_i     (ex_wb_l0_force_irq),
     .l0_force_irq_cause_i(ex_wb_l0_force_irq_cause),
     .l1_valid_i         (ex_wb_l1_valid),
@@ -664,7 +709,9 @@ module sukuna_thread_pipe #(
     .fence_i_valid_o    (wb_fence_i_valid),
     .fpr_wen_o          (wb_fpr_wen),
     .fpr_waddr_o        (wb_fpr_waddr),
-    .fpr_wdata_o        (wb_fpr_wdata)
+    .fpr_wdata_o        (wb_fpr_wdata),
+    .fp_fflags_wen_o    (wb_fp_fflags_wen),
+    .fp_fflags_o        (wb_fp_fflags)
   );
 
   // --------------------------------------------------------------------------
@@ -710,6 +757,8 @@ module sukuna_thread_pipe #(
     .mtime_i            (mtime_i),
     .retired_cnt_i      (wb_retired_cnt),
     .fpr_wen_i          (wb_fpr_wen),
+    .fp_fflags_wen_i    (wb_fp_fflags_wen),
+    .fp_fflags_i        (wb_fp_fflags),
     .meip_i             (meip_i),
     .seip_i             (seip_i),
     .mtip_i             (mtip_i),
@@ -736,6 +785,11 @@ module sukuna_thread_pipe #(
     .mstatus_fs_o       (mstatus_fs),
     .mstatus_tvm_o      (mstatus_tvm),
     .mip_seip_sw_o      (mip_seip_sw),
+    .fcsr_frm_o         (fcsr_frm),
+    .menvcfg_cbie_o     (menvcfg_cbie),
+    .menvcfg_cbcfe_o    (menvcfg_cbcfe),
+    .senvcfg_cbie_o     (senvcfg_cbie),
+    .senvcfg_cbcfe_o    (senvcfg_cbcfe),
     .sfence_flush_o     (sfence_flush_o),
     .wfi_sleep_o        (wfi_sleep),
     .interrupt_pending_o(interrupt_pending),

@@ -498,6 +498,8 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 | `0x303` | `mideleg` | M (RW) | 割り込み委譲レジスタ (16-bit, S-modeへ委譲する割り込みビット) |
 | `0x304` | `mie` | M (RW) | マシン割り込みイネーブル (MEIE, MTIE, MSIE) |
 | `0x305` | `mtvec` | M (RW) | マシントラップベクタ基底アドレス (Direct / Vectored) |
+| `0x306` | `mcounteren` | M (RW) | S/U モードカウンタ (`cycle`/`time`/`instret`) 許可マスク |
+| `0x30A` | `menvcfg` | M (RW) | 環境設定 CSR (`CBCFE[6]`, `CBIE[5:4]`, WARL: `CBIE=2'b10`→`2'b00`) |
 | `0x340` | `mscratch`| M (RW) | マシン作業用スクラッチレジスタ (64-bit) |
 | `0x341` | `mepc` | M (RW) | マシン例外発生PC (トラップ時保存先) |
 | `0x342` | `mcause` | M (RW) | マシントラップ原因コード (MSB=割り込みフラグ, [4:0]=Cause) |
@@ -507,6 +509,8 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 | `0x100` | `sstatus` | S (RW) | `mstatus` のS-mode射影マスクビュー (`SIE, SPIE, SPP, FS, SUM, MXR`) |
 | `0x104` | `sie` | S (RW) | `mideleg` で委譲されたS-mode割り込みイネーブル (`SEIE, STIE, SSIE`) |
 | `0x105` | `stvec` | S (RW) | スーパーバイザトラップベクタ基底アドレス |
+| `0x106` | `scounteren` | S (RW) | U モードカウンタ許可マスク |
+| `0x10A` | `senvcfg` | S (RW) | スーパーバイザ環境設定 CSR (U-mode 用 `CBCFE[6]`, `CBIE[5:4]`) |
 | `0x140` | `sscratch`| S (RW) | スーパーバイザ作業用スクラッチレジスタ (64-bit) |
 | `0x141` | `sepc` | S (RW) | スーパーバイザ例外発生PC |
 | `0x142` | `scause` | S (RW) | スーパーバイザトラップ原因コード |
@@ -540,4 +544,64 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 - **仮想記憶切り替え (`satp` 書換 / `SFENCE.VMA`)**:
   - WB段で `satp` の更新がコミットされた瞬間に `trap_flush_o` をアサートし、IF1のPCを `PC + 4` にリダイレクト。
   - MMUおよびTLBの古いアドレスマッピングによるパイプライン内の先行フェッチ命令を完全にパージ。
+
+---
+
+## 8. 標準 RISC-V `Zicbom`（キャッシュブロック管理拡張: WS037 `Q-40`）
+
+DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスしハードウェア I/O コヒーレンシ非搭載のデバイス）とのソフトウェアキャッシュ整合を RISC-V 標準命令で完結させるため、**`Zicbom` 拡張（キャッシュブロック長 = 64B）** を完全実装しています。
+
+### 8.1 サポート命令とエンコーディング
+`MISC-MEM`（`opcode = 7'b0001111`, `funct3 = 3'b010`, `rd = 5'b00000`, `rs1` = 仮想アドレス）の 3 命令をサポートします（`cbo.zero` (`imm12 = 12'h004`, `Zicboz`) および不正な `imm12` / `rd != 0` は Illegal Instruction 例外 cause 2、`mtval = inst32` を送出）：
+
+| 命令 | エンコーディング (`rs1=0`) | `imm12` | 作用対象 |
+| :--- | :---: | :---: | :--- |
+| **`cbo.inval`** | `0x0000200F` | `12'h000` | 全 Hart L1D + 共有 L2 の対象 64B ラインを破棄（M-mode または `CBIE=2'b11` 時は**書き戻しなし真の破棄**、`CBIE=2'b01` 時は `cbo.flush` 実行） |
+| **`cbo.clean`** | `0x0010200F` | `12'h001` | 共有 L2 でヒットかつ Dirty なら 64B ラインを DDR4 へ AXI4 書き戻しし Dirty クリア（Valid 維持）。Miss / Clean は無動作 |
+| **`cbo.flush`** | `0x0020200F` | `12'h002` | 全 Hart L1D を無効化し、共有 L2 でヒットかつ Dirty なら 64B ラインを DDR4 へ AXI4 書き戻しして Valid/Dirty クリア（Clean ヒットは Valid クリアのみ、Miss は L1D 無効化のみ） |
+
+### 8.2 `menvcfg` (`0x30A`) / `senvcfg` (`0x10A`) CSR 仕様と特権制御
+- 実装ビット（他ビットは RO 0 / WARL）：
+  - **`CBCFE` (`bit [6]`)**: `1` で下位特権モードの `cbo.clean` / `cbo.flush` を許可、`0` で Illegal Instruction（cause 2）。
+  - **`CBIE` (`bits [5:4]`)**:
+    - `2'b00`: 下位特権モードの `cbo.inval` で Illegal Instruction（cause 2）。
+    - `2'b01`: 下位特権モードの `cbo.inval` を **flush (`cbo.flush`) として実行**（Dirty データを書き戻してから無効化）。
+    - `2'b10`: 予約値（WARL により書込時は `2'b00` に正規化）。
+    - `2'b11`: 下位特権モードの `cbo.inval` を **真の破棄（書き戻しなし）として実行**（RX DMA バッファに古い Dirty L2 ラインが上書きされる事故を防止）。
+- リセット値は `0`。`menvcfg` / `senvcfg` への書込コミット時はパイプラインフラッシュを発行し、直後の `cbo.*` 命令から即座に新設定を反映します。
+- 特権モード別挙動（RISC-V Zicbom §2.1 準拠）：
+  - **M-mode (`2'b11`)**: `menvcfg`/`senvcfg` によらず 3 命令すべて許可（`cbo.inval` は常に真の破棄）。
+  - **S-mode (`2'b01`)**: `menvcfg.CBCFE` / `menvcfg.CBIE` で制御。
+  - **U-mode (`2'b00`)**: `menvcfg` と `senvcfg` の階層制御（いずれかが `0`/`00` ならトラップ、非トラップ時にいずれかが `CBIE=01` なら flush、双方 `11` のとき真の破棄）。
+
+### 8.3 アドレス変換・例外・PMA 規則（RISC-V Zicbom §2.3 準拠）
+- **アドレス**: `rs1` を仮想アドレス（VA）として使用し、64B 境界アラインされたキャッシュブロック `{PA[39:6], 6'b0}` に作用します。アドレス非整列例外（cause 4/6）は発生しません。
+- **Sv39 変換 & `MPRV`**: DTLB 経由で Sv39 変換を実行し、M-mode バイパスおよび `mstatus.MPRV=1` 時の `MPP` 変換を通常ロード/ストアと同一に尊重します。
+- **ページ権限検査**:
+  - `cbo.clean` / `cbo.flush` / `CBIE=2'b01` による flush 実行時の `cbo.inval`: 読出または書込権限（`A=1`, `U/SUM`, `R || (MXR && X)`）を検査（読出専用ページでも成功）。
+  - 真の破棄を実行する `cbo.inval`（M-mode または `CBIE=2'b11`）: 書込権限（`A=1`, `D=1`, `U/SUM`, `W=1`）を必須検査。
+  - いずれの権限違反・未マップ・非正規 VA でも **Store/AMO Page Fault（cause 15）** を送出し、`mtval`/`stval` には `rs1` の元仮想アドレスを格納します。
+- **非キャッシュ／非 DDR 物理アドレス (PMA)**: 変換後 PA が DDR4 ウィンドウ外（`PA < 0x8000_0000` または `PA >= 0xC000_0000`：BootROM/OCM/CLINT/PLIC/MMIO 等）の場合、L2 要求・AXI トラフィックを一切発行せず安全な no-op として即座にリタイアします。
+
+### 8.4 キャッシュ階層動作と同期完了保証
+1. **ローカルストアバッファ排出**: EX 段で CBO 発行前に当該 Hart の L1D ストアバッファおよび L2 書込パイプライン（`l1d_sbuf_empty_i`）が空になるまで待機し、先行ストアが L2 に反映済みであることを保証します。
+2. **全 Hart L1D 無効化ブロードキャスト**: `cbo.inval` および `cbo.flush` 実行時、共有 `sukuna_l2_cache` が `back_inv_valid_o` を発行し、`sukuna_l1d_coherence` 経由で**全 Hart の L1D キャッシュ**および LR/SC 予約から対象 64B ラインを無効化します。
+3. **共有 L2 キャッシュ作用と同期完了**:
+   - `cbo.clean`: Hit & Dirty 時のみ 4-beat 128-bit AXI4 書き戻しを実行し、`B` 応答完了＋L2 Dirty ビットクリア後に完了応答を返却。
+   - `cbo.flush`: 全 Hart L1D 無効化＋Hit & Dirty 時は AXI4 書き戻し `B` 応答完了＋L2 Valid/Dirty クリア（Clean Hit / Miss 時は L1D スヌープ同期 2 サイクル待機）後に完了応答を返却。
+   - `cbo.inval`（真の破棄）: 全 Hart L1D 無効化＋L2 Hit 時は**AXI4 書き戻しなしで** Valid/Dirty クリア＋L1D スヌープ同期完了後に完了応答を返却。
+4. パイプラインは `cbo.*` の完了応答を受信するまで後続命令の MA-EU 投入を抑止（`ma_busy`）するため、`cbo.*` リタイア直後のロードや MMIO ドアベル書込は常にキャッシュ操作完了後として観測されます。
+
+---
+
+## 9. RV64FD ハードウェア `FMA` & `FSQRT`（WS037 `Q-41`）
+
+UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）に以下をハードウェア実装しています：
+- **Fused Multiply-Add (`fmadd`/`fmsub`/`fnmsub`/`fnmadd` `.S`/`.D`)**:
+  - 既存の 4-DSP 53×53 `am_mul`（全 106-bit 積保持）を共用し、追加 DSP ゼロで IEEE-754 単一丸め（164-bit 累算フレーム・2 段分割正規化・2 段分割シフト・共有 82-bit 加減算・2 段丸め/パック・RISC-V after-rounding tininess 判定）を実行（19 サイクル）。
+  - 全 5 丸めモード（`RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`）、`.S` NaN-boxing 検査、正規 qNaN（`0x7FC00000` / `0x7FF8000000000000`）、`Inf*0+qNaN` の `NV` 設定、非正規化数入出力、および `fflags`（`NV/OF/UF/NX`）の `fcsr` 累積に対応。
+- **Square Root (`fsqrt.s`, `fsqrt.d`)**:
+  - 1-bit/cycle 回復型開平 FSM（`.S`: 32 サイクル、`.D`: 61 サイクル、追加 DSP ゼロ）。全 5 丸めモード、`sqrt(-0.0) = -0.0`、`sqrt(負値) = qNaN (NV)`、`sqrt(+Inf) = +Inf`、非正規化数入力、および `fflags`（`NV/NX`）に対応。
+- **特権・状態連動**: `mstatus.FS == 2'b00` では全 FMA/`fsqrt` 命令が Illegal Instruction（cause 2）トラップし、正常コミット時は `mstatus.FS = 2'b11`（Dirty, `SD=1`）と `fcsr.fflags` を更新します（直後の 0-NOP `csrr mstatus/fflags` に対しても WB コミット同期待ちにより最新値を保証）。
+
 

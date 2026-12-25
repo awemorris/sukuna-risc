@@ -13,10 +13,11 @@
 //                (64-bit comparisons split into 32-bit halves across 2 stages)
 //     * 3-cycle: FCVT.W/WU/L/LU.S/D, FCVT.S/D.W/WU/L/LU
 //                (64-bit 2's complement negations split into 32-bit halves)
-//     * 4-cycle: FADD.S/D, FSUB.S/D
-//                (56-bit mantissa add/sub split into 28-bit halves across stages)
-//     * (MUL_LAT+1)-cycle: FMUL.S/D using configurable-latency am_mul
-//     * Multi-cycle: FDIV.S/D (26 cycles SP / 55 cycles DP iterative restoring)
+//     * 5-cycle: FADD.S/D, FSUB.S/D
+//                (56-bit mantissa add/sub split into 28-bit halves + registered norm/pack)
+//     * (MUL_LAT+1)-cycle: FMUL.S/D using configurable-latency am_mul (full 106b product)
+//     * (MUL_LAT+14)-cycle: FMADD/FMSUB/FNMSUB/FNMADD.S/D (IEEE-754 single-rounding, all 5 RMs)
+//     * Multi-cycle: FDIV.S/D (26/55 cycles), FSQRT.S/D (32/61 cycles restoring, all 5 RMs)
 // ============================================================================
 
 `include "sukuna_defines.vh"
@@ -36,6 +37,7 @@ module sukuna_fp_unit #(
   input  wire [4:0]      rd_i,
   input  wire [XLEN-1:0] fpr_src1_i,
   input  wire [XLEN-1:0] fpr_src2_i,
+  input  wire [XLEN-1:0] fpr_src3_i,
   input  wire [XLEN-1:0] gpr_src1_i,
 
   output wire            busy_o,
@@ -43,7 +45,8 @@ module sukuna_fp_unit #(
   output reg  [4:0]      rd_o,         /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [XLEN-1:0] fp_result_o,  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg             writes_fpr_o, /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  output reg             writes_gpr_o  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg             writes_gpr_o, /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg  [4:0]      fp_fflags_o   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 );
 
   // --------------------------------------------------------------------------
@@ -72,6 +75,8 @@ module sukuna_fp_unit #(
 
   wire is_fmul       = (op5 == 5'b00010);
   wire is_fdiv       = (op5 == 5'b00011);
+  wire is_fsqrt      = (op5 == 5'b01011);
+  wire is_fma        = (op5[4:2] == 3'b100); // 10000:FMADD, 10001:FMSUB, 10010:FNMSUB, 10011:FNMADD
 
   wire is_multicyc_op = !is_1cyc_op;
 
@@ -86,7 +91,7 @@ module sukuna_fp_unit #(
 
   reg       state_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [5:0] cnt_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  reg [2:0] step_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [5:0] step_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   reg [4:0] op5_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg       is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -95,24 +100,28 @@ module sukuna_fp_unit #(
   reg       wfpr_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg       wgpr_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
-  wire [5:0] mul_Wait_cycles = MUL_LAT[5:0]; // Total FMUL cycles = MUL_LAT + 1
+  localparam [5:0] FMA_ADD_STEP = (MUL_LAT >= 4) ? (6'd4 + MUL_LAT[5:0]) : 6'd8;
+  wire [5:0] mul_wait_cycles    = MUL_LAT[5:0];          // Total FMUL cycles = MUL_LAT + 1
+  wire [5:0] fma_wait_cycles    = FMA_ADD_STEP + 6'd9;   // 18 when MUL_LAT=5 (19 total cycles)
 
   wire [5:0] init_cnt = is_2cyc_op   ? 6'd1 :
                         is_3cyc_op   ? 6'd2 :
-                        is_addsub_op ? 6'd3 :
-                        is_fmul      ? mul_Wait_cycles :
+                        is_addsub_op ? 6'd4 :
+                        is_fmul      ? mul_wait_cycles :
+                        is_fma       ? fma_wait_cycles :
+                        is_fsqrt     ? (is_sp ? 6'd31 : 6'd60) :
                         (is_sp ? 6'd25 : 6'd54);
 
   assign busy_o = (state_q == S_IDLE) ? (valid_i && is_multicyc_op) : (cnt_q != 6'd1);
 
-  wire start_multicyc = (state_q == S_IDLE) && valid_i && is_multicyc_op && !stall_i;
+  wire start_multicyc  = (state_q == S_IDLE) && valid_i && is_multicyc_op && !stall_i;
   wire finish_multicyc = (state_q == S_BUSY) && (cnt_q == 6'd1) && !stall_i;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       state_q <= S_IDLE;
       cnt_q   <= 6'd0;
-      step_q  <= 3'd0;
+      step_q  <= 6'd0;
       op5_q   <= 5'd0;
       is_sp_q <= 1'b0;
       rm_q    <= 3'd0;
@@ -122,13 +131,13 @@ module sukuna_fp_unit #(
     end else if (flush_i) begin
       state_q <= S_IDLE;
       cnt_q   <= 6'd0;
-      step_q  <= 3'd0;
+      step_q  <= 6'd0;
     end else if (!stall_i) begin
       if (state_q == S_IDLE) begin
         if (valid_i && is_multicyc_op) begin
           state_q <= S_BUSY;
           cnt_q   <= init_cnt;
-          step_q  <= 3'd1;
+          step_q  <= 6'd1;
           op5_q   <= op5;
           is_sp_q <= is_sp;
           rm_q    <= funct3_i;
@@ -140,10 +149,10 @@ module sukuna_fp_unit #(
         if (cnt_q == 6'd1) begin
           state_q <= S_IDLE;
           cnt_q   <= 6'd0;
-          step_q  <= 3'd0;
+          step_q  <= 6'd0;
         end else begin
           cnt_q  <= cnt_q - 6'd1;
-          step_q <= (step_q == 3'd7) ? 3'd7 : (step_q + 3'd1);
+          step_q <= (step_q == 6'd63) ? 6'd63 : (step_q + 6'd1);
         end
       end
     end
@@ -416,7 +425,7 @@ module sukuna_fp_unit #(
         f2i_s1_too_large_q <= is_sp ? (exp_s_diff >= 8'd63) : (exp_d_diff >= 11'd63);
         f2i_s1_sign_q      <= sign_a;
         f2i_s1_rs2_q       <= rs2_field_i[1:0];
-      end else if (step_q == 3'd1 && op5_q == 5'b11000) begin
+      end else if (step_q == 6'd1 && op5_q == 5'b11000) begin
         f2i_s2_pos_lo_q  <= f2i_s1_raw_q[31:0];
         f2i_s2_pos_hi_q  <= f2i_s1_raw_q[63:32];
         f2i_s2_neg_lo_q  <= ~f2i_s1_raw_q[31:0] + 32'd1;
@@ -450,43 +459,29 @@ module sukuna_fp_unit #(
   reg [4:0]  i2f_s2_clz_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg        i2f_s2_hi_nz_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
+  // Balanced byte-then-nibble CLZ32 (4 LUT levels max vs 9+ for linear cascade)
   function [4:0] clz32;
     input [31:0] v;
-    reg [4:0] c;
+    reg       nz3, nz2, nz1;
+    reg [6:0] b;
+    reg [1:0] hi;
+    reg       hi4;
+    reg [2:0] nib;
+    reg       hi2;
+    reg       lo1;
     begin
-      if      (v[31]) c = 5'd0;
-      else if (v[30]) c = 5'd1;
-      else if (v[29]) c = 5'd2;
-      else if (v[28]) c = 5'd3;
-      else if (v[27]) c = 5'd4;
-      else if (v[26]) c = 5'd5;
-      else if (v[25]) c = 5'd6;
-      else if (v[24]) c = 5'd7;
-      else if (v[23]) c = 5'd8;
-      else if (v[22]) c = 5'd9;
-      else if (v[21]) c = 5'd10;
-      else if (v[20]) c = 5'd11;
-      else if (v[19]) c = 5'd12;
-      else if (v[18]) c = 5'd13;
-      else if (v[17]) c = 5'd14;
-      else if (v[16]) c = 5'd15;
-      else if (v[15]) c = 5'd16;
-      else if (v[14]) c = 5'd17;
-      else if (v[13]) c = 5'd18;
-      else if (v[12]) c = 5'd19;
-      else if (v[11]) c = 5'd20;
-      else if (v[10]) c = 5'd21;
-      else if (v[9])  c = 5'd22;
-      else if (v[8])  c = 5'd23;
-      else if (v[7])  c = 5'd24;
-      else if (v[6])  c = 5'd25;
-      else if (v[5])  c = 5'd26;
-      else if (v[4])  c = 5'd27;
-      else if (v[3])  c = 5'd28;
-      else if (v[2])  c = 5'd29;
-      else if (v[1])  c = 5'd30;
-      else            c = 5'd31;
-      clz32 = c;
+      nz3 = |v[31:24];
+      nz2 = |v[23:16];
+      nz1 = |v[15:8];
+      if      (nz3) begin hi = 2'd0; b = v[31:25]; end
+      else if (nz2) begin hi = 2'd1; b = v[23:17]; end
+      else if (nz1) begin hi = 2'd2; b = v[15:9];  end
+      else          begin hi = 2'd3; b = v[7:1];   end
+      hi4 = (b[6:3] == 4'd0);
+      nib = hi4 ? b[2:0] : b[6:4];
+      hi2 = (nib[2:1] == 2'd0);
+      lo1 = hi2 ? !nib[0] : !nib[2];
+      clz32 = {hi, hi4, hi2, lo1};
     end
   endfunction
 
@@ -520,7 +515,7 @@ module sukuna_fp_unit #(
                              ((gpr_src1_i[63:32] == 32'd0) && (gpr_src1_i[31:0] == 32'd0));
         i2f_s1_word_q     <= is_word_int;
       end
-      if (state_q == S_BUSY && step_q == 3'd1 && op5_q == 5'b11010) begin
+      if (state_q == S_BUSY && step_q == 6'd1 && op5_q == 5'b11010) begin
         i2f_s2_val64_q <= i2f_s2_val64;
         i2f_s2_clz_q   <= i2f_s2_clz;
         i2f_s2_hi_nz_q <= i2f_s2_hi_nz;
@@ -595,6 +590,33 @@ module sukuna_fp_unit #(
   reg [56:0] add_s3_mant_sum_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [5:0]  add_s3_lzc_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg        add_s3_sum_zero_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [63:0] add_s4_res_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  // Stage 4: Normalization shift & packing (registered into add_s4_res_q -> cuts 8 LUTs to 2 LUTs!)
+  wire [52:0] add_s4_norm_mant = add_s3_mant_sum_q[55:3] << add_s3_lzc_q;
+  wire [10:0] add_s4_norm_exp  = (add_s1_large_exp_q > {5'd0, add_s3_lzc_q}) ?
+                                 (add_s1_large_exp_q - {5'd0, add_s3_lzc_q}) : 11'd0;
+  wire [10:0] add_s4_ovf_exp   = add_s1_large_exp_q + 11'd1;
+
+  reg [63:0] res_addsub_comb;
+  always @(*) begin
+    if (add_s1_a_zero_q && add_s1_b_zero_q) begin
+      res_addsub_comb = is_sp_q ? {32'hFFFFFFFF, 32'd0} : 64'd0;
+    end else if (add_s1_a_zero_q) begin
+      res_addsub_comb = is_sp_q ? {32'hFFFFFFFF, add_s1_is_sub_q ? ~add_s1_op_b_q[31] : add_s1_op_b_q[31], add_s1_op_b_q[30:0]} :
+                                  {add_s1_is_sub_q ? ~add_s1_op_b_q[63] : add_s1_op_b_q[63], add_s1_op_b_q[62:0]};
+    end else if (add_s1_b_zero_q) begin
+      res_addsub_comb = is_sp_q ? {32'hFFFFFFFF, add_s1_op_a_q[31:0]} : add_s1_op_a_q;
+    end else if (add_s3_sum_zero_q) begin
+      res_addsub_comb = is_sp_q ? {32'hFFFFFFFF, 32'd0} : 64'd0;
+    end else if (add_s3_mant_sum_q[56]) begin
+      res_addsub_comb = is_sp_q ? {32'hFFFFFFFF, add_s1_res_sign_q, add_s4_ovf_exp[7:0], add_s3_mant_sum_q[55:33]} :
+                                  {add_s1_res_sign_q, add_s4_ovf_exp, add_s3_mant_sum_q[55:4]};
+    end else begin
+      res_addsub_comb = is_sp_q ? {32'hFFFFFFFF, add_s1_res_sign_q, add_s4_norm_exp[7:0], add_s4_norm_mant[51:29]} :
+                                  {add_s1_res_sign_q, add_s4_norm_exp, add_s4_norm_mant[51:0]};
+    end
+  end
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -616,6 +638,7 @@ module sukuna_fp_unit #(
       add_s3_mant_sum_q   <= 57'd0;
       add_s3_lzc_q        <= 6'd0;
       add_s3_sum_zero_q   <= 1'b0;
+      add_s4_res_q        <= 64'd0;
     end else if (!stall_i) begin
       if (state_q == S_IDLE) begin
         add_s1_large_exp_q  <= add_large_exp;
@@ -630,56 +653,40 @@ module sukuna_fp_unit #(
         add_s1_op_a_q       <= op_a_dp;
         add_s1_op_b_q       <= op_b_dp;
       end else if (op5_q == 5'b00000 || op5_q == 5'b00001) begin
-        if (step_q == 3'd1) begin
+        if (step_q == 6'd1) begin
           add_s2_sum_lo_q   <= add_s2_sum_lo[27:0];
           add_s2_carry_lo_q <= add_s2_sum_lo[28];
           add_s2_large_hi_q <= add_s2_large_ext[55:28];
           add_s2_small_hi_q <= add_s2_small_hi_op;
-        end else if (step_q == 3'd2) begin
+        end else if (step_q == 6'd2) begin
           add_s3_mant_sum_q <= add_s3_mant_sum;
           add_s3_lzc_q      <= add_s3_lzc;
           add_s3_sum_zero_q <= (!add_s3_hi_nz) && (add_s3_mant_sum[23:3] == 21'd0) && (!add_s3_mant_sum[56]);
+        end else if (step_q == 6'd3) begin
+          add_s4_res_q      <= res_addsub_comb;
         end
       end
     end
   end
 
-  // Stage 4: Normalization shift & packing
-  wire [52:0] add_s4_norm_mant = add_s3_mant_sum_q[55:3] << add_s3_lzc_q;
-  wire [10:0] add_s4_norm_exp  = (add_s1_large_exp_q > {5'd0, add_s3_lzc_q}) ?
-                                 (add_s1_large_exp_q - {5'd0, add_s3_lzc_q}) : 11'd0;
-  wire [10:0] add_s4_ovf_exp   = add_s1_large_exp_q + 11'd1;
-
-  reg [63:0] res_addsub;
-  always @(*) begin
-    if (add_s1_a_zero_q && add_s1_b_zero_q) begin
-      res_addsub = is_sp_q ? {32'hFFFFFFFF, 32'd0} : 64'd0;
-    end else if (add_s1_a_zero_q) begin
-      res_addsub = is_sp_q ? {32'hFFFFFFFF, add_s1_is_sub_q ? ~add_s1_op_b_q[31] : add_s1_op_b_q[31], add_s1_op_b_q[30:0]} :
-                             {add_s1_is_sub_q ? ~add_s1_op_b_q[63] : add_s1_op_b_q[63], add_s1_op_b_q[62:0]};
-    end else if (add_s1_b_zero_q) begin
-      res_addsub = is_sp_q ? {32'hFFFFFFFF, add_s1_op_a_q[31:0]} : add_s1_op_a_q;
-    end else if (add_s3_sum_zero_q) begin
-      res_addsub = is_sp_q ? {32'hFFFFFFFF, 32'd0} : 64'd0;
-    end else if (add_s3_mant_sum_q[56]) begin
-      res_addsub = is_sp_q ? {32'hFFFFFFFF, add_s1_res_sign_q, add_s4_ovf_exp[7:0], add_s3_mant_sum_q[55:33]} :
-                             {add_s1_res_sign_q, add_s4_ovf_exp, add_s3_mant_sum_q[55:4]};
-    end else begin
-      res_addsub = is_sp_q ? {32'hFFFFFFFF, add_s1_res_sign_q, add_s4_norm_exp[7:0], add_s4_norm_mant[51:29]} :
-                             {add_s1_res_sign_q, add_s4_norm_exp, add_s4_norm_mant[51:0]};
-    end
-  end
+  wire [63:0] res_addsub = add_s4_res_q;
 
   // ==========================================================================
-  // 5. Configurable-Latency Multiplication: FMUL.S/D (4x 27x27 DSP tiles @ 400 MHz)
+  // 5. Configurable-Latency Multiplication: FMUL.S/D & Shared FMA Product
+  //    (4x 27x27 DSP tiles @ 400 MHz, full exact 106-bit product preserved!)
   // ==========================================================================
+  reg  [52:0]  fma_ma_q;
+  reg  [52:0]  fma_mb_q;
+  wire [52:0]  mul_a_in = (state_q == S_IDLE) ? mant_a_u : fma_ma_q;
+  wire [52:0]  mul_b_in = (state_q == S_IDLE) ? mant_b_u : fma_mb_q;
+
   wire [105:0] mul_mant_prod;
   generate
     if (MUL_LAT >= 5) begin : gen_fp_mul_split5
-      wire [25:0] fp_a_lo = mant_a_u[25:0];
-      wire [26:0] fp_a_hi = mant_a_u[52:26];
-      wire [25:0] fp_b_lo = mant_b_u[25:0];
-      wire [26:0] fp_b_hi = mant_b_u[52:26];
+      wire [25:0] fp_a_lo = mul_a_in[25:0];
+      wire [26:0] fp_a_hi = mul_a_in[52:26];
+      wire [25:0] fp_b_lo = mul_b_in[25:0];
+      wire [26:0] fp_b_hi = mul_b_in[52:26];
 
       wire [51:0] fp_p_ll;
       wire [52:0] fp_p_lh, fp_p_hl;
@@ -700,25 +707,24 @@ module sukuna_fp_unit #(
 
       reg [53:0]  fp_mul_mid_q;
       reg [105:0] fp_mul_hilo_q;
-      reg [53:0]  fp_mul_top54_q;
+      reg [105:0] fp_mul_prod106_q;
 
       wire [79:0] fp_mul_hi80 = fp_mul_hilo_q[105:26] + {26'd0, fp_mul_mid_q};
 
       always @(posedge clk_i) begin
         if (!stall_i) begin
-          fp_mul_mid_q   <= {1'b0, fp_p_lh} + {1'b0, fp_p_hl};
-          fp_mul_hilo_q  <= {fp_p_hh, fp_p_ll};
-          fp_mul_top54_q <= fp_mul_hi80[79:26];
+          fp_mul_mid_q     <= {1'b0, fp_p_lh} + {1'b0, fp_p_hl};
+          fp_mul_hilo_q    <= {fp_p_hh, fp_p_ll};
+          fp_mul_prod106_q <= {fp_mul_hi80, fp_mul_hilo_q[25:0]};
         end
       end
 
-      assign mul_mant_prod = {fp_mul_top54_q, 52'd0};
-      wire _unused_fmul5 = &{1'b0, fp_mul_hi80[25:0], fp_mul_hilo_q[25:0], 1'b0};
+      assign mul_mant_prod = fp_mul_prod106_q;
     end else if (MUL_LAT >= 4) begin : gen_fp_mul_split
-      wire [25:0] fp_a_lo = mant_a_u[25:0];
-      wire [26:0] fp_a_hi = mant_a_u[52:26];
-      wire [25:0] fp_b_lo = mant_b_u[25:0];
-      wire [26:0] fp_b_hi = mant_b_u[52:26];
+      wire [25:0] fp_a_lo = mul_a_in[25:0];
+      wire [26:0] fp_a_hi = mul_a_in[52:26];
+      wire [25:0] fp_b_lo = mul_b_in[25:0];
+      wire [26:0] fp_b_hi = mul_b_in[52:26];
 
       wire [51:0] fp_p_ll;
       wire [52:0] fp_p_lh, fp_p_hl;
@@ -758,8 +764,8 @@ module sukuna_fp_unit #(
       ) u_fp_mul (
         .clk(clk_i),
         .en (!stall_i),
-        .a  (mant_a_u),
-        .b  (mant_b_u),
+        .a  (mul_a_in),
+        .b  (mul_b_in),
         .p  (mul_mant_prod)
       );
     end
@@ -866,15 +872,666 @@ module sukuna_fp_unit #(
   end
 
   // ==========================================================================
-  // 7. Final Output Multiplexer & Pipeline Register
+  // 7. IEEE-754 Single-Rounding FMA (FMADD/FMSUB/FNMSUB/FNMADD .S/.D)
+  //    & Restoring Square Root (FSQRT .S/.D) with exact 5-RM rounding & fflags
+  // ==========================================================================
+  // Input NaN-boxing for .S (unboxed upper 32 bits != 0xFFFFFFFF -> canonical qNaN 0x7FC00000)
+  wire [31:0] box_a_sp = (&fpr_src1_i[63:32]) ? fpr_src1_i[31:0] : 32'h7FC0_0000;
+  wire [31:0] box_b_sp = (&fpr_src2_i[63:32]) ? fpr_src2_i[31:0] : 32'h7FC0_0000;
+  wire [31:0] box_c_sp = (&fpr_src3_i[63:32]) ? fpr_src3_i[31:0] : 32'h7FC0_0000;
+
+  wire        ua_sign = is_sp ? box_a_sp[31] : fpr_src1_i[63];
+  wire        ub_sign = is_sp ? box_b_sp[31] : fpr_src2_i[63];
+  wire        uc_sign = is_sp ? box_c_sp[31] : fpr_src3_i[63];
+
+  wire [10:0] ua_rexp = is_sp ? {3'b000, box_a_sp[30:23]} : fpr_src1_i[62:52];
+  wire [10:0] ub_rexp = is_sp ? {3'b000, box_b_sp[30:23]} : fpr_src2_i[62:52];
+  wire [10:0] uc_rexp = is_sp ? {3'b000, box_c_sp[30:23]} : fpr_src3_i[62:52];
+
+  wire [51:0] ua_frac = is_sp ? {box_a_sp[22:0], 29'd0} : fpr_src1_i[51:0];
+  wire [51:0] ub_frac = is_sp ? {box_b_sp[22:0], 29'd0} : fpr_src2_i[51:0];
+  wire [51:0] uc_frac = is_sp ? {box_c_sp[22:0], 29'd0} : fpr_src3_i[51:0];
+
+  wire ua_exp_all1 = is_sp ? (&box_a_sp[30:23]) : (&fpr_src1_i[62:52]);
+  wire ub_exp_all1 = is_sp ? (&box_b_sp[30:23]) : (&fpr_src2_i[62:52]);
+  wire uc_exp_all1 = is_sp ? (&box_c_sp[30:23]) : (&fpr_src3_i[62:52]);
+
+  wire ua_exp_zero = (ua_rexp == 11'd0);
+  wire ub_exp_zero = (ub_rexp == 11'd0);
+  wire uc_exp_zero = (uc_rexp == 11'd0);
+
+  wire ua_frac_nz  = (ua_frac != 52'd0);
+  wire ub_frac_nz  = (ub_frac != 52'd0);
+  wire uc_frac_nz  = (uc_frac != 52'd0);
+
+  wire ua_zero     = ua_exp_zero && !ua_frac_nz;
+  wire ub_zero     = ub_exp_zero && !ub_frac_nz;
+  wire uc_zero     = uc_exp_zero && !uc_frac_nz;
+  wire ua_inf      = ua_exp_all1 && !ua_frac_nz;
+  wire ub_inf      = ub_exp_all1 && !ub_frac_nz;
+  wire uc_inf      = uc_exp_all1 && !uc_frac_nz;
+  wire ua_nan      = ua_exp_all1 &&  ua_frac_nz;
+  wire ub_nan      = ub_exp_all1 &&  ub_frac_nz;
+  wire uc_nan      = uc_exp_all1 &&  uc_frac_nz;
+  wire ua_snan     = ua_nan && !ua_frac[51];
+  wire ub_snan     = ub_nan && !ub_frac[51];
+  wire uc_snan     = uc_nan && !uc_frac[51];
+
+  wire signed [12:0] u_bias = is_sp ? 13'sd127 : 13'sd1023;
+  wire signed [12:0] u_emin = is_sp ? -13'sd126 : -13'sd1022;
+  wire signed [12:0] ua_exp = ua_exp_zero ? u_emin : ($signed({2'b00, ua_rexp}) - u_bias);
+  wire signed [12:0] ub_exp = ub_exp_zero ? u_emin : ($signed({2'b00, ub_rexp}) - u_bias);
+  wire signed [12:0] uc_exp = uc_exp_zero ? u_emin : ($signed({2'b00, uc_rexp}) - u_bias);
+
+  // Shared FMA / FSQRT Unpacked Operand Registers (fma_ma_q & fma_mb_q declared above for am_mul sharing)
+  reg [52:0]         fma_mc_q;
+  reg signed [12:0]  fma_ea_q, fma_eb_q, fma_ec_q;
+  reg                fma_sa_q, fma_sb_q, fma_sc_q;
+  reg [62:0]         fma_raw_c_q;
+  reg                fma_az_q, fma_bz_q, fma_cz_q;
+  reg                fma_ainf_q, fma_binf_q, fma_cinf_q;
+  reg                fma_anan_q, fma_bnan_q, fma_cnan_q;
+  reg                fma_asnan_q, fma_bsnan_q, fma_csnan_q;
+
+  // Pipelined 2-Stage Shared 53-bit Subnormal Normalizer (Stage A: CLZ, Stage B: Shift+Exp)
+  // Breaks step_q -> mux -> CLZ -> shift/sub/add 14-level path down to <= 5 LUT levels!
+  reg [5:0]  norm53_lz_q;
+  reg [52:0] norm53_val_q;
+
+  wire [52:0] norm53_in      = (step_q[1:0] == 2'd1) ? fma_ma_q :
+                               (step_q[1:0] == 2'd2) ? fma_mb_q : fma_mc_q;
+  wire [31:0] norm53_hi32    = norm53_in[52:21];
+  wire [31:0] norm53_lo32    = {norm53_in[20:0], 11'd0};
+  wire        norm53_hinz    = (norm53_hi32 != 32'd0);
+  wire [4:0]  norm53_c32     = clz32(norm53_hinz ? norm53_hi32 : norm53_lo32);
+  wire [5:0]  norm53_lz_c    = norm53_hinz ? {1'b0, norm53_c32} : {1'b1, norm53_c32};
+  wire [52:0] norm53_shifted = norm53_val_q << norm53_lz_q;
+
+  // Shared IEEE-754 5-mode Rounding Decision Helper
+  function [0:0] fp_round_inc;
+    input [2:0] rm;
+    input       sgn;
+    input       lsb;
+    input       g;
+    input       st;
+    begin
+      case (rm)
+        3'b000:  fp_round_inc = g && (st || lsb);        // RNE
+        3'b001:  fp_round_inc = 1'b0;                    // RTZ
+        3'b010:  fp_round_inc = sgn && (g || st);        // RDN (-Inf)
+        3'b011:  fp_round_inc = !sgn && (g || st);       // RUP (+Inf)
+        3'b100:  fp_round_inc = g;                       // RMM
+        default: fp_round_inc = g && (st || lsb);
+      endcase
+    end
+  endfunction
+
+  // --------------------------------------------------------------------------
+  // 7a. FMA Pipeline Datapath & Registers (Single Shared 82-bit Adder & Shared Rounder)
+  // --------------------------------------------------------------------------
+  reg signed [12:0]  fma_p_exp_q;
+  reg                fma_p_sign_q, fma_c_sign_q, fma_eff_sub_q;
+  reg                fma_d_le0_q, fma_d_ge161_q;
+  reg [7:0]          fma_sh_amt_q;
+  reg signed [12:0]  fma_base_exp_q;
+  reg                fma_spec_hit_q; // Shared by FMA & FSQRT
+  reg [63:0]         fma_spec_res_q; // Shared by FMA & FSQRT
+  reg                fma_spec_nv_q;  // Shared by FMA & FSQRT
+
+  reg [67:0]         fma_c_fine68_q;
+  reg [162:0]        fma_c_aligned_q;
+  reg                fma_c_sticky_q;
+
+  // Single 164-bit accumulator (reused across add_lo / add_hi / neg_lo / neg_hi)
+  reg [81:0]         fma_acc_lo_q;
+  reg [81:0]         fma_acc_hi_q;
+  reg                fma_acc_c_q;
+  reg                fma_need_neg_q;
+  reg                fma_res_sign_q;
+
+  reg [84:0]         fma_top85_q;
+  reg                fma_coarse_st_q;
+  reg [7:0]          fma_lzc_q;
+  reg                fma_sum_zero_q;
+
+  reg [52:0]         fma_sig53_q;
+  reg                fma_unb_g_q;
+  reg                fma_unb_st_q;
+  reg signed [12:0]  fma_norm_exp_q;
+  reg                fma_is_sub_out_q;
+  reg [5:0]          fma_sub_sh_q;
+
+  reg [52:0]         fma_sig_raw_q;
+  reg signed [12:0]  fma_biased_exp_q;
+  reg                fma_round_up_q;
+  reg                fma_inexact_q;
+  reg                fma_not_tiny_q;
+  reg                fma_sub1_q;
+
+  // Shared 2-Stage Final Incrementer & Result/Flags Registers (FMA + FSQRT)
+  reg [53:0]         rnd_sig_inc_q;
+  reg signed [12:0]  rnd_bexp_p1_q;
+  reg                sqrt_inexact_q;
+  reg [63:0]         fma_res_q;
+  reg [4:0]          fma_fflags_q;
+
+  // Step 5 combinational: exponent diff & special cases
+  wire        fma_p_sign_c   = (fma_sa_q ^ fma_sb_q) ^ op5_q[1];
+  wire        fma_c_sign_c   = fma_sc_q ^ op5_q[0];
+  wire        fma_eff_sub_c  = fma_cz_q ? 1'b0 : (fma_p_sign_c ^ fma_c_sign_c);
+  wire signed [12:0] fma_d_c = (fma_p_exp_q + 13'sd56) - fma_ec_q;
+  wire        fma_d_le0_c    = !fma_cz_q && (fma_d_c <= 13'sd0);
+  wire        fma_d_ge161_c  = !fma_cz_q && (fma_d_c >= 13'sd161);
+  wire [7:0]  fma_sh_amt_c   = (fma_cz_q || fma_d_le0_c) ? 8'd0 :
+                               fma_d_ge161_c             ? 8'd161 : fma_d_c[7:0];
+  wire signed [12:0] fma_bexp_c = fma_d_le0_c ? fma_ec_q : (fma_p_exp_q + 13'sd56);
+
+  wire fma_inf_mul_zero = (fma_ainf_q && fma_bz_q) || (fma_binf_q && fma_az_q);
+  wire fma_any_snan     = fma_asnan_q || fma_bsnan_q || fma_csnan_q;
+  wire fma_any_nan      = fma_anan_q  || fma_bnan_q  || fma_cnan_q;
+  wire fma_prod_inf     = !fma_any_nan && (fma_ainf_q || fma_binf_q) && !fma_az_q && !fma_bz_q;
+  wire fma_inf_sub_inf  = !fma_any_nan && fma_prod_inf && fma_cinf_q && (fma_p_sign_c != fma_c_sign_c);
+  wire [63:0] fma_qnan_val = is_sp_q ? 64'hFFFF_FFFF_7FC0_0000 : 64'h7FF8_0000_0000_0000;
+
+  reg        fma_spec_hit_c;
+  reg [63:0] fma_spec_res_c;
+  reg        fma_spec_nv_c;
+  always @(*) begin
+    fma_spec_hit_c = 1'b0;
+    fma_spec_res_c = fma_qnan_val;
+    fma_spec_nv_c  = 1'b0;
+    if (fma_any_nan || fma_inf_mul_zero || fma_inf_sub_inf) begin
+      fma_spec_hit_c = 1'b1;
+      fma_spec_res_c = fma_qnan_val;
+      fma_spec_nv_c  = fma_any_snan || fma_inf_mul_zero || fma_inf_sub_inf;
+    end else if (fma_prod_inf) begin
+      fma_spec_hit_c = 1'b1;
+      fma_spec_res_c = is_sp_q ? {32'hFFFFFFFF, fma_p_sign_c, 8'hFF, 23'd0} :
+                                 {fma_p_sign_c, 11'h7FF, 52'd0};
+    end else if (fma_cinf_q) begin
+      fma_spec_hit_c = 1'b1;
+      fma_spec_res_c = is_sp_q ? {32'hFFFFFFFF, fma_c_sign_c, 8'hFF, 23'd0} :
+                                 {fma_c_sign_c, 11'h7FF, 52'd0};
+    end else if (fma_az_q || fma_bz_q) begin
+      fma_spec_hit_c = 1'b1;
+      if (fma_cz_q) begin
+        if (fma_p_sign_c == fma_c_sign_c)
+          fma_spec_res_c = is_sp_q ? {32'hFFFFFFFF, fma_p_sign_c, 31'd0} : {fma_p_sign_c, 63'd0};
+        else
+          fma_spec_res_c = is_sp_q ? {32'hFFFFFFFF, (rm_q == 3'b010), 31'd0} : {(rm_q == 3'b010), 63'd0};
+      end else begin
+        fma_spec_res_c = is_sp_q ? {32'hFFFFFFFF, fma_c_sign_c, fma_raw_c_q[30:0]} :
+                                   {fma_c_sign_c, fma_raw_c_q[62:0]};
+      end
+    end
+  end
+
+  // Step 6 combinational: fine 0..15 right-shift of C mantissa
+  wire [67:0] fma_c_fine68_c = {fma_mc_q, 15'd0} >> fma_sh_amt_q[3:0];
+
+  // Step 7 combinational: coarse 16-bit word placement of C into 163-bit accumulator frame
+  reg [162:0] fma_c_aligned_c;
+  reg         fma_c_sticky_c;
+  always @(*) begin
+    if (fma_cz_q) begin
+      fma_c_aligned_c = 163'd0;
+      fma_c_sticky_c  = 1'b0;
+    end else if (fma_d_ge161_q) begin
+      fma_c_aligned_c = 163'd0;
+      fma_c_sticky_c  = 1'b1;
+    end else begin
+      case (fma_sh_amt_q[7:4])
+        4'd0:  begin fma_c_aligned_c = {2'd0,   fma_c_fine68_q, 93'd0};        fma_c_sticky_c = 1'b0; end
+        4'd1:  begin fma_c_aligned_c = {18'd0,  fma_c_fine68_q, 77'd0};        fma_c_sticky_c = 1'b0; end
+        4'd2:  begin fma_c_aligned_c = {34'd0,  fma_c_fine68_q, 61'd0};        fma_c_sticky_c = 1'b0; end
+        4'd3:  begin fma_c_aligned_c = {50'd0,  fma_c_fine68_q, 45'd0};        fma_c_sticky_c = 1'b0; end
+        4'd4:  begin fma_c_aligned_c = {66'd0,  fma_c_fine68_q, 29'd0};        fma_c_sticky_c = 1'b0; end
+        4'd5:  begin fma_c_aligned_c = {82'd0,  fma_c_fine68_q, 13'd0};        fma_c_sticky_c = 1'b0; end
+        4'd6:  begin fma_c_aligned_c = {98'd0,  fma_c_fine68_q[67:3]};         fma_c_sticky_c = |fma_c_fine68_q[2:0];  end
+        4'd7:  begin fma_c_aligned_c = {114'd0, fma_c_fine68_q[67:19]};        fma_c_sticky_c = |fma_c_fine68_q[18:0]; end
+        4'd8:  begin fma_c_aligned_c = {130'd0, fma_c_fine68_q[67:35]};        fma_c_sticky_c = |fma_c_fine68_q[34:0]; end
+        4'd9:  begin fma_c_aligned_c = {146'd0, fma_c_fine68_q[67:51]};        fma_c_sticky_c = |fma_c_fine68_q[50:0]; end
+        default: begin fma_c_aligned_c = {162'd0, fma_c_fine68_q[67]};         fma_c_sticky_c = |fma_c_fine68_q[66:0]; end
+      endcase
+    end
+  end
+
+  // Steps FMA_ADD_STEP..+3: Single Shared 82-bit Adder (replaces 4 separate 82b adders!)
+  wire [163:0] fma_c_ext    = {fma_c_aligned_q, fma_c_sticky_q};
+  wire [163:0] fma_p_ext    = fma_d_le0_q ? 164'd1 : {57'd0, mul_mant_prod, 1'b0};
+  wire [81:0]  fma_p_lo_op  = fma_eff_sub_q ? ~fma_p_ext[81:0]   : fma_p_ext[81:0];
+  wire [81:0]  fma_p_hi_op  = fma_eff_sub_q ? ~fma_p_ext[163:82] : fma_p_ext[163:82];
+  wire         fma_st_addlo = (step_q == FMA_ADD_STEP);
+  wire         fma_st_addhi = (step_q == (FMA_ADD_STEP + 6'd1));
+  wire         fma_st_neglo = (step_q == (FMA_ADD_STEP + 6'd2));
+  wire [81:0]  fma_add82_a  = fma_st_addlo ? fma_c_ext[81:0]   :
+                              fma_st_addhi ? fma_c_ext[163:82] :
+                              fma_st_neglo ? ~fma_acc_lo_q     : ~fma_acc_hi_q;
+  wire [81:0]  fma_add82_b  = fma_st_addlo ? fma_p_lo_op :
+                              fma_st_addhi ? fma_p_hi_op : 82'd0;
+  wire         fma_add82_ci = fma_st_addlo ? fma_eff_sub_q :
+                              fma_st_neglo ? 1'b1          : fma_acc_c_q;
+  wire [82:0]  fma_add82_s  = {1'b0, fma_add82_a} + {1'b0, fma_add82_b} + {82'd0, fma_add82_ci};
+  wire         fma_neg_now  = fma_eff_sub_q && !fma_acc_c_q;
+
+  // Step FMA_ADD_STEP+4 combinational: Coarse 32-bit chunk select + 1x clz32 + top85 on mag[161:0]
+  wire [161:0] fma_mag162 = {fma_acc_hi_q[79:0], fma_acc_lo_q};
+  wire fma_nz4 = |fma_mag162[161:130];
+  wire fma_nz3 = |fma_mag162[129:98];
+  wire fma_nz2 = |fma_mag162[97:66];
+  wire fma_nz1 = |fma_mag162[65:34];
+  wire fma_nz0 = |fma_mag162[33:2];
+  wire fma_nzt = |fma_mag162[1:0];
+  wire fma_mag_zero_c = !(fma_nz4 || fma_nz3 || fma_nz2 || fma_nz1 || fma_nz0 || fma_nzt);
+
+  reg [2:0]  fma_chunk_idx;
+  reg [31:0] fma_chunk_word;
+  reg [84:0] fma_top85_c;
+  reg        fma_coarse_st_c;
+  always @(*) begin
+    if (fma_nz4) begin
+      fma_chunk_idx   = 3'd0;
+      fma_chunk_word  = fma_mag162[161:130];
+      fma_top85_c     = fma_mag162[161:77];
+      fma_coarse_st_c = |fma_mag162[76:0];
+    end else if (fma_nz3) begin
+      fma_chunk_idx   = 3'd1;
+      fma_chunk_word  = fma_mag162[129:98];
+      fma_top85_c     = fma_mag162[129:45];
+      fma_coarse_st_c = |fma_mag162[44:0];
+    end else if (fma_nz2) begin
+      fma_chunk_idx   = 3'd2;
+      fma_chunk_word  = fma_mag162[97:66];
+      fma_top85_c     = fma_mag162[97:13];
+      fma_coarse_st_c = |fma_mag162[12:0];
+    end else if (fma_nz1) begin
+      fma_chunk_idx   = 3'd3;
+      fma_chunk_word  = fma_mag162[65:34];
+      fma_top85_c     = {fma_mag162[65:0], 19'd0};
+      fma_coarse_st_c = 1'b0;
+    end else if (fma_nz0) begin
+      fma_chunk_idx   = 3'd4;
+      fma_chunk_word  = fma_mag162[33:2];
+      fma_top85_c     = {fma_mag162[33:0], 51'd0};
+      fma_coarse_st_c = 1'b0;
+    end else begin
+      fma_chunk_idx   = 3'd5;
+      fma_chunk_word  = {fma_mag162[1:0], 30'd0};
+      fma_top85_c     = {fma_mag162[1:0], 83'd0};
+      fma_coarse_st_c = 1'b0;
+    end
+  end
+  wire [7:0] fma_lzc_c = {fma_chunk_idx, clz32(fma_chunk_word)};
+
+  // Step FMA_ADD_STEP+5 combinational: Fine 85-bit left shift (0..31) & exponent/subnormal shift calc
+  wire [84:0]        fma_norm85    = fma_top85_q << fma_lzc_q[4:0];
+  wire [52:0]        fma_sig53_c   = is_sp_q ? {29'd0, fma_norm85[84:61]} : fma_norm85[84:32];
+  wire               fma_unb_g_c   = is_sp_q ? fma_norm85[60] : fma_norm85[31];
+  wire               fma_unb_st_c  = (is_sp_q ? (|fma_norm85[59:0]) : (|fma_norm85[30:0])) || fma_coarse_st_q;
+  wire signed [12:0] fma_nexp_c    = fma_base_exp_q - $signed({5'd0, fma_lzc_q});
+  wire signed [12:0] fma_emin_q    = is_sp_q ? -13'sd126 : -13'sd1022;
+  wire signed [12:0] fma_bias_q    = is_sp_q ?  13'sd127 :  13'sd1023;
+  wire               fma_is_sub_c  = (fma_nexp_c < fma_emin_q);
+  wire signed [12:0] fma_sub_diff  = fma_emin_q - fma_nexp_c;
+  wire [5:0]         fma_sub_sh_c  = (!fma_is_sub_c) ? 6'd0 :
+                                     (fma_sub_diff >= 13'sd55) ? 6'd55 : fma_sub_diff[5:0];
+
+  // Step FMA_ADD_STEP+6 combinational: Single sticky-collecting 54b right-shift & rounding decision
+  wire [53:0] fma_sub_in54 = {fma_sig53_q, fma_unb_g_q};
+  wire [53:0] sub_s0 = fma_sub_sh_q[5] ? {32'd0, fma_sub_in54[53:32]} : fma_sub_in54;
+  wire        sub_t0 = fma_sub_sh_q[5] && (|fma_sub_in54[31:0]);
+  wire [53:0] sub_s1 = fma_sub_sh_q[4] ? {16'd0, sub_s0[53:16]}       : sub_s0;
+  wire        sub_t1 = sub_t0 || (fma_sub_sh_q[4] && (|sub_s0[15:0]));
+  wire [53:0] sub_s2 = fma_sub_sh_q[3] ? {8'd0,  sub_s1[53:8]}        : sub_s1;
+  wire        sub_t2 = sub_t1 || (fma_sub_sh_q[3] && (|sub_s1[7:0]));
+  wire [53:0] sub_s3 = fma_sub_sh_q[2] ? {4'd0,  sub_s2[53:4]}        : sub_s2;
+  wire        sub_t3 = sub_t2 || (fma_sub_sh_q[2] && (|sub_s2[3:0]));
+  wire [53:0] sub_s4 = fma_sub_sh_q[1] ? {2'd0,  sub_s3[53:2]}        : sub_s3;
+  wire        sub_t4 = sub_t3 || (fma_sub_sh_q[1] && (|sub_s3[1:0]));
+  wire [53:0] fma_sub_sh54  = fma_sub_sh_q[0] ? {1'b0, sub_s4[53:1]}  : sub_s4;
+  wire        fma_sub_stout = sub_t4 || (fma_sub_sh_q[0] && sub_s4[0]);
+
+  wire [52:0]        fma_sig_raw_c = fma_is_sub_out_q ? fma_sub_sh54[53:1] : fma_sig53_q;
+  wire               fma_g_eff     = fma_is_sub_out_q ? fma_sub_sh54[0]    : fma_unb_g_q;
+  wire               fma_st_eff    = fma_is_sub_out_q ? (fma_sub_stout || fma_unb_st_q) : fma_unb_st_q;
+  wire signed [12:0] fma_bexp_out  = fma_is_sub_out_q ? 13'sd0 : (fma_norm_exp_q + fma_bias_q);
+  wire               fma_ru_c      = fp_round_inc(rm_q, fma_res_sign_q, fma_sig_raw_c[0], fma_g_eff, fma_st_eff);
+  wire               fma_inexact_c = fma_g_eff || fma_st_eff;
+
+  // RISC-V tininess-after-rounding boundary check when sub_sh == 1
+  wire fma_unb_all1   = is_sp_q ? (&fma_sig53_q[23:0]) : (&fma_sig53_q[52:0]);
+  wire fma_unb_ru     = fp_round_inc(rm_q, fma_res_sign_q, fma_sig53_q[0], fma_unb_g_q, fma_unb_st_q);
+  wire fma_not_tiny_c = fma_unb_all1 && fma_unb_ru;
+  wire fma_sub1_c     = fma_is_sub_out_q && (fma_sub_sh_q == 6'd1);
+
+  // Step FMA_ADD_STEP+8 combinational: Pack from REGISTERED rnd_sig_inc_q & rnd_bexp_p1_q (<= 5 LUTs!)
+  wire               fma_sub_to_n  = (fma_biased_exp_q == 13'sd0) && (is_sp_q ? rnd_sig_inc_q[23] : rnd_sig_inc_q[52]);
+  wire               fma_n_carry   = (fma_biased_exp_q != 13'sd0) && (is_sp_q ? rnd_sig_inc_q[24] : rnd_sig_inc_q[53]);
+  wire signed [12:0] fma_fexp      = (fma_sub_to_n || fma_n_carry) ? rnd_bexp_p1_q : fma_biased_exp_q;
+  wire [51:0]        fma_ffrac_dp  = fma_n_carry ? rnd_sig_inc_q[52:1] : rnd_sig_inc_q[51:0];
+  wire [22:0]        fma_ffrac_sp  = fma_n_carry ? rnd_sig_inc_q[23:1] : rnd_sig_inc_q[22:0];
+
+  wire               fma_ovf       = fma_fexp >= (is_sp_q ? 13'sd255 : 13'sd2047);
+  wire               fma_ovf_inf   = (rm_q == 3'b000) || (rm_q == 3'b100) ||
+                                     ((rm_q == 3'b011) && !fma_res_sign_q) ||
+                                     ((rm_q == 3'b010) &&  fma_res_sign_q);
+  wire               fma_is_tiny   = (fma_fexp == 13'sd0) || (fma_sub1_q && (fma_fexp == 13'sd1) && !fma_not_tiny_q);
+  wire               fma_uf        = fma_is_tiny && fma_inexact_q;
+  wire               fma_nx        = fma_inexact_q || fma_ovf;
+
+  reg [63:0] fma_res_c;
+  reg [4:0]  fma_fflags_c;
+  always @(*) begin
+    if (fma_spec_hit_q) begin
+      fma_res_c    = fma_spec_res_q;
+      fma_fflags_c = {fma_spec_nv_q, 4'b0000};
+    end else if (fma_sum_zero_q) begin
+      // Exact cancellation zero: -0.0 in RDN, +0.0 otherwise (IEEE-754 §6.3)
+      fma_res_c    = is_sp_q ? {32'hFFFFFFFF, (rm_q == 3'b010), 31'd0} : {(rm_q == 3'b010), 63'd0};
+      fma_fflags_c = 5'd0;
+    end else if (fma_ovf) begin
+      if (fma_ovf_inf)
+        fma_res_c = is_sp_q ? {32'hFFFFFFFF, fma_res_sign_q, 8'hFF, 23'd0} :
+                              {fma_res_sign_q, 11'h7FF, 52'd0};
+      else
+        fma_res_c = is_sp_q ? {32'hFFFFFFFF, fma_res_sign_q, 8'hFE, 23'h7F_FFFF} :
+                              {fma_res_sign_q, 11'h7FE, 52'hF_FFFF_FFFF_FFFF};
+      fma_fflags_c = 5'b00101; // OF | NX
+    end else begin
+      fma_res_c    = is_sp_q ? {32'hFFFFFFFF, fma_res_sign_q, fma_fexp[7:0], fma_ffrac_sp} :
+                               {fma_res_sign_q, fma_fexp[10:0], fma_ffrac_dp};
+      fma_fflags_c = {3'b000, fma_uf, fma_nx};
+    end
+  end
+
+  // --------------------------------------------------------------------------
+  // 7b. Restoring Digit-Recurrence Square Root (FSQRT.S / FSQRT.D)
+  // --------------------------------------------------------------------------
+  reg [10:0] sqrt_exp_q;
+  reg [56:0] sqrt_rem_q;
+  reg [54:0] sqrt_root_q;
+  reg [55:0] sqrt_rad_q;
+
+  // Step 3 init for FSQRT from REGISTERED fma_ea_q & fma_ma_q (2 CARRY8s / 1 LUT3!)
+  wire signed [12:0] sqrt_e_half  = {fma_ea_q[12], fma_ea_q[12:1]};
+  wire signed [12:0] sqrt_exp_b   = sqrt_e_half + fma_bias_q;
+  wire [55:0]        sqrt_rad_ini = fma_ea_q[0] ? {fma_ma_q, 3'b000} : {1'b0, fma_ma_q, 2'b00};
+
+  reg        sqrt_spec_hit_c;
+  reg [63:0] sqrt_spec_res_c;
+  reg        sqrt_spec_nv_c;
+  always @(*) begin
+    sqrt_spec_hit_c = 1'b0;
+    sqrt_spec_res_c = fma_qnan_val;
+    sqrt_spec_nv_c  = 1'b0;
+    if (fma_anan_q) begin
+      sqrt_spec_hit_c = 1'b1;
+      sqrt_spec_res_c = fma_qnan_val;
+      sqrt_spec_nv_c  = fma_asnan_q;
+    end else if (fma_az_q) begin
+      // sqrt(+0.0) = +0.0, sqrt(-0.0) = -0.0
+      sqrt_spec_hit_c = 1'b1;
+      sqrt_spec_res_c = is_sp_q ? {32'hFFFFFFFF, fma_sa_q, 31'd0} : {fma_sa_q, 63'd0};
+    end else if (fma_sa_q) begin
+      // sqrt(negative) = qNaN with NV=1
+      sqrt_spec_hit_c = 1'b1;
+      sqrt_spec_res_c = fma_qnan_val;
+      sqrt_spec_nv_c  = 1'b1;
+    end else if (fma_ainf_q) begin
+      // sqrt(+Inf) = +Inf
+      sqrt_spec_hit_c = 1'b1;
+      sqrt_spec_res_c = is_sp_q ? 64'hFFFF_FFFF_7F80_0000 : 64'h7FF0_0000_0000_0000;
+    end
+  end
+
+  // Iterative restoring step (1 bit/cycle, 58-bit subtractor)
+  wire [56:0] sqrt_rem_next = {sqrt_rem_q[54:0], sqrt_rad_q[55:54]};
+  wire [56:0] sqrt_trial    = {sqrt_root_q, 2'b01};
+  wire [57:0] sqrt_diff     = {1'b0, sqrt_rem_next} - {1'b0, sqrt_trial};
+  wire        sqrt_ge       = !sqrt_diff[57];
+
+  // Shared 54-bit Rounding Incrementer & Exponent+1 (Step FMA_ADD_STEP+7 / FSQRT 29|58)
+  wire [52:0] sqrt_sig_raw  = is_sp_q ? {29'd0, sqrt_root_q[24:1]} : sqrt_root_q[53:1];
+  wire        sqrt_g        = sqrt_root_q[0];
+  wire        sqrt_st       = (sqrt_rem_q != 57'd0);
+  wire        sqrt_inexact  = sqrt_g || sqrt_st;
+  wire        sqrt_ru       = fp_round_inc(rm_q, 1'b0, sqrt_sig_raw[0], sqrt_g, sqrt_st);
+
+  wire               rnd_is_sqrt  = (op5_q == 5'b01011);
+  wire [52:0]        rnd_sig_in   = rnd_is_sqrt ? sqrt_sig_raw         : fma_sig_raw_q;
+  wire               rnd_inc_bit  = rnd_is_sqrt ? sqrt_ru              : fma_round_up_q;
+  wire [53:0]        rnd_sig_inc  = {1'b0, rnd_sig_in} + {53'd0, rnd_inc_bit};
+  wire signed [12:0] rnd_exp_in   = rnd_is_sqrt ? {2'b00, sqrt_exp_q}  : fma_biased_exp_q;
+  wire signed [12:0] rnd_exp_p1   = rnd_exp_in + 13'sd1;
+
+  // Final FSQRT pack from REGISTERED rnd_sig_inc_q & rnd_bexp_p1_q (Step 30|59, <= 3 LUTs!)
+  wire        sqrt_carry    = is_sp_q ? rnd_sig_inc_q[24] : rnd_sig_inc_q[53];
+  wire [10:0] sqrt_fexp     = sqrt_carry ? rnd_bexp_p1_q[10:0] : sqrt_exp_q;
+  wire [51:0] sqrt_ffrac_dp = sqrt_carry ? 52'd0 : rnd_sig_inc_q[51:0];
+  wire [22:0] sqrt_ffrac_sp = sqrt_carry ? 23'd0 : rnd_sig_inc_q[22:0];
+
+  wire [63:0] sqrt_res_c    = fma_spec_hit_q ? fma_spec_res_q :
+                              is_sp_q        ? {32'hFFFFFFFF, 1'b0, sqrt_fexp[7:0], sqrt_ffrac_sp} :
+                                               {1'b0, sqrt_fexp, sqrt_ffrac_dp};
+  wire [4:0]  sqrt_fflags_c = fma_spec_hit_q ? {fma_spec_nv_q, 4'b0000} : {4'b0000, sqrt_inexact_q};
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      fma_ma_q         <= 53'd0;
+      fma_mb_q         <= 53'd0;
+      fma_mc_q         <= 53'd0;
+      fma_ea_q         <= 13'sd0;
+      fma_eb_q         <= 13'sd0;
+      fma_ec_q         <= 13'sd0;
+      fma_sa_q         <= 1'b0;
+      fma_sb_q         <= 1'b0;
+      fma_sc_q         <= 1'b0;
+      fma_raw_c_q      <= 63'd0;
+      fma_az_q         <= 1'b0;
+      fma_bz_q         <= 1'b0;
+      fma_cz_q         <= 1'b0;
+      fma_ainf_q       <= 1'b0;
+      fma_binf_q       <= 1'b0;
+      fma_cinf_q       <= 1'b0;
+      fma_anan_q       <= 1'b0;
+      fma_bnan_q       <= 1'b0;
+      fma_cnan_q       <= 1'b0;
+      fma_asnan_q      <= 1'b0;
+      fma_bsnan_q      <= 1'b0;
+      fma_csnan_q      <= 1'b0;
+      norm53_lz_q      <= 6'd0;
+      norm53_val_q     <= 53'd0;
+      fma_p_exp_q      <= 13'sd0;
+      fma_p_sign_q     <= 1'b0;
+      fma_c_sign_q     <= 1'b0;
+      fma_eff_sub_q    <= 1'b0;
+      fma_d_le0_q      <= 1'b0;
+      fma_d_ge161_q    <= 1'b0;
+      fma_sh_amt_q     <= 8'd0;
+      fma_base_exp_q   <= 13'sd0;
+      fma_spec_hit_q   <= 1'b0;
+      fma_spec_res_q   <= 64'd0;
+      fma_spec_nv_q    <= 1'b0;
+      fma_c_fine68_q   <= 68'd0;
+      fma_c_aligned_q  <= 163'd0;
+      fma_c_sticky_q   <= 1'b0;
+      fma_acc_lo_q     <= 82'd0;
+      fma_acc_hi_q     <= 82'd0;
+      fma_acc_c_q      <= 1'b0;
+      fma_need_neg_q   <= 1'b0;
+      fma_res_sign_q   <= 1'b0;
+      fma_top85_q      <= 85'd0;
+      fma_coarse_st_q  <= 1'b0;
+      fma_lzc_q        <= 8'd0;
+      fma_sum_zero_q   <= 1'b0;
+      fma_sig53_q      <= 53'd0;
+      fma_unb_g_q      <= 1'b0;
+      fma_unb_st_q     <= 1'b0;
+      fma_norm_exp_q   <= 13'sd0;
+      fma_is_sub_out_q <= 1'b0;
+      fma_sub_sh_q     <= 6'd0;
+      fma_sig_raw_q    <= 53'd0;
+      fma_biased_exp_q <= 13'sd0;
+      fma_round_up_q   <= 1'b0;
+      fma_inexact_q    <= 1'b0;
+      fma_not_tiny_q   <= 1'b0;
+      fma_sub1_q       <= 1'b0;
+      rnd_sig_inc_q    <= 54'd0;
+      rnd_bexp_p1_q    <= 13'sd0;
+      sqrt_inexact_q   <= 1'b0;
+      fma_res_q        <= 64'd0;
+      fma_fflags_q     <= 5'd0;
+      sqrt_exp_q       <= 11'd0;
+      sqrt_rem_q       <= 57'd0;
+      sqrt_root_q      <= 55'd0;
+      sqrt_rad_q       <= 56'd0;
+    end else if (!stall_i) begin
+      if (state_q == S_IDLE) begin
+        // Unpack raw A/B/C with .S NaN-boxing check
+        fma_ma_q    <= {!ua_exp_zero, ua_frac};
+        fma_mb_q    <= {!ub_exp_zero, ub_frac};
+        fma_mc_q    <= {!uc_exp_zero, uc_frac};
+        fma_ea_q    <= ua_exp;
+        fma_eb_q    <= ub_exp;
+        fma_ec_q    <= uc_exp;
+        fma_sa_q    <= ua_sign;
+        fma_sb_q    <= ub_sign;
+        fma_sc_q    <= uc_sign;
+        fma_raw_c_q <= is_sp ? {32'h7FFFFFFF, box_c_sp[30:0]} : fpr_src3_i[62:0];
+        fma_az_q    <= ua_zero;
+        fma_bz_q    <= ub_zero;
+        fma_cz_q    <= uc_zero;
+        fma_ainf_q  <= ua_inf;
+        fma_binf_q  <= ub_inf;
+        fma_cinf_q  <= uc_inf;
+        fma_anan_q  <= ua_nan;
+        fma_bnan_q  <= ub_nan;
+        fma_cnan_q  <= uc_nan;
+        fma_asnan_q <= ua_snan;
+        fma_bsnan_q <= ub_snan;
+        fma_csnan_q <= uc_snan;
+      end else if (op5_q[4:2] == 3'b100) begin
+        // FMA pipelined sequence (overlapped 2-stage norm53 -> shared 82b adder -> 2-stage rounder)
+        if (step_q == 6'd1) begin
+          norm53_lz_q  <= norm53_lz_c;
+          norm53_val_q <= norm53_in;
+        end else if (step_q == 6'd2) begin
+          fma_ma_q     <= norm53_shifted;
+          fma_ea_q     <= fma_ea_q - $signed({7'd0, norm53_lz_q});
+          norm53_lz_q  <= norm53_lz_c;
+          norm53_val_q <= norm53_in;
+        end else if (step_q == 6'd3) begin
+          fma_mb_q     <= norm53_shifted;
+          fma_eb_q     <= fma_eb_q - $signed({7'd0, norm53_lz_q});
+          norm53_lz_q  <= norm53_lz_c;
+          norm53_val_q <= norm53_in;
+        end else if (step_q == 6'd4) begin
+          fma_mc_q    <= norm53_shifted;
+          fma_ec_q    <= fma_ec_q - $signed({7'd0, norm53_lz_q});
+          fma_p_exp_q <= fma_ea_q + fma_eb_q;
+        end else if (step_q == 6'd5) begin
+          fma_p_sign_q   <= fma_p_sign_c;
+          fma_c_sign_q   <= fma_c_sign_c;
+          fma_eff_sub_q  <= fma_eff_sub_c;
+          fma_d_le0_q    <= fma_d_le0_c;
+          fma_d_ge161_q  <= fma_d_ge161_c;
+          fma_sh_amt_q   <= fma_sh_amt_c;
+          fma_base_exp_q <= fma_bexp_c;
+          fma_spec_hit_q <= fma_spec_hit_c;
+          fma_spec_res_q <= fma_spec_res_c;
+          fma_spec_nv_q  <= fma_spec_nv_c;
+        end else if (step_q == 6'd6) begin
+          fma_c_fine68_q <= fma_c_fine68_c;
+        end else if (step_q == 6'd7) begin
+          fma_c_aligned_q <= fma_c_aligned_c;
+          fma_c_sticky_q  <= fma_c_sticky_c;
+        end else if (step_q == FMA_ADD_STEP) begin
+          fma_acc_lo_q <= fma_add82_s[81:0];
+          fma_acc_c_q  <= fma_add82_s[82];
+        end else if (step_q == (FMA_ADD_STEP + 6'd1)) begin
+          fma_acc_hi_q <= fma_add82_s[81:0];
+          fma_acc_c_q  <= fma_add82_s[82];
+        end else if (step_q == (FMA_ADD_STEP + 6'd2)) begin
+          fma_need_neg_q <= fma_neg_now;
+          fma_acc_lo_q   <= fma_neg_now ? fma_add82_s[81:0] : fma_acc_lo_q;
+          fma_acc_c_q    <= fma_neg_now ? fma_add82_s[82]   : 1'b0;
+        end else if (step_q == (FMA_ADD_STEP + 6'd3)) begin
+          fma_acc_hi_q   <= fma_need_neg_q ? fma_add82_s[81:0] : fma_acc_hi_q;
+          fma_res_sign_q <= fma_need_neg_q ? fma_p_sign_q : (fma_eff_sub_q ? fma_c_sign_q : fma_p_sign_q);
+        end else if (step_q == (FMA_ADD_STEP + 6'd4)) begin
+          fma_top85_q     <= fma_top85_c;
+          fma_coarse_st_q <= fma_coarse_st_c;
+          fma_lzc_q       <= fma_lzc_c;
+          fma_sum_zero_q  <= fma_mag_zero_c;
+        end else if (step_q == (FMA_ADD_STEP + 6'd5)) begin
+          fma_sig53_q      <= fma_sig53_c;
+          fma_unb_g_q      <= fma_unb_g_c;
+          fma_unb_st_q     <= fma_unb_st_c;
+          fma_norm_exp_q   <= fma_nexp_c;
+          fma_is_sub_out_q <= fma_is_sub_c;
+          fma_sub_sh_q     <= fma_sub_sh_c;
+        end else if (step_q == (FMA_ADD_STEP + 6'd6)) begin
+          fma_sig_raw_q    <= fma_sig_raw_c;
+          fma_biased_exp_q <= fma_bexp_out;
+          fma_round_up_q   <= fma_ru_c;
+          fma_inexact_q    <= fma_inexact_c;
+          fma_not_tiny_q   <= fma_not_tiny_c;
+          fma_sub1_q       <= fma_sub1_c;
+        end else if (step_q == (FMA_ADD_STEP + 6'd7)) begin
+          rnd_sig_inc_q <= rnd_sig_inc;
+          rnd_bexp_p1_q <= rnd_exp_p1;
+        end else if (step_q == (FMA_ADD_STEP + 6'd8)) begin
+          fma_res_q    <= fma_res_c;
+          fma_fflags_q <= fma_fflags_c;
+        end
+      end else if (op5_q == 5'b01011) begin
+        // FSQRT restoring digit-recurrence FSM (pipelined norm53 + 2-stage rounder)
+        if (step_q == 6'd1) begin
+          norm53_lz_q    <= norm53_lz_c;
+          norm53_val_q   <= norm53_in;
+          fma_spec_hit_q <= sqrt_spec_hit_c;
+          fma_spec_res_q <= sqrt_spec_res_c;
+          fma_spec_nv_q  <= sqrt_spec_nv_c;
+        end else if (step_q == 6'd2) begin
+          fma_ma_q <= norm53_shifted;
+          fma_ea_q <= fma_ea_q - $signed({7'd0, norm53_lz_q});
+        end else if (step_q == 6'd3) begin
+          sqrt_exp_q  <= sqrt_exp_b[10:0];
+          sqrt_rem_q  <= 57'd0;
+          sqrt_root_q <= 55'd0;
+          sqrt_rad_q  <= sqrt_rad_ini;
+        end else if (step_q == (is_sp_q ? 6'd29 : 6'd58)) begin
+          rnd_sig_inc_q  <= rnd_sig_inc;
+          rnd_bexp_p1_q  <= rnd_exp_p1;
+          sqrt_inexact_q <= sqrt_inexact;
+        end else if (step_q == (is_sp_q ? 6'd30 : 6'd59)) begin
+          fma_res_q    <= sqrt_res_c;
+          fma_fflags_q <= sqrt_fflags_c;
+        end else begin
+          sqrt_rem_q  <= sqrt_ge ? sqrt_diff[56:0] : sqrt_rem_next;
+          sqrt_root_q <= {sqrt_root_q[53:0], sqrt_ge};
+          sqrt_rad_q  <= {sqrt_rad_q[53:0], 2'b00};
+        end
+      end
+    end
+  end
+
+  // ==========================================================================
+  // 8. Final Output Multiplexer & Pipeline Register
   // ==========================================================================
   reg [63:0] multicyc_res;
+  reg [4:0]  multicyc_fflags;
   always @(*) begin
+    multicyc_fflags = 5'd0;
     case (op5_q)
       5'b10100, 5'b00101, 5'b01000: multicyc_res = res_2cyc;
       5'b11000, 5'b11010:           multicyc_res = res_3cyc;
       5'b00000, 5'b00001:           multicyc_res = res_addsub;
       5'b00010:                     multicyc_res = res_fmul;
+      5'b01011, 5'b10000, 5'b10001, 5'b10010, 5'b10011: begin
+        multicyc_res    = fma_res_q;
+        multicyc_fflags = fma_fflags_q;
+      end
       default:                      multicyc_res = res_fdiv;
     endcase
   end
@@ -886,10 +1543,12 @@ module sukuna_fp_unit #(
       fp_result_o  <= {XLEN{1'b0}};
       writes_fpr_o <= 1'b0;
       writes_gpr_o <= 1'b0;
+      fp_fflags_o  <= 5'd0;
     end else if (flush_i) begin
       valid_o      <= 1'b0;
       writes_fpr_o <= 1'b0;
       writes_gpr_o <= 1'b0;
+      fp_fflags_o  <= 5'd0;
     end else if (!stall_i) begin
       if (finish_multicyc) begin
         valid_o      <= 1'b1;
@@ -897,12 +1556,14 @@ module sukuna_fp_unit #(
         fp_result_o  <= multicyc_res;
         writes_fpr_o <= wfpr_q;
         writes_gpr_o <= wgpr_q;
+        fp_fflags_o  <= multicyc_fflags;
       end else if (state_q == S_IDLE && valid_i && is_1cyc_op) begin
         valid_o      <= 1'b1;
         rd_o         <= rd_i;
         fp_result_o  <= res_1cyc;
         writes_fpr_o <= writes_fpr_comb;
         writes_gpr_o <= writes_gpr_comb;
+        fp_fflags_o  <= 5'd0;
       end else begin
         valid_o <= 1'b0;
       end
@@ -911,7 +1572,8 @@ module sukuna_fp_unit #(
     end
   end
 
-  wire _unused = &{1'b0, is_fdiv, rs2_field_i[4:2], add_s3_sum_hi[28], div_quo_q[53], 1'b0};
+  wire _unused = &{1'b0, is_fdiv, rs2_field_i[4:2], add_s3_sum_hi[28], div_quo_q[53],
+                   fma_acc_hi_q[81:80], sqrt_exp_b[12:11], sqrt_root_q[54], rnd_bexp_p1_q[12:11], 1'b0};
 
 endmodule
 

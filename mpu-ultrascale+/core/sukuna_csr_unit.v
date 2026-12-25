@@ -36,10 +36,12 @@ module sukuna_csr_unit #(
   input  wire [11:0]            csr_commit_addr_i,
   input  wire [XLEN-1:0]        csr_commit_wdata_i,
 
-  // Global mtime & retired instruction / FP dirty notifications
+  // Global mtime & retired instruction / FP dirty & fflags notifications
   input  wire [63:0]            mtime_i,
   input  wire [1:0]             retired_cnt_i,
   input  wire                   fpr_wen_i,
+  input  wire                   fp_fflags_wen_i,
+  input  wire [4:0]             fp_fflags_i,
 
   // --------------------------------------------------------------------------
   // Interrupt Signals from CLINT / PLIC
@@ -79,6 +81,11 @@ module sukuna_csr_unit #(
   output wire [1:0]             mstatus_fs_o,
   output wire                   mstatus_tvm_o,
   output wire                   mip_seip_sw_o,
+  output wire [2:0]             fcsr_frm_o,
+  output wire [1:0]             menvcfg_cbie_o,
+  output wire                   menvcfg_cbcfe_o,
+  output wire [1:0]             senvcfg_cbie_o,
+  output wire                   senvcfg_cbcfe_o,
   output wire                   sfence_flush_o,
   output reg                    wfi_sleep_o,     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
@@ -120,14 +127,26 @@ module sukuna_csr_unit #(
   // Floating-point CSR storage (fcsr, frm, fflags)
   reg [7:0] fcsr_q;         /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
+  // Zicbom Environment Configuration CSRs (menvcfg 0x30A, senvcfg 0x10A): {CBCFE[6], CBIE[5:4]}
+  reg [2:0] menvcfg_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0] senvcfg_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  // 1-cycle pipelined retired instruction count (decouples WB/AGU -> 64b minstret CARRY8 chain @ 400 MHz)
+  reg [1:0] retired_cnt_q;
+
   // Status exports to MMU / EX
-  assign mstatus_mprv_o = mstatus_q[17];
-  assign mstatus_mpp_o  = mstatus_q[12:11];
-  assign mstatus_sum_o  = mstatus_q[18];
-  assign mstatus_mxr_o  = mstatus_q[19];
-  assign mstatus_fs_o   = mstatus_q[14:13];
-  assign mstatus_tvm_o  = mstatus_q[20];
-  assign mip_seip_sw_o  = seip_sw_q;
+  assign mstatus_mprv_o  = mstatus_q[17];
+  assign mstatus_mpp_o   = mstatus_q[12:11];
+  assign mstatus_sum_o   = mstatus_q[18];
+  assign mstatus_mxr_o   = mstatus_q[19];
+  assign mstatus_fs_o    = mstatus_q[14:13];
+  assign mstatus_tvm_o   = mstatus_q[20];
+  assign mip_seip_sw_o   = seip_sw_q;
+  assign fcsr_frm_o      = fcsr_q[7:5];
+  assign menvcfg_cbcfe_o = menvcfg_q[2];
+  assign menvcfg_cbie_o  = menvcfg_q[1:0];
+  assign senvcfg_cbcfe_o = senvcfg_q[2];
+  assign senvcfg_cbie_o  = senvcfg_q[1:0];
 
   // --------------------------------------------------------------------------
   // MIP & MIE Bitmap Definitions (with SD reflection on mstatus/sstatus bit 63)
@@ -185,12 +204,12 @@ module sukuna_csr_unit #(
   always @(*) begin
     case (csr_raddr_i)
       12'h001, 12'h002, 12'h003,
-      12'h300, 12'h301, 12'h302, 12'h303, 12'h304, 12'h305, 12'h306, 12'h320,
+      12'h300, 12'h301, 12'h302, 12'h303, 12'h304, 12'h305, 12'h306, 12'h30A, 12'h320,
       12'h340, 12'h341, 12'h342, 12'h343, 12'h344,
       12'hB00, 12'hB02,
       12'hC00, 12'hC01, 12'hC02,
       12'hF11, 12'hF12, 12'hF13, 12'hF14,
-      12'h100, 12'h104, 12'h105, 12'h106, 12'h140, 12'h141, 12'h142,
+      12'h100, 12'h104, 12'h105, 12'h106, 12'h10A, 12'h140, 12'h141, 12'h142,
       12'h143, 12'h144, 12'h180: csr_exists = 1'b1;
       default:                    csr_exists = 1'b0;
     endcase
@@ -211,6 +230,7 @@ module sukuna_csr_unit #(
       12'h104: csr_rdata_o = sie_wire;
       12'h105: csr_rdata_o = stvec_q;
       12'h106: csr_rdata_o = {32'd0, scounteren_q};
+      12'h10A: csr_rdata_o = {{(XLEN-7){1'b0}}, senvcfg_q, 4'b0000};
       12'h140: csr_rdata_o = sscratch_q;
       12'h141: csr_rdata_o = sepc_q;
       12'h142: csr_rdata_o = scause_q;
@@ -224,6 +244,7 @@ module sukuna_csr_unit #(
       12'h304: csr_rdata_o = mie_wire;
       12'h305: csr_rdata_o = mtvec_q;
       12'h306: csr_rdata_o = {32'd0, mcounteren_q};
+      12'h30A: csr_rdata_o = {{(XLEN-7){1'b0}}, menvcfg_q, 4'b0000};
       12'h320: csr_rdata_o = 64'd0; // mcountinhibit
       12'h340: csr_rdata_o = mscratch_q;
       12'h341: csr_rdata_o = mepc_q;
@@ -332,14 +353,18 @@ module sukuna_csr_unit #(
       stip_q              <= 1'b0;
       seip_sw_q           <= 1'b0;
       fcsr_q              <= 8'd0;
+      menvcfg_q           <= 3'd0;
+      senvcfg_q           <= 3'd0;
+      retired_cnt_q       <= 2'd0;
       wfi_sleep_o         <= 1'b0;
       interrupt_pending_q <= 1'b0;
       interrupt_cause_q   <= 6'd0;
       irq_deleg_q         <= 1'b0;
     end else begin
       // Hardware performance counters (overridden below on M-mode CSR write)
-      mcycle_q   <= mcycle_q + 64'd1;
-      minstret_q <= minstret_q + {62'd0, retired_cnt_i};
+      mcycle_q      <= mcycle_q + 64'd1;
+      retired_cnt_q <= (!exception_valid_i && csr_commit_wen_i && (csr_commit_addr_i == 12'hB02)) ? 2'd0 : retired_cnt_i;
+      minstret_q    <= minstret_q + {62'd0, retired_cnt_q};
 
       // Pipelined interrupt pending evaluation (cleared for 1 cycle on trap/ret/CSR write)
       if (exception_valid_i || mret_valid_i || sret_valid_i || csr_commit_wen_i) begin
@@ -357,6 +382,11 @@ module sukuna_csr_unit #(
         wfi_sleep_o <= 1'b0; // Wakeup on any pending & enabled interrupt
       end
 
+      // FP exception flag accumulation on committing FP instructions
+      if (!exception_valid_i && fp_fflags_wen_i) begin
+        fcsr_q[4:0] <= fcsr_q[4:0] | fp_fflags_i;
+      end
+
       // 4. CSR Write / Commit (non-trap CSRs, gated by !exception_valid_i)
       if (!exception_valid_i && csr_commit_wen_i) begin
         case (csr_commit_addr_i)
@@ -368,6 +398,9 @@ module sukuna_csr_unit #(
           12'h304: mie_q        <= csr_commit_wdata_i[11:0];
           12'h305: mtvec_q      <= {csr_commit_wdata_i[XLEN-1:2], csr_commit_wdata_i[1:0]};
           12'h306: mcounteren_q <= csr_commit_wdata_i[31:0];
+          // Zicbom menvcfg (0x30A): CBCFE[6] + CBIE[5:4] (WARL: reserved 2'b10 maps to 2'b00)
+          12'h30A: menvcfg_q    <= {csr_commit_wdata_i[6],
+                                    (csr_commit_wdata_i[5:4] == 2'b10) ? 2'b00 : csr_commit_wdata_i[5:4]};
           12'h340: mscratch_q   <= csr_commit_wdata_i;
           12'h344: begin
             ssip_q    <= csr_commit_wdata_i[1]; // S-software interrupt
@@ -379,6 +412,9 @@ module sukuna_csr_unit #(
           12'h104: mie_q        <= (mie_q & ~mideleg_q[11:0]) | (csr_commit_wdata_i[11:0] & mideleg_q[11:0]);
           12'h105: stvec_q      <= {csr_commit_wdata_i[XLEN-1:2], csr_commit_wdata_i[1:0]};
           12'h106: scounteren_q <= csr_commit_wdata_i[31:0];
+          // Zicbom senvcfg (0x10A): CBCFE[6] + CBIE[5:4] (WARL: reserved 2'b10 maps to 2'b00)
+          12'h10A: senvcfg_q    <= {csr_commit_wdata_i[6],
+                                    (csr_commit_wdata_i[5:4] == 2'b10) ? 2'b00 : csr_commit_wdata_i[5:4]};
           12'h140: sscratch_q   <= csr_commit_wdata_i;
           12'h144: ssip_q       <= csr_commit_wdata_i[1];
           12'h180: satp_o       <= csr_commit_wdata_i;
@@ -413,8 +449,9 @@ module sukuna_csr_unit #(
         endcase
       end
 
-      // Mark mstatus.FS Dirty on FPR commit or fcsr write (when FS != Off)
-      if ((fpr_wen_i || (!exception_valid_i && csr_commit_wen_i &&
+      // Mark mstatus.FS Dirty on FPR commit, fflags update, or fcsr write (when FS != Off)
+      if ((fpr_wen_i || (!exception_valid_i && fp_fflags_wen_i && (|fp_fflags_i)) ||
+           (!exception_valid_i && csr_commit_wen_i &&
            (csr_commit_addr_i == 12'h001 || csr_commit_addr_i == 12'h002 || csr_commit_addr_i == 12'h003))) &&
           (mstatus_q[14:13] != 2'b00)) begin
         mstatus_q[14:13] <= 2'b11;

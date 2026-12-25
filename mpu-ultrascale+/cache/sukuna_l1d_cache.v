@@ -364,9 +364,11 @@ module sukuna_l1d_cache #(
   wire [WAY_BITS-1:0] victim_ptr_next =
     (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
 
-  wire amo_lock_idle = (state_q == S_IDLE) && !req_valid_q;
-  wire amo_lock_s1   = req_is_amo_rw_s1 || req_is_sc_s1;
-  wire amo_lock_clr  = amo_drain_done || (amo_lock_idle && !amo_rw_pend_q && !is_sc_pipe_q);
+  wire amo_lock_idle  = (state_q == S_IDLE) && !req_valid_q;
+  wire amo_lock_s1    = req_is_amo_rw_s1 || req_is_sc_s1;
+  wire amo_lock_clr   = amo_drain_done || (amo_lock_idle && !amo_rw_pend_q && !is_sc_pipe_q);
+  wire amo_lock_if_v1 = (amo_lock_idle && (amo_lock_s1 || is_sc_pipe_q)) ? 1'b1 : amo_lock_q;
+  wire amo_lock_if_v0 = (amo_lock_idle && is_sc_pipe_q) ? 1'b1 : (amo_lock_clr ? 1'b0 : amo_lock_q);
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -435,11 +437,8 @@ module sukuna_l1d_cache #(
         amo_rw_pend_q <= 1'b0;
       end
 
-      if (amo_lock_idle && ((mem_req_valid_i && amo_lock_s1) || is_sc_pipe_q)) begin
-        amo_lock_q <= 1'b1;
-      end else if (amo_lock_clr && !mem_req_valid_i) begin
-        amo_lock_q <= 1'b0;
-      end
+      // Single final LUT3 on mem_req_valid_i -> amo_lock_q/D (cuts DTLB -> amo_lock_q by 2 LUT5 levels!)
+      amo_lock_q <= mem_req_valid_i ? amo_lock_if_v1 : amo_lock_if_v0;
 
       // Stage 1 -> Stage 2 request capture (single final LUT3 on mem_req_valid_i -> req_valid_q/D!)
       if (!req_valid_q) begin

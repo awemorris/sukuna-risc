@@ -77,6 +77,13 @@ module sukuna_agu_eu #(
   input  wire [XLEN-1:0]        uncached_resp_rdata_i,
   input  wire                   uncached_resp_err_i,
 
+  // Zicbom Cache-Block Management Port (to L2 Arbiter / Shared L2)
+  output wire                   cbo_req_valid_o,
+  output wire [1:0]             cbo_req_op_o,
+  output wire [PADDR_WIDTH-1:2] cbo_paddr_w_o,
+  input  wire                   cbo_req_ready_i,
+  input  wire                   cbo_resp_valid_i,
+
   // Output to Writeback Stage
   output wire                   resp_valid_o,
   output wire [XLEN-1:0]        resp_pc_o,
@@ -126,24 +133,38 @@ module sukuna_agu_eu #(
   end
 
   // Misaligned address check:
+  //   - CBO: never traps misaligned (64B block containing rs1)
   //   - Stores/AMOs/LR/SC: trap on natural misalignment (never corrupt adjacent bytes!)
   //   - Loads: allow non-8B-crossing unaligned (e.g. lw +2), trap on 8-byte boundary crossing!
-  wire req_is_amo_any = (req_op_i[7:4] != `AMO_NONE) && (req_op_i[7:4] != `AMO_FP);
+  wire req_is_cbo     = (req_op_i[7:4] == `AMO_CBO_INVAL) ||
+                        (req_op_i[7:4] == `AMO_CBO_CLEAN) ||
+                        (req_op_i[7:4] == `AMO_CBO_FLUSH);
+  wire [1:0] req_cbo_op_enc = (req_op_i[7:4] == `AMO_CBO_CLEAN) ? `CBO_CLEAN :
+                              (req_op_i[7:4] == `AMO_CBO_FLUSH) ? `CBO_FLUSH :
+                              (req_op_i[7:4] == `AMO_CBO_INVAL) ? `CBO_INVAL : `CBO_NONE;
+  wire req_is_amo_any = (req_op_i[7:4] >= `AMO_LR) && (req_op_i[7:4] <= `AMO_MAXU);
   wire req_is_st_amo  = req_op_i[3] || (req_op_i[7:4] >= `AMO_SC && req_op_i[7:4] <= `AMO_MAXU);
   wire req_strict_aln = req_op_i[3] || req_is_amo_any;
   reg  calc_misaligned;
   always @(*) begin
-    case (req_op_i[1:0])
-      2'b00:   calc_misaligned = 1'b0;
-      2'b01:   calc_misaligned = req_strict_aln ? addr_lsb[0] : (addr_lsb == 3'd7);
-      2'b10:   calc_misaligned = req_strict_aln ? (addr_lsb[1:0] != 2'b00) : (addr_lsb >= 3'd5);
-      default: calc_misaligned = (addr_lsb != 3'd0);
-    endcase
+    if (req_is_cbo) begin
+      calc_misaligned = 1'b0;
+    end else begin
+      case (req_op_i[1:0])
+        2'b00:   calc_misaligned = 1'b0;
+        2'b01:   calc_misaligned = req_strict_aln ? addr_lsb[0] : (addr_lsb == 3'd7);
+        2'b10:   calc_misaligned = req_strict_aln ? (addr_lsb[1:0] != 2'b00) : (addr_lsb >= 3'd5);
+        default: calc_misaligned = (addr_lsb != 3'd0);
+      endcase
+    end
   end
 
   // Stage 1 Registers (ADDR -> MA1)
   reg                     s1_valid_q;        /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     s1_is_sc_q;
+  reg                     s1_is_cbo_q;
+  reg                     s1_l1d_elig_q;
+  reg [1:0]               s1_cbo_op_q;
   reg                     s1_is_store_amo_q;
   reg                     s1_misaligned_q;
   reg [XLEN-1:0]          s1_pc_q;           /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -185,6 +206,18 @@ module sukuna_agu_eu #(
   reg                     s2_snoop_hit_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     sc_failed_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     sc_success_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  // Zicbom active CBO transaction tracking (cbo_check_q registers PA before DDR range check!)
+  reg                     cbo_active_q;
+  reg                     cbo_check_q;
+  reg                     cbo_req_sent_q;
+  reg [1:0]               cbo_op_q;
+  reg [PADDR_WIDTH-1:6]   cbo_line_q;
+  reg [XLEN-1:0]          cbo_pc_q;
+
+  assign cbo_req_valid_o = cbo_active_q && !cbo_check_q && !cbo_req_sent_q;
+  assign cbo_req_op_o    = cbo_op_q;
+  assign cbo_paddr_w_o   = {cbo_line_q, 4'b0000};
 
   // Stage 2 Registers (declared ahead of L1D/snoop references)
   reg                     s2_valid_q;             /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -232,11 +265,10 @@ module sukuna_agu_eu #(
   assign l1d_req_byte_en_o   = is_amo_or_sc_req ? s2_byte_en_q : s1_byte_en_q;
   assign l1d_wdata_o         = is_amo_or_sc_req ? amo_wdata_q : s1_wdata_q;
 
-  // Pre-computed non-TLB terms -> single LUT4 after dtlb_hit_i, dtlb_fault_i & dtlb_paddr_w_i[31]!
+  // Pre-registered s1_l1d_elig_q -> guaranteed SINGLE LUT6 after dtlb_hit_i, dtlb_fault_i & is_uncached!
   wire l1d_non_s1_req = (agu_state_q == S_AGU_SC)    ? sc_match :
                         (agu_state_q == S_AGU_STORE) ? !amo_req_sent_q : 1'b0;
-  wire l1d_s1_elig    = (agu_state_q == S_AGU_IDLE) && s1_valid_q && !s1_is_sc_q && !s1_misaligned_q;
-  assign l1d_req_valid_o = l1d_non_s1_req || (l1d_s1_elig && dtlb_hit_i && !dtlb_fault_i && !is_uncached);
+  assign l1d_req_valid_o = l1d_non_s1_req || (s1_valid_q && s1_l1d_elig_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached);
   assign l1d_req_write_o     = is_amo_or_sc_req             ? 1'b1 :
                                (s1_is_alu_amo || s1_is_sc)  ? 1'b0 : s1_op_q[3];
 
@@ -483,21 +515,30 @@ module sukuna_agu_eu #(
   assign resp_tval_o       = buf_tval_q;
 
   // Stage-1 Exception Detection (Misaligned 4/6 OR DTLB Page Fault 13/15 — suppresses L1D/MMIO!)
+  // Per RISC-V Zicbom §2.3, all cbo.* page faults report Store/AMO Page Fault (cause 15) with tval = rs1.
   wire s1_dtlb_fault = s1_valid_q && !s1_misaligned_q && dtlb_hit_i && dtlb_fault_i;
-  wire s1_has_exc    = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && s1_valid_q &&
+  wire s1_has_exc    = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_valid_q &&
                        (s1_misaligned_q || s1_dtlb_fault);
   wire [5:0]      s1_exc_cause = s1_misaligned_q ? (s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED) :
-                                                   (s1_is_store_amo_q ? `EXC_STORE_PAGE_FAULT : `EXC_LOAD_PAGE_FAULT);
+                                                   ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_PAGE_FAULT : `EXC_LOAD_PAGE_FAULT);
   wire [XLEN-1:0] s1_vaddr_full = {s1_vaddr_w_q, s1_addr_lsb_q[1:0]};
+
+  // Zicbom Stage-1 capture & registered PA window check (0 DTLB PA bits on buf_* or cbo_active!)
+  // Cacheable DDR window: 0x8000_0000 <= PA < 0xC000_0000
+  wire s1_cbo_ready    = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q &&
+                         s1_valid_q && s1_is_cbo_q && dtlb_hit_i && !dtlb_fault_i;
+  wire cbo_line_is_ddr = (cbo_line_q[PADDR_WIDTH-1:30] == {{(PADDR_WIDTH-32){1'b0}}, 2'b10});
+  wire cbo_noop_done   = cbo_active_q && cbo_check_q && !cbo_line_is_ddr;
+  wire cbo_done        = cbo_noop_done || (cbo_active_q && !cbo_check_q && cbo_resp_valid_i);
 
   // Stage-2 Uncached AXI4 Access Fault Detection (SLVERR/DECERR -> causes 5/7)
   wire s2_unc_err    = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_uncached_q &&
                        uncached_resp_valid_i && uncached_resp_err_i;
   wire [5:0] s2_exc_cause = s2_is_store_amo_q ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT;
 
-  // Unit Busy Signal: High while any stage holds valid operations or waiting for cache/amo
+  // Unit Busy Signal: High while any stage holds valid operations or waiting for cache/amo/cbo
   // Driven strictly by registered state flags to prevent combinational feedthrough
-  assign busy_o              = s1_valid_q || s2_valid_q || (agu_state_q != S_AGU_IDLE) || sc_failed_q;
+  assign busy_o              = s1_valid_q || s2_valid_q || (agu_state_q != S_AGU_IDLE) || sc_failed_q || cbo_active_q;
   assign s1_valid_o          = s1_valid_q;
   assign s1_rd_o             = s1_rd_q;
   assign s1_is_fp_o          = (s1_op_q[7:4] == `AMO_FP);
@@ -506,19 +547,19 @@ module sukuna_agu_eu #(
   assign s2_rd_o             = s2_rd_q;
   assign s2_is_fp_o          = (s2_op_q[7:4] == `AMO_FP);
   assign s2_has_gpr_rd_o     = s2_valid_q && s2_rd_gpr_nz_q;
-  assign miss_or_amo_stall_o = s1_wait_q || s2_wait_q || (agu_state_q != S_AGU_IDLE) || sc_failed_q ||
+  assign miss_or_amo_stall_o = s1_wait_q || s2_wait_q || (agu_state_q != S_AGU_IDLE) || sc_failed_q || cbo_active_q ||
                                (s1_valid_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3]) ||
                                (s2_valid_q && s2_writes_fpr_q);
 
   // Pre-computed datapath clock enables (0 logic levels from l1d_resp_valid_i / snoop / req_valid_i)
-  wire s1_accept_rdy = (agu_state_q == S_AGU_IDLE) && !s1_valid_q && !s2_valid_q && !sc_failed_q;
-  wire s2_load_en    = (agu_state_q == S_AGU_IDLE) && s1_valid_q && !s2_valid_q;
+  wire s1_accept_rdy = (agu_state_q == S_AGU_IDLE) && !s1_valid_q && !s2_valid_q && !sc_failed_q && !cbo_active_q;
+  wire s2_load_en    = (agu_state_q == S_AGU_IDLE) && s1_valid_q && !s2_valid_q && !s1_is_cbo_q;
   wire buf_data_en   = (agu_state_q == S_AGU_IDLE) ? (s2_valid_q && !s2_is_alu_amo_q) :
                                                      (agu_state_q != S_AGU_ALU);
   wire amo_rdata_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_alu_amo_q;
   wire res_paddr_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_lr_q;
-  wire s1_launch_s2  = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && s1_valid_q &&
-                       !s1_is_sc && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i &&
+  wire s1_launch_s2  = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_valid_q &&
+                       !s1_is_sc && !s1_is_cbo_q && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i &&
                        (is_uncached || l1d_req_ready_i);
 
   // Pre-computed single-LUT3 branches on l1d_resp_valid_i for control flip-flops
@@ -534,11 +575,11 @@ module sukuna_agu_eu #(
     (agu_state_q == S_AGU_SC) ? ((sc_match && !l1d_req_ready_i) ? res_keep : 1'b0) :
     res_keep;
 
-  wire buf_val_if_l1d_resp = s1_has_exc || (
+  wire buf_val_if_l1d_resp = s1_has_exc || cbo_done || (
     (agu_state_q == S_AGU_IDLE) ?
     (s2_valid_q && !s2_is_alu_amo_q && (!s2_is_uncached_q || uncached_resp_valid_i)) :
     (agu_state_q == S_AGU_SC) ? !sc_match : (agu_state_q == S_AGU_STORE));
-  wire buf_val_if_no_l1d_resp = s1_has_exc || (
+  wire buf_val_if_no_l1d_resp = s1_has_exc || cbo_done || (
     (agu_state_q == S_AGU_IDLE) ?
     (s2_valid_q && !s2_is_alu_amo_q && s2_is_uncached_q && uncached_resp_valid_i) :
     (agu_state_q == S_AGU_SC) ? !sc_match : 1'b0);
@@ -562,6 +603,9 @@ module sukuna_agu_eu #(
     if (!rst_ni) begin
       s1_valid_q        <= 1'b0;
       s1_is_sc_q        <= 1'b0;
+      s1_is_cbo_q       <= 1'b0;
+      s1_l1d_elig_q     <= 1'b0;
+      s1_cbo_op_q       <= `CBO_NONE;
       s1_is_store_amo_q <= 1'b0;
       s1_misaligned_q   <= 1'b0;
       s1_pc_q           <= {XLEN{1'b0}};
@@ -622,26 +666,58 @@ module sukuna_agu_eu #(
       s2_snoop_hit_q   <= 1'b0;
       sc_failed_q      <= 1'b0;
       sc_success_q     <= 1'b0;
+      cbo_active_q     <= 1'b0;
+      cbo_check_q      <= 1'b0;
+      cbo_req_sent_q   <= 1'b0;
+      cbo_op_q         <= `CBO_NONE;
+      cbo_line_q       <= {(PADDR_WIDTH-6){1'b0}};
+      cbo_pc_q         <= {XLEN{1'b0}};
     end else begin
-      // Datapath captures with flip-flop-only clock enables (0 logic levels from L1D / DTLB / EX!)
-      // Decouple 64-bit buf_raw_data_q CE strictly from s1_has_exc / dtlb_fault_i!
+      // Datapath captures with 100% FF-only clock enables (ZERO DTLB / L1D / EX bits on wide CEs!)
       if (buf_data_en) begin
         buf_raw_data_q <= s2_next_buf_data;
-      end
-      if (s1_has_exc) begin
-        buf_pc_q       <= s1_pc_q;
-        buf_rd_q       <= 5'd0;
-        buf_exc_q      <= 1'b1;
-        buf_cause_q    <= s1_exc_cause;
-        buf_tval_q     <= s1_vaddr_full;
-      end else if (buf_data_en) begin
         buf_pc_q       <= s2_pc_q;
         buf_rd_q       <= s2_rd_q;
-        buf_exc_q      <= s2_unc_err;
         buf_cause_q    <= s2_exc_cause;
         buf_tval_q     <= s2_vaddr_q;
-      end else begin
-        buf_exc_q      <= 1'b0;
+      end else if (cbo_active_q) begin
+        buf_pc_q       <= cbo_pc_q;
+        buf_rd_q       <= 5'd0;
+      end else if (s1_valid_q) begin
+        buf_pc_q       <= s1_pc_q;
+        buf_rd_q       <= 5'd0;
+        buf_cause_q    <= s1_exc_cause;
+        buf_tval_q     <= s1_vaddr_full;
+      end
+      buf_exc_q <= s1_has_exc || (!cbo_active_q && buf_data_en && s2_unc_err);
+
+      // Zicbom CBO datapath capture (100% FF-only CE, decoupled from dtlb_hit_i / dtlb_fault_i!)
+      if (s1_valid_q && s1_is_cbo_q) begin
+        cbo_op_q   <= s1_cbo_op_q;
+        cbo_line_q <= dtlb_paddr_w_i[PADDR_WIDTH-1:6];
+        cbo_pc_q   <= s1_pc_q;
+      end
+
+      // Zicbom CBO control handshake (1-cycle registered PA DDR check -> L2 CBO or no-op)
+      if (s1_cbo_ready) begin
+        cbo_active_q   <= 1'b1;
+        cbo_check_q    <= 1'b1;
+        cbo_req_sent_q <= 1'b0;
+      end else if (cbo_active_q) begin
+        if (cbo_check_q) begin
+          cbo_check_q <= 1'b0;
+          if (!cbo_line_is_ddr) begin
+            cbo_active_q <= 1'b0;
+          end
+        end else begin
+          if (!cbo_req_sent_q && cbo_req_ready_i) begin
+            cbo_req_sent_q <= 1'b1;
+          end
+          if (cbo_resp_valid_i) begin
+            cbo_active_q   <= 1'b0;
+            cbo_req_sent_q <= 1'b0;
+          end
+        end
       end
       if (amo_rdata_en) begin
         amo_rdata_q    <= amo_cap_fmt;
@@ -678,13 +754,16 @@ module sukuna_agu_eu #(
       end
       if (s1_accept_rdy) begin
         s1_is_sc_q        <= (req_op_i[7:4] == `AMO_SC);
-        s1_is_store_amo_q <= req_is_st_amo;
+        s1_is_cbo_q       <= req_is_cbo;
+        s1_l1d_elig_q     <= (req_op_i[7:4] != `AMO_SC) && !req_is_cbo && !calc_misaligned;
+        s1_cbo_op_q       <= req_cbo_op_enc;
+        s1_is_store_amo_q <= req_is_cbo ? (req_op_i[7:4] == `AMO_CBO_INVAL) : req_is_st_amo;
         s1_misaligned_q   <= calc_misaligned;
         s1_pc_q           <= req_pc_i;
         s1_op_q           <= req_op_i;
         s1_byte_en_q      <= calc_byte_en;
         s1_rd_q           <= req_rd_i;
-        s1_rd_gpr_nz_q    <= (req_op_i[7:4] != `AMO_FP) && (req_rd_i != 5'd0);
+        s1_rd_gpr_nz_q    <= (req_op_i[7:4] != `AMO_FP) && !req_is_cbo && (req_rd_i != 5'd0);
         s1_vaddr_w_q      <= calc_vaddr[VADDR_WIDTH-1:2];
         s1_addr_lsb_q     <= calc_vaddr[2:0];
         s1_wdata_q        <= calc_aligned_wdata;
@@ -722,7 +801,7 @@ module sukuna_agu_eu #(
           end
 
           if (s1_valid_q) begin
-            if (s1_has_exc) begin
+            if (s1_has_exc || s1_cbo_ready) begin
               s1_valid_q <= 1'b0;
               s1_wait_q  <= 1'b0;
             end else if (s1_is_sc && dtlb_hit_i && !dtlb_fault_i && !s2_valid_q) begin

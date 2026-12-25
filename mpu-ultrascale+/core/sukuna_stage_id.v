@@ -30,6 +30,7 @@ module sukuna_stage_id #(
   // Zero-Mux Unconditioned RegFile Read Addresses (straight from IF2 FFs)
   output wire [4:0]       rf_raddr_l0_rs1_o,
   output wire [4:0]       rf_raddr_l0_rs2_o,
+  output wire [4:0]       fpr_raddr_l0_rs3_o,
   output wire [4:0]       rf_raddr_l1_rs1_o,
   output wire [4:0]       rf_raddr_l1_rs2_o,
 
@@ -42,6 +43,7 @@ module sukuna_stage_id #(
   // Floating-Point Register File Read Data & WB Forwarding
   input  wire [XLEN-1:0]  fpr_rdata_l0_rs1_i,
   input  wire [XLEN-1:0]  fpr_rdata_l0_rs2_i,
+  input  wire [XLEN-1:0]  fpr_rdata_l0_rs3_i,
   input  wire             fwd_ex_fpr_val_i,
   input  wire [4:0]       fwd_ex_fpr_rd_i,
   input  wire [XLEN-1:0]  fwd_ex_fpr_data_i,
@@ -85,6 +87,8 @@ module sukuna_stage_id #(
   output reg              ex_l0_use_pc_o,
   output reg  [XLEN-1:0]  ex_l0_fpr_src1_o,
   output reg  [XLEN-1:0]  ex_l0_fpr_src2_o,
+  output reg  [XLEN-1:0]  ex_l0_fpr_src3_o,
+  output reg              ex_l0_fp_uses_rm_o,
 
   output reg              ex_l1_valid_o,
   output reg  [XLEN-1:0]  ex_l1_pc_o,
@@ -115,16 +119,18 @@ module sukuna_stage_id #(
   output reg  [1:0]       ex_fwd_sel_l1_rs1_o,
   output reg  [1:0]       ex_fwd_sel_l1_rs2_o,
   output reg  [1:0]       ex_fwd_sel_fpr_rs1_o,
-  output reg  [1:0]       ex_fwd_sel_fpr_rs2_o
+  output reg  [1:0]       ex_fwd_sel_fpr_rs2_o,
+  output reg  [1:0]       ex_fwd_sel_fpr_rs3_o
 );
 
   // --------------------------------------------------------------------------
   // Zero-Mux Unconditioned RegFile Read Addresses (0 LUTs from IF2 FFs)
   // --------------------------------------------------------------------------
-  assign rf_raddr_l0_rs1_o = if2_inst0_i[19:15];
-  assign rf_raddr_l0_rs2_o = if2_inst0_i[24:20];
-  assign rf_raddr_l1_rs1_o = if2_inst1_i[19:15];
-  assign rf_raddr_l1_rs2_o = if2_inst1_i[24:20];
+  assign rf_raddr_l0_rs1_o  = if2_inst0_i[19:15];
+  assign rf_raddr_l0_rs2_o  = if2_inst0_i[24:20];
+  assign fpr_raddr_l0_rs3_o = if2_inst0_i[31:27];
+  assign rf_raddr_l1_rs1_o  = if2_inst1_i[19:15];
+  assign rf_raddr_l1_rs2_o  = if2_inst1_i[24:20];
 
   // ==========================================================================
   // Lane 0 Instruction Decode
@@ -140,6 +146,8 @@ module sukuna_stage_id #(
   wire is_fp_load0  = (op0 == 7'b0000111);
   wire is_fp_store0 = (op0 == 7'b0100111);
   wire is_fp_op0    = (op0 == 7'b1010011);
+  wire is_fma0      = (op0 == 7'b1000011) || (op0 == 7'b1000111) ||
+                      (op0 == 7'b1001011) || (op0 == 7'b1001111);
   wire is_load0     = (op0 == 7'b0000011) || is_fp_load0;
   wire is_store0    = (op0 == 7'b0100011) || is_fp_store0;
   wire is_branch0   = (op0 == 7'b1100011);
@@ -150,10 +158,16 @@ module sukuna_stage_id #(
   wire is_sys0      = (op0 == 7'b1110011);
   wire is_fence0    = (op0 == 7'b0001111);
   wire is_amo0      = (op0 == 7'b0101111);
+  wire [11:0] funct12_0 = if2_inst0_i[31:20];
+  wire is_cbo0      = is_fence0 && (funct3_0 == 3'b010) && (if2_inst0_i[11:7] == 5'd0) &&
+                      ((funct12_0 == 12'h000) || (funct12_0 == 12'h001) || (funct12_0 == 12'h002));
 
   reg [3:0] amo_type0;
   always @(*) begin
-    if (is_fp_load0 || is_fp_store0) begin
+    if (is_cbo0) begin
+      amo_type0 = (funct12_0 == 12'h000) ? `AMO_CBO_INVAL :
+                  (funct12_0 == 12'h001) ? `AMO_CBO_CLEAN : `AMO_CBO_FLUSH;
+    end else if (is_fp_load0 || is_fp_store0) begin
       amo_type0 = `AMO_FP;
     end else if (!is_amo0) begin
       amo_type0 = `AMO_NONE;
@@ -178,7 +192,7 @@ module sukuna_stage_id #(
 
   wire l0_writes_rd = is_op0 || is_op_imm0 || is_op32_0 || is_opi32_0 ||
                       is_load0 || is_lui0 || is_auipc0 || is_jal0 || is_jalr0 ||
-                      is_amo0 || is_fp_op0 || (is_sys0 && (funct3_0 != 3'b000));
+                      is_amo0 || is_fp_op0 || is_fma0 || (is_sys0 && (funct3_0 != 3'b000));
 
   // Immediate Formats for Lane 0
   wire [XLEN-1:0] imm_i0 = {{52{if2_inst0_i[31]}}, if2_inst0_i[31:20]};
@@ -193,12 +207,12 @@ module sukuna_stage_id #(
                            is_jal0                  ? imm_j0 :
                            is_branch0               ? imm_b0 :
                            is_store0                ? imm_s0 :
-                           is_amo0                  ? {XLEN{1'b0}} : imm_i0;
+                           (is_amo0 || is_cbo0)     ? {XLEN{1'b0}} : imm_i0;
 
   // ALU Opcode for Lane 0
   reg [4:0] alu_op0_comb;
   always @(*) begin
-    if (is_fp_op0) begin
+    if (is_fp_op0 || is_fma0) begin
       alu_op0_comb = `ALU_FP;
     end else if (is_lui0 || is_auipc0 || is_load0 || is_store0 || is_jal0 || is_jalr0) begin
       alu_op0_comb = `ALU_ADD;
@@ -245,9 +259,8 @@ module sukuna_stage_id #(
     end
   end
 
-  // System & Privileged Opcode Decoding
-  wire [11:0] funct12_0 = if2_inst0_i[31:20];
-  wire [2:0] sys_op0 = is_fence0 ? `SYS_PRIV :
+  // System & Privileged Opcode Decoding (Zicbom cbo.* routes to MA-EU, not SYS_PRIV!)
+  wire [2:0] sys_op0 = (is_fence0 && !is_cbo0) ? `SYS_PRIV :
                        (!is_sys0) ? `SYS_NONE :
                        (funct3_0 == 3'b000)     ? `SYS_PRIV :
                        (funct3_0[1:0] == 2'b01) ? `SYS_CSRRW :
@@ -293,30 +306,42 @@ module sukuna_stage_id #(
   wire l0_fp_st_ok   = is_fp_store0 && ((funct3_0 == 3'b010) || (funct3_0 == 3'b011));
   wire l0_br_ok      = is_branch0 && (funct3_0 != 3'b010) && (funct3_0 != 3'b011);
   wire l0_jalr_ok    = is_jalr0 && (funct3_0 == 3'b000);
-  wire l0_fence_ok   = is_fence0 && ((funct3_0 == 3'b000) || (funct3_0 == 3'b001));
+  wire l0_fence_ok   = is_fence0 && ((funct3_0 == 3'b000) || (funct3_0 == 3'b001) || is_cbo0);
   wire l0_amo_ok     = is_amo0 && ((funct3_0 == 3'b010) || (funct3_0 == 3'b011)) && (amo_type0 != `AMO_NONE);
   wire l0_sys_ok     = is_sys0 && (funct3_0 != 3'b100) && ((funct3_0 != 3'b000) || (priv_op0 != `PRIV_NONE));
   wire l0_fp_fmt_ok  = (funct7_0[1:0] == 2'b00) || (funct7_0[1:0] == 2'b01);
+  wire l0_rm_ok      = (funct3_0 != 3'b101) && (funct3_0 != 3'b110);
   wire [4:0] l0_fp5  = funct7_0[6:2];
-  wire l0_fp_op_ok   = is_fp_op0 && l0_fp_fmt_ok && (
+  wire l0_fp_uses_rm = is_fma0 || (is_fp_op0 && (
                        (l0_fp5 == 5'b00000) || // FADD
                        (l0_fp5 == 5'b00001) || // FSUB
                        (l0_fp5 == 5'b00010) || // FMUL
                        (l0_fp5 == 5'b00011) || // FDIV
+                       (l0_fp5 == 5'b01011) || // FSQRT
+                       (l0_fp5 == 5'b01000) || // FCVT.S.D / FCVT.D.S
+                       (l0_fp5 == 5'b11000) || // FCVT.int.fp
+                       (l0_fp5 == 5'b11010))); // FCVT.fp.int
+  wire l0_fma_ok     = is_fma0 && ((if2_inst0_i[26:25] == 2'b00) || (if2_inst0_i[26:25] == 2'b01)) && l0_rm_ok;
+  wire l0_fp_op_ok   = is_fp_op0 && l0_fp_fmt_ok && (
+                       ((l0_fp5 == 5'b00000) && l0_rm_ok) || // FADD
+                       ((l0_fp5 == 5'b00001) && l0_rm_ok) || // FSUB
+                       ((l0_fp5 == 5'b00010) && l0_rm_ok) || // FMUL
+                       ((l0_fp5 == 5'b00011) && l0_rm_ok) || // FDIV
+                       ((l0_fp5 == 5'b01011) && (if2_inst0_i[24:20] == 5'd0) && l0_rm_ok) || // FSQRT
                        (l0_fp5 == 5'b00100) || // FSGNJ/N/X
                        (l0_fp5 == 5'b00101) || // FMIN/FMAX
-                       (l0_fp5 == 5'b01000) || // FCVT.S.D / FCVT.D.S
+                       ((l0_fp5 == 5'b01000) && l0_rm_ok) || // FCVT.S.D / FCVT.D.S
                        (l0_fp5 == 5'b10100) || // FEQ/FLT/FLE
-                       (l0_fp5 == 5'b11000) || // FCVT.W/WU/L/LU.S/D
-                       (l0_fp5 == 5'b11010) || // FCVT.S/D.W/WU/L/LU
+                       ((l0_fp5 == 5'b11000) && l0_rm_ok) || // FCVT.W/WU/L/LU.S/D
+                       ((l0_fp5 == 5'b11010) && l0_rm_ok) || // FCVT.S/D.W/WU/L/LU
                        (l0_fp5 == 5'b11100) || // FMV.X.W/D, FCLASS
-                       (l0_fp5 == 5'b11110));  // FMV.W/D.X (FSQRT 01011 & FMA opcodes trap as illegal!)
+                       (l0_fp5 == 5'b11110));  // FMV.W/D.X
 
   wire l0_legal_op   = (is_op0 && l0_op_ok) || (is_op32_0 && l0_op32_ok) ||
                        (is_op_imm0 && l0_opimm_ok) || (is_opi32_0 && l0_opi32_ok) ||
                        l0_int_ld_ok || l0_fp_ld_ok || l0_int_st_ok || l0_fp_st_ok ||
                        l0_br_ok || is_jal0 || l0_jalr_ok || is_lui0 || is_auipc0 ||
-                       l0_fence_ok || l0_amo_ok || l0_sys_ok || l0_fp_op_ok;
+                       l0_fence_ok || l0_amo_ok || l0_sys_ok || l0_fp_op_ok || l0_fma_ok;
   wire l0_illegal_inst = !if2_fault0_i && !l0_legal_op;
   wire l0_has_id_exc   = if2_fault0_i || l0_illegal_inst;
 
@@ -324,9 +349,9 @@ module sukuna_stage_id #(
   wire l0_multicycle_int = ((is_op0 || is_op32_0) && (funct7_0 == 7'b0000001)) ||
                            ((is_op0 || is_op32_0 || is_op_imm0 || is_opi32_0) && ((funct3_0 == 3'b001) || (funct3_0 == 3'b101)));
   wire single_issue_l0 = is_sys0 || is_branch0 || is_jal0 || is_jalr0 || is_fence0 ||
-                         is_amo0 || is_fp_op0 || is_fp_load0 || is_fp_store0 || l0_has_id_exc || l0_multicycle_int;
+                         is_amo0 || is_fp_op0 || is_fma0 || is_fp_load0 || is_fp_store0 || l0_has_id_exc || l0_multicycle_int;
 
-  wire l0_is_ma  = !l0_has_id_exc && (is_load0 || is_store0 || is_amo0);
+  wire l0_is_ma  = !l0_has_id_exc && (is_load0 || is_store0 || is_amo0 || is_cbo0);
   wire l0_is_int = !l0_has_id_exc && !l0_is_ma && !is_sys0 && !is_fence0;
 
   // ==========================================================================
@@ -360,10 +385,10 @@ module sukuna_stage_id #(
                           will_hold_slot1 ? 2'd1 : 2'd2;
 
   // Effective GPR source register indices (zeroed when instruction doesn't use them)
-  wire no_rs1_0 = is_lui0 || is_auipc0 || is_jal0 || is_fence0 ||
+  wire no_rs1_0 = is_lui0 || is_auipc0 || is_jal0 || (is_fence0 && !is_cbo0) || is_fma0 ||
                   (is_sys0 && (funct3_0 == 3'b000 || funct3_0[2]));
   wire no_rs2_0 = is_lui0 || is_auipc0 || is_jal0 || is_jalr0 || is_load0 ||
-                  is_op_imm0 || is_opi32_0 || is_sys0 || is_fence0 ||
+                  is_op_imm0 || is_opi32_0 || is_sys0 || is_fence0 || is_fma0 ||
                   (is_amo0 && funct7_0[6:2] == 5'b00010);
 
   wire [4:0] eff_rs1_0 = no_rs1_0 ? 5'd0 : if2_inst0_i[19:15];
@@ -469,12 +494,13 @@ module sukuna_stage_id #(
     l1_rs2_wb_l0                   ? fwd_wb_l0_data_i :
                                      rf_rdata_l1_rs2_i;
 
-  // FPR Forwarding (uses raw rs1/rs2 because f0 is a valid FP register)
+  // FPR Forwarding (uses raw rs1/rs2/rs3 because f0 is a valid FP register)
   wire ex_l0_is_fp_fpr = ex_l0_valid_o && !ex_ma_en_l0_o && (ex_l0_alu_op_o == `ALU_FP) && !ex_l0_fp_writes_gpr;
   wire ex_l0_is_ma_fpr = ex_l0_valid_o && ex_ma_en_l0_o && (ex_l0_mem_op_o[7:4] == `AMO_FP) && !ex_l0_mem_op_o[3];
 
   wire [4:0] fpr_rs1_idx = if2_inst0_i[19:15];
   wire [4:0] fpr_rs2_idx = if2_inst0_i[24:20];
+  wire [4:0] fpr_rs3_idx = if2_inst0_i[31:27];
 
   wire [1:0] sel_fpr_rs1_comb = (ex_l0_is_fp_fpr && (ex_l0_rd_o == fpr_rs1_idx)) ? FWD_INT_WB :
                                 (ex_l0_is_ma_fpr && (ex_l0_rd_o == fpr_rs1_idx)) ? FWD_MA_WB  : FWD_NONE;
@@ -482,19 +508,25 @@ module sukuna_stage_id #(
   wire [1:0] sel_fpr_rs2_comb = (ex_l0_is_fp_fpr && (ex_l0_rd_o == fpr_rs2_idx)) ? FWD_INT_WB :
                                 (ex_l0_is_ma_fpr && (ex_l0_rd_o == fpr_rs2_idx)) ? FWD_MA_WB  : FWD_NONE;
 
+  wire [1:0] sel_fpr_rs3_comb = (ex_l0_is_fp_fpr && (ex_l0_rd_o == fpr_rs3_idx)) ? FWD_INT_WB :
+                                (ex_l0_is_ma_fpr && (ex_l0_rd_o == fpr_rs3_idx)) ? FWD_MA_WB  : FWD_NONE;
+
   wire [XLEN-1:0] l0_fpr_src1_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs1_idx)) ? fwd_ex_fpr_data_i :
                                     fpr_rdata_l0_rs1_i;
 
   wire [XLEN-1:0] l0_fpr_src2_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs2_idx)) ? fwd_ex_fpr_data_i :
                                     fpr_rdata_l0_rs2_i;
 
+  wire [XLEN-1:0] l0_fpr_src3_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs3_idx)) ? fwd_ex_fpr_data_i :
+                                    fpr_rdata_l0_rs3_i;
+
   // EX unit enables & pre-decoded hazard flags (removes decode from EX stall critical path)
   wire next_int_en_l0     = if2_valid0_i && !l0_has_id_exc && (l0_is_int || is_branch0 || is_jal0 || is_jalr0);
   wire next_ma_en_l0      = if2_valid0_i && l0_is_ma;
   wire next_ma_en_l1      = can_dual;
-  wire l0_fp_writes_gpr_d = (funct7_0[6:2] == 5'b11100) || (funct7_0[6:2] == 5'b10100) || (funct7_0[6:2] == 5'b11000);
-  wire next_l0_uses_rs2   = !is_fp_op0 && !is_fp_store0;
-  wire next_l0_writes_gpr = !l0_has_id_exc && l0_writes_rd && !is_fp_load0 && (!is_fp_op0 || l0_fp_writes_gpr_d) && (if2_inst0_i[11:7] != 5'd0);
+  wire l0_fp_writes_gpr_d = is_fp_op0 && ((funct7_0[6:2] == 5'b11100) || (funct7_0[6:2] == 5'b10100) || (funct7_0[6:2] == 5'b11000));
+  wire next_l0_uses_rs2   = !is_fp_op0 && !is_fma0 && !is_fp_store0;
+  wire next_l0_writes_gpr = !l0_has_id_exc && l0_writes_rd && !is_fp_load0 && !is_fma0 && (!is_fp_op0 || l0_fp_writes_gpr_d) && (if2_inst0_i[11:7] != 5'd0);
 
   // ==========================================================================
   // Pipeline Registers to EX Stage
@@ -524,6 +556,8 @@ module sukuna_stage_id #(
       ex_l0_use_pc_o       <= 1'b0;
       ex_l0_fpr_src1_o     <= {XLEN{1'b0}};
       ex_l0_fpr_src2_o     <= {XLEN{1'b0}};
+      ex_l0_fpr_src3_o     <= {XLEN{1'b0}};
+      ex_l0_fp_uses_rm_o   <= 1'b0;
 
       ex_l1_valid_o        <= 1'b0;
       ex_l1_pc_o           <= {XLEN{1'b0}};
@@ -551,6 +585,7 @@ module sukuna_stage_id #(
       ex_fwd_sel_l1_rs2_o  <= FWD_NONE;
       ex_fwd_sel_fpr_rs1_o <= FWD_NONE;
       ex_fwd_sel_fpr_rs2_o <= FWD_NONE;
+      ex_fwd_sel_fpr_rs3_o <= FWD_NONE;
     end else begin
       ex_l0_valid_o  <= !flush_i && (stall_i ? ex_l0_valid_o  : if2_valid0_i);
       ex_l1_valid_o  <= !flush_i && (stall_i ? ex_l1_valid_o  : can_dual);
@@ -572,20 +607,23 @@ module sukuna_stage_id #(
         ex_l0_src2_o         <= (is_op_imm0 || is_opi32_0 || is_lui0 || is_auipc0) ? imm_l0 : l0_rs2_wb_mux;
         ex_l0_fpr_src1_o     <= l0_fpr_src1_mux;
         ex_l0_fpr_src2_o     <= l0_fpr_src2_mux;
+        ex_l0_fpr_src3_o     <= l0_fpr_src3_mux;
+        ex_l0_fp_uses_rm_o   <= l0_fp_uses_rm;
         ex_l0_imm_o          <= imm_l0;
         ex_l0_alu_op_o       <= alu_op0_comb;
         ex_l0_mem_op_o       <= {amo_type0, (is_store0 || is_amo_write0), funct3_0};
         ex_l0_sys_op_o       <= l0_has_id_exc ? `SYS_NONE : sys_op0;
         ex_l0_priv_op_o      <= l0_has_id_exc ? `PRIV_NONE : priv_op0;
-        ex_l0_csr_addr_o     <= funct12_0;
+        // For R4-type FMA, synthesize internal funct7 = {3'b100, op0[3:2], fmt[1:0]} so rs3 never aliases OP-FP!
+        ex_l0_csr_addr_o     <= is_fma0 ? {3'b100, op0[3:2], if2_inst0_i[26:25], 5'd0} : funct12_0;
         ex_l0_csr_is_imm_o   <= is_sys0 && funct3_0[2];
         ex_l0_br_type_o      <= l0_has_id_exc ? `BR_NONE : br_type0;
         ex_l0_jump_type_o    <= l0_has_id_exc ? `JUMP_NONE : jump_type0;
         ex_l0_is_word_o      <= is_op32_0 || is_opi32_0;
         ex_l0_use_imm_o      <= is_op_imm0 || is_opi32_0 || is_lui0 || is_auipc0 ||
-                                is_load0 || is_store0 || is_amo0 || is_jal0 || is_jalr0;
+                                is_load0 || is_store0 || is_amo0 || is_cbo0 || is_jal0 || is_jalr0;
         ex_l0_use_pc_o       <= is_auipc0 || is_jal0;
-        ex_l0_is_fp_o        <= !l0_has_id_exc && is_fp_op0;
+        ex_l0_is_fp_o        <= !l0_has_id_exc && (is_fp_op0 || is_fma0);
         ex_l0_is_sys_o       <= !l0_has_id_exc && (sys_op0 != `SYS_NONE);
         ex_l0_uses_gpr_rs2_o <= next_l0_uses_rs2;
         ex_l0_writes_gpr_o   <= next_l0_writes_gpr;
@@ -607,6 +645,7 @@ module sukuna_stage_id #(
         ex_fwd_sel_l1_rs2_o  <= sel_l1_rs2_comb;
         ex_fwd_sel_fpr_rs1_o <= sel_fpr_rs1_comb;
         ex_fwd_sel_fpr_rs2_o <= sel_fpr_rs2_comb;
+        ex_fwd_sel_fpr_rs3_o <= sel_fpr_rs3_comb;
       end
     end
   end

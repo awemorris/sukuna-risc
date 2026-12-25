@@ -137,6 +137,15 @@
 `define AMO_MINU          4'd10
 `define AMO_MAXU          4'd11
 `define AMO_FP            4'd12
+`define AMO_CBO_INVAL     4'd13
+`define AMO_CBO_CLEAN     4'd14
+`define AMO_CBO_FLUSH     4'd15
+
+// Cache-Block Management Operation Codes (AGU <-> L2 Arbiter <-> L2 Cache)
+`define CBO_NONE          2'd0
+`define CBO_CLEAN         2'd1
+`define CBO_FLUSH         2'd2
+`define CBO_INVAL         2'd3
 
 // System / CSR Operations
 `define SYS_NONE          3'b000

@@ -120,6 +120,7 @@ module sukuna_top #(
   // Core <-> Shared L2 Cache wires
   wire                       l2_req_valid;
   wire                       l2_req_write;
+  wire [1:0]                 l2_req_cbo_op;
   wire [3:0]                 l2_req_source;
   wire [PADDR_WIDTH-1:2]     l2_req_paddr_w;
   wire [CACHE_LINE_BITS-1:0] l2_req_wdata;
@@ -140,7 +141,7 @@ module sukuna_top #(
   wire                       mem_resp_valid;
   wire [CACHE_LINE_BITS-1:0] mem_resp_rdata;
 
-  wire l2_write_pending = (l2_req_valid && l2_req_write) || l2_cache_write_pending;
+  wire l2_write_pending = (l2_req_valid && (l2_req_write || (l2_req_cbo_op != `CBO_NONE))) || l2_cache_write_pending;
 
   // --------------------------------------------------------------------------
   // Dedicated Uncached & MMIO Controller
@@ -262,6 +263,7 @@ module sukuna_top #(
     .mtime_i         (clint_mtime),
     .l2_req_valid_o  (l2_req_valid),
     .l2_req_write_o  (l2_req_write),
+    .l2_req_cbo_op_o (l2_req_cbo_op),
     .l2_req_source_o (l2_req_source),
     .l2_req_paddr_w_o(l2_req_paddr_w),
     .l2_req_wdata_o  (l2_req_wdata),
@@ -296,6 +298,7 @@ module sukuna_top #(
     .rst_ni          (core_rst_n),
     .req_valid_i     (l2_req_valid),
     .req_write_i     (l2_req_write),
+    .req_cbo_op_i    (l2_req_cbo_op),
     .req_source_i    (l2_req_source),
     .req_paddr_w_i   (l2_req_paddr_w),
     .req_wdata_i     (l2_req_wdata),

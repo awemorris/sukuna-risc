@@ -33,6 +33,8 @@ module sukuna_stage_wb #(
   input  wire             l0_sfence_i,
   input  wire             l0_fence_i_i,
   input  wire             l0_writes_fpr_i,
+  input  wire             l0_fp_fflags_wen_i,
+  input  wire [4:0]       l0_fp_fflags_i,
   input  wire             l0_force_irq_i,
   input  wire [5:0]       l0_force_irq_cause_i,
 
@@ -83,10 +85,12 @@ module sukuna_stage_wb #(
   output wire             sfence_valid_o,
   output wire             fence_i_valid_o,
 
-  // FPR Commit
+  // FPR Commit & FP Exception Flags
   output wire             fpr_wen_o,
   output wire [4:0]       fpr_waddr_o,
-  output wire [XLEN-1:0]  fpr_wdata_o
+  output wire [XLEN-1:0]  fpr_wdata_o,
+  output wire             fp_fflags_wen_o,
+  output wire [4:0]       fp_fflags_o
 );
 
   wire _unused = &{1'b0, clk_i, rst_ni, 1'b0};
@@ -118,9 +122,11 @@ module sukuna_stage_wb #(
   // FPR Commit (Lane 0 FP ALU or Lane 1 FP Load — mutually exclusive via in-order ma_busy)
   wire l0_fpr_we = l0_can_commit && l0_writes_fpr_i;
   wire l1_fpr_we = l1_can_commit && l1_writes_fpr_i;
-  assign fpr_wen_o     = l0_fpr_we || l1_fpr_we;
-  assign fpr_waddr_o   = l1_fpr_we ? l1_rd_i   : l0_rd_i;
-  assign fpr_wdata_o   = l1_fpr_we ? l1_data_i : l0_data_i;
+  assign fpr_wen_o       = l0_fpr_we || l1_fpr_we;
+  assign fpr_waddr_o     = l1_fpr_we ? l1_rd_i   : l0_rd_i;
+  assign fpr_wdata_o     = l1_fpr_we ? l1_data_i : l0_data_i;
+  assign fp_fflags_wen_o = l0_can_commit && l0_fp_fflags_wen_i;
+  assign fp_fflags_o     = l0_fp_fflags_i;
 
   // Port 1: Lane 1 Commit (suppressed if instruction wrote to FPR)
   assign rf_wen_p1_o   = l1_can_commit && !l1_writes_fpr_i && (l1_rd_i != 5'd0);
