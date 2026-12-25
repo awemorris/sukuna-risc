@@ -57,6 +57,7 @@ module sukuna_csr_unit #(
   input  wire                   exception_valid_i,
   input  wire                   exception_is_irq_i,
   input  wire                   exception_irq_deleg_i,
+  input  wire [3:0]             exception_irq_cause_i,
   input  wire [3:0]             exception_exc_code_i,
   input  wire [5:0]             exception_cause_i,
   input  wire [XLEN-1:0]        exception_pc_i,
@@ -288,13 +289,18 @@ module sukuna_csr_unit #(
                           sfence_valid_i    || fence_i_valid_i || (csr_commit_wen_i && csr_commit_flushes_i);
   assign sfence_flush_o = sfence_valid_i;
 
-  // Full-width vectored trap PC addition (m-6: no carry truncation at bit 6)
-  wire [XLEN-1:0] s_trap_pc = (stvec_q[1:0] == 2'b01 && is_interrupt_trap) ?
-                              ({stvec_q[XLEN-1:2], 2'b00} + {{(XLEN-7){1'b0}}, exception_cause_i[4:0], 2'b00}) :
-                              {stvec_q[XLEN-1:2], 2'b00};
-  wire [XLEN-1:0] m_trap_pc = (mtvec_q[1:0] == 2'b01 && is_interrupt_trap) ?
-                              ({mtvec_q[XLEN-1:2], 2'b00} + {{(XLEN-7){1'b0}}, exception_cause_i[4:0], 2'b00}) :
-                              {mtvec_q[XLEN-1:2], 2'b00};
+  // Full-width vectored trap PC addition (m-6): compute vectored sum purely from FFs via am_add so
+  // exception_is_irq_i NEVER enters the 64-bit CARRY8 chain (0 CARRY8 levels after WB @ 400 MHz)!
+  wire [XLEN-1:0] s_tvec_base = {stvec_q[XLEN-1:2], 2'b00};
+  wire [XLEN-1:0] m_tvec_base = {mtvec_q[XLEN-1:2], 2'b00};
+  wire [XLEN-1:0] irq_vec_off = {{(XLEN-6){1'b0}}, exception_irq_cause_i, 2'b00};
+  wire [XLEN-1:0] s_tvec_vec;
+  wire [XLEN-1:0] m_tvec_vec;
+  am_add #(.W(XLEN), .USE_DSP(0)) u_stvec_add (.a(s_tvec_base), .b(irq_vec_off), .ci(1'b0), .s(s_tvec_vec), .co());
+  am_add #(.W(XLEN), .USE_DSP(0)) u_mtvec_add (.a(m_tvec_base), .b(irq_vec_off), .ci(1'b0), .s(m_tvec_vec), .co());
+
+  wire [XLEN-1:0] s_trap_pc = (stvec_q[1:0] == 2'b01 && exception_is_irq_i) ? s_tvec_vec : s_tvec_base;
+  wire [XLEN-1:0] m_trap_pc = (mtvec_q[1:0] == 2'b01 && exception_is_irq_i) ? m_tvec_vec : m_tvec_base;
 
   assign trap_target_pc_o = exception_valid_i ? (trap_to_s ? s_trap_pc : m_trap_pc) :
                             mret_valid_i      ? mepc_q :

@@ -31,6 +31,7 @@ module sukuna_l1i_cache #(
   input  wire [PADDR_WIDTH-1:2]     fetch_paddr_w_i,
   output wire                       fetch_resp_valid_o,
   output wire [63:0]                fetch_inst_o,
+  output wire                       fetch_err_o,
   output wire                       fetch_miss_o,
 
   // Invalidation (FENCE.I)
@@ -41,7 +42,8 @@ module sukuna_l1i_cache #(
   output wire [PADDR_WIDTH-1:2]     refill_line_paddr_w_o,
   input  wire                       refill_req_ready_i,
   input  wire                       refill_resp_valid_i,
-  input  wire [CACHE_LINE_BITS-1:0] refill_line_data_i
+  input  wire [CACHE_LINE_BITS-1:0] refill_line_data_i,
+  input  wire                       refill_resp_err_i
 );
 
   // --------------------------------------------------------------------------
@@ -73,6 +75,7 @@ module sukuna_l1i_cache #(
   reg                   discard_refill_q;
   reg                   fence_i_flush_q;
   reg                   refill_done_q;
+  reg                   refill_err_q;
   reg [WAY_BITS-1:0]    victim_ptr_q;
   reg [PADDR_WIDTH-1:2] s2_paddr_w_q;
   reg [PADDR_WIDTH-1:2] miss_paddr_w_q;
@@ -88,7 +91,7 @@ module sukuna_l1i_cache #(
   wire [TAG_WIDTH-1:0]   miss_tag     = miss_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
   wire [2:0]             miss_dw      = miss_paddr_w_q[5:3];
 
-  wire refill_start = miss_busy_q && !ref_wr_busy_q && refill_resp_valid_i && !discard_refill_q && !flush_i && !fence_i_flush_q;
+  wire refill_start = miss_busy_q && !ref_wr_busy_q && refill_resp_valid_i && !refill_resp_err_i && !discard_refill_q && !flush_i && !fence_i_flush_q;
   wire refill_wr_en = refill_start || (ref_wr_busy_q && !flush_i && !fence_i_flush_q);
   wire refill_fin   = ref_wr_busy_q && (ref_beat_q == 3'd7) && !flush_i && !fence_i_flush_q;
 
@@ -176,6 +179,7 @@ module sukuna_l1i_cache #(
   // Stage 3 Registered Response Outputs (breaks L1I tag/way-mux -> IF2 route @ 400 MHz)
   reg                     resp_valid_q;
   reg  [63:0]             resp_inst_q;
+  reg                     resp_err_q;
 
   // Single-LUT5 3:1 output mux for 2-way VIPT (refill vs way1 vs way0, registered at output)
   wire [63:0] resp_inst_comb;
@@ -201,6 +205,7 @@ module sukuna_l1i_cache #(
   wire resp_valid_comb         = refill_done_q || (!miss_busy_q && any_hit);
   assign fetch_resp_valid_o    = resp_valid_q;
   assign fetch_inst_o          = resp_inst_q;
+  assign fetch_err_o           = resp_err_q;
   assign fetch_miss_o          = (miss_busy_q && !refill_done_q) ||
                                  (req_valid_q && !miss_busy_q && !any_hit);
   assign refill_req_valid_o    = refill_req_valid_q;
@@ -225,19 +230,23 @@ module sukuna_l1i_cache #(
       discard_refill_q    <= 1'b0;
       fence_i_flush_q     <= 1'b0;
       refill_done_q       <= 1'b0;
+      refill_err_q        <= 1'b0;
       victim_ptr_q        <= {WAY_BITS{1'b0}};
       s2_paddr_w_q        <= {(PADDR_WIDTH-2){1'b0}};
       miss_paddr_w_q      <= {(PADDR_WIDTH-2){1'b0}};
       refill_inst64_q     <= 64'd0;
       resp_valid_q        <= 1'b0;
       resp_inst_q         <= 64'd0;
+      resp_err_q          <= 1'b0;
     end else begin
       fence_i_flush_q <= fence_i_flush_i;
       s2_paddr_w_q    <= fetch_paddr_w_i;
       refill_done_q   <= refill_fin;
+      refill_err_q    <= 1'b0;
 
       // Stage-3 registered response outputs (pure FF boundary to u_if2)
       resp_valid_q    <= !(flush_i || fence_i_flush_q) && resp_valid_comb;
+      resp_err_q      <= !(flush_i || fence_i_flush_q) && refill_done_q && refill_err_q;
       if (req_valid_q || refill_done_q) begin
         resp_inst_q   <= resp_inst_comb;
       end
@@ -293,12 +302,19 @@ module sukuna_l1i_cache #(
           refill_req_valid_q <= 1'b0;
           discard_refill_q   <= 1'b0;
           if (!discard_refill_q && !flush_i && !fence_i_flush_q) begin
-            // Beat 0 written on this edge; capture if miss_dw==0, shift beats 1..7 on subsequent cycles
-            if (miss_dw == 3'd0) begin
-              refill_inst64_q <= refill_line_data_i[63:0];
+            if (refill_resp_err_i) begin
+              // Bus error on I-fetch refill: do NOT install into L1I; deliver Instruction Access Fault!
+              refill_done_q <= 1'b1;
+              refill_err_q  <= 1'b1;
+              miss_busy_q   <= 1'b0;
+            end else begin
+              // Beat 0 written on this edge; capture if miss_dw==0, shift beats 1..7 on subsequent cycles
+              if (miss_dw == 3'd0) begin
+                refill_inst64_q <= refill_line_data_i[63:0];
+              end
+              ref_wr_busy_q   <= 1'b1;
+              ref_beat_q      <= 3'd1;
             end
-            ref_wr_busy_q   <= 1'b1;
-            ref_beat_q      <= 3'd1;
           end else begin
             // Discarded refill (flush arrived during wait); IF1 holds redirected pc_q and retries next cycle
             miss_busy_q <= 1'b0;

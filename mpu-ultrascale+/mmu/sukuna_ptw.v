@@ -28,6 +28,7 @@ module sukuna_ptw #(
   output reg  [PADDR_WIDTH-1:0] resp_paddr_o,
   output reg  [6:0]             resp_perm_o,       // {D, A, G, U, X, W, R} = pte[7:1]
   output reg                    resp_fault_o,
+  output reg                    resp_acc_fault_o,
 
   // Flattened base page table registers (satp) for all Harts
   input  wire [NUM_HARTS*XLEN-1:0] satp_i,
@@ -37,7 +38,8 @@ module sukuna_ptw #(
   output reg  [PADDR_WIDTH-1:2] mem_req_paddr_w_o, /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   input  wire                   mem_req_ready_i,
   input  wire                   mem_resp_valid_i,
-  input  wire [XLEN-1:0]        mem_resp_data_i
+  input  wire [XLEN-1:0]        mem_resp_data_i,
+  input  wire                   mem_resp_err_i
 );
 
   // --------------------------------------------------------------------------
@@ -104,11 +106,13 @@ module sukuna_ptw #(
       resp_paddr_o       <= {PADDR_WIDTH{1'b0}};
       resp_perm_o        <= 7'd0;
       resp_fault_o       <= 1'b0;
+      resp_acc_fault_o   <= 1'b0;
       mem_req_valid_o    <= 1'b0;
       mem_req_paddr_w_o  <= {(PADDR_WIDTH-2){1'b0}};
     end else begin
       // Default transient outputs
-      resp_valid_o <= 1'b0;
+      resp_valid_o     <= 1'b0;
+      resp_acc_fault_o <= 1'b0;
 
       case (state_q)
         S_IDLE: begin
@@ -156,27 +160,26 @@ module sukuna_ptw #(
         S_L2_WAIT: begin
           mem_req_valid_o <= 1'b0;
           if (mem_resp_valid_i) begin
-            if (!pte_v || is_invalid_perm || pte_resv_nz) begin
-              // Page Fault
-              resp_valid_o   <= 1'b1;
-              resp_hart_id_o <= hart_id_q;
-              resp_paddr_o   <= {PADDR_WIDTH{1'b0}};
-              resp_perm_o    <= 7'd0;
-              resp_fault_o   <= 1'b1;
-              state_q        <= S_IDLE;
+            resp_paddr_o <= {pte[PADDR_WIDTH-13+10:28], vaddr_q[29:0]};
+            if (mem_resp_err_i || !pte_v || is_invalid_perm || pte_resv_nz) begin
+              // Bus Error (Access Fault) or Page Fault
+              resp_valid_o     <= 1'b1;
+              resp_hart_id_o   <= hart_id_q;
+              resp_perm_o      <= 7'd0;
+              resp_fault_o     <= 1'b1;
+              resp_acc_fault_o <= mem_resp_err_i;
+              state_q          <= S_IDLE;
             end else if (is_leaf) begin
               // 1GB Gigapage: PPN[1:0] must be zero (pte[27:10] == 0)
               if (pte[27:10] != 18'd0) begin
                 resp_valid_o   <= 1'b1;
                 resp_hart_id_o <= hart_id_q;
-                resp_paddr_o   <= {PADDR_WIDTH{1'b0}};
                 resp_perm_o    <= 7'd0;
                 resp_fault_o   <= 1'b1;
                 state_q        <= S_IDLE;
               end else begin
                 resp_valid_o   <= 1'b1;
                 resp_hart_id_o <= hart_id_q;
-                resp_paddr_o   <= {pte[PADDR_WIDTH-13+10:28], vaddr_q[29:0]};
                 resp_perm_o    <= pte[7:1];
                 resp_fault_o   <= 1'b0;
                 state_q        <= S_IDLE;
@@ -184,7 +187,6 @@ module sukuna_ptw #(
             end else if (nonleaf_bad_flags) begin
               resp_valid_o   <= 1'b1;
               resp_hart_id_o <= hart_id_q;
-              resp_paddr_o   <= {PADDR_WIDTH{1'b0}};
               resp_perm_o    <= 7'd0;
               resp_fault_o   <= 1'b1;
               state_q        <= S_IDLE;
@@ -210,26 +212,25 @@ module sukuna_ptw #(
         S_L1_WAIT: begin
           mem_req_valid_o <= 1'b0;
           if (mem_resp_valid_i) begin
-            if (!pte_v || is_invalid_perm || pte_resv_nz) begin
-              resp_valid_o   <= 1'b1;
-              resp_hart_id_o <= hart_id_q;
-              resp_paddr_o   <= {PADDR_WIDTH{1'b0}};
-              resp_perm_o    <= 7'd0;
-              resp_fault_o   <= 1'b1;
-              state_q        <= S_IDLE;
+            resp_paddr_o <= {pte[PADDR_WIDTH-13+10:19], vaddr_q[20:0]};
+            if (mem_resp_err_i || !pte_v || is_invalid_perm || pte_resv_nz) begin
+              resp_valid_o     <= 1'b1;
+              resp_hart_id_o   <= hart_id_q;
+              resp_perm_o      <= 7'd0;
+              resp_fault_o     <= 1'b1;
+              resp_acc_fault_o <= mem_resp_err_i;
+              state_q          <= S_IDLE;
             end else if (is_leaf) begin
               // 2MB Megapage: PPN[0] must be zero (pte[18:10] == 0)
               if (pte[18:10] != 9'd0) begin
                 resp_valid_o   <= 1'b1;
                 resp_hart_id_o <= hart_id_q;
-                resp_paddr_o   <= {PADDR_WIDTH{1'b0}};
                 resp_perm_o    <= 7'd0;
                 resp_fault_o   <= 1'b1;
                 state_q        <= S_IDLE;
               end else begin
                 resp_valid_o   <= 1'b1;
                 resp_hart_id_o <= hart_id_q;
-                resp_paddr_o   <= {pte[PADDR_WIDTH-13+10:19], vaddr_q[20:0]};
                 resp_perm_o    <= pte[7:1];
                 resp_fault_o   <= 1'b0;
                 state_q        <= S_IDLE;
@@ -237,7 +238,6 @@ module sukuna_ptw #(
             end else if (nonleaf_bad_flags) begin
               resp_valid_o   <= 1'b1;
               resp_hart_id_o <= hart_id_q;
-              resp_paddr_o   <= {PADDR_WIDTH{1'b0}};
               resp_perm_o    <= 7'd0;
               resp_fault_o   <= 1'b1;
               state_q        <= S_IDLE;
@@ -263,19 +263,19 @@ module sukuna_ptw #(
         S_L0_WAIT: begin
           mem_req_valid_o <= 1'b0;
           if (mem_resp_valid_i) begin
-            if (!pte_v || is_invalid_perm || !is_leaf || pte_resv_nz) begin
-              // Level 0 non-leaf or invalid permission is a page fault
-              resp_valid_o   <= 1'b1;
-              resp_hart_id_o <= hart_id_q;
-              resp_paddr_o   <= {PADDR_WIDTH{1'b0}};
-              resp_perm_o    <= 7'd0;
-              resp_fault_o   <= 1'b1;
-              state_q        <= S_IDLE;
+            resp_paddr_o <= {pte[PADDR_WIDTH-13+10:10], vaddr_q[11:0]};
+            if (mem_resp_err_i || !pte_v || is_invalid_perm || !is_leaf || pte_resv_nz) begin
+              // Bus Error (Access Fault) or Level 0 Page Fault
+              resp_valid_o     <= 1'b1;
+              resp_hart_id_o   <= hart_id_q;
+              resp_perm_o      <= 7'd0;
+              resp_fault_o     <= 1'b1;
+              resp_acc_fault_o <= mem_resp_err_i;
+              state_q          <= S_IDLE;
             end else begin
               // Valid 4KB leaf page
               resp_valid_o   <= 1'b1;
               resp_hart_id_o <= hart_id_q;
-              resp_paddr_o   <= {pte[PADDR_WIDTH-13+10:10], vaddr_q[11:0]};
               resp_perm_o    <= pte[7:1];
               resp_fault_o   <= 1'b0;
               state_q        <= S_IDLE;

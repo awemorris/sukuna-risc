@@ -39,6 +39,7 @@ module sukuna_thread_pipe #(
   input  wire                       itlb_hit_i,
   input  wire [PADDR_WIDTH-1:2]     itlb_paddr_w_i,
   input  wire                       itlb_fault_i,
+  input  wire                       itlb_acc_fault_i,
 
   // L1I Cache Interface
   output wire                       l1i_req_valid_o,
@@ -47,6 +48,7 @@ module sukuna_thread_pipe #(
   output wire [PADDR_WIDTH-1:2]     l1i_paddr_w_o,
   input  wire                       l1i_resp_valid_i,
   input  wire [63:0]                l1i_inst_i,
+  input  wire                       l1i_err_i,
   input  wire                       l1i_miss_i,
   output wire                       fence_i_flush_o,
 
@@ -56,7 +58,9 @@ module sukuna_thread_pipe #(
   output wire [VADDR_WIDTH-1:2]     dtlb_vaddr_w_o,
   input  wire                       dtlb_hit_i,
   input  wire [PADDR_WIDTH-1:2]     dtlb_paddr_w_i,
+  input  wire                       dtlb_is_uncached_i,
   input  wire                       dtlb_fault_i,
+  input  wire                       dtlb_acc_fault_i,
 
   // L1D Cache Interface
   output wire                       l1d_req_valid_o,
@@ -127,6 +131,7 @@ module sukuna_thread_pipe #(
   wire            trap_valid;
   wire            trap_is_irq;
   wire            trap_irq_deleg;
+  wire [3:0]      trap_irq_cause;
   wire [3:0]      trap_exc_code;
   wire [5:0]      trap_cause;
   wire [XLEN-1:0] trap_pc;
@@ -171,6 +176,7 @@ module sukuna_thread_pipe #(
   wire [XLEN-1:0] if1_pc;
   wire            if1_odd;
   wire            if1_fault;
+  wire            if1_acc_fault;
   wire            if2_stall_req;
 
   // IF2 -> ID
@@ -178,6 +184,7 @@ module sukuna_thread_pipe #(
   wire [XLEN-1:0] if2_pc0, if2_pc1;
   wire [31:0]     if2_inst0, if2_inst1;
   wire            if2_fault0;
+  wire            if2_acc_fault0;
 
   // ID -> RegFiles
   wire [4:0]      rf_raddr_l0_rs1, rf_raddr_l0_rs2, fpr_raddr_l0_rs3;
@@ -190,7 +197,7 @@ module sukuna_thread_pipe #(
   wire            ex_l0_valid, ex_l1_valid;
   wire [XLEN-1:0] ex_l0_pc, ex_l1_pc;
   wire [31:0]     ex_l0_inst;
-  wire            ex_l0_fetch_fault, ex_l0_illegal, ex_l0_is_fp_mem;
+  wire            ex_l0_fetch_fault, ex_l0_acc_fault, ex_l0_illegal, ex_l0_is_fp_mem;
   wire [4:0]      ex_l0_rd, ex_l1_rd;
   wire [XLEN-1:0] ex_l0_src1, ex_l1_src1;
   wire [XLEN-1:0] ex_l0_src2, ex_l1_src2;
@@ -307,12 +314,14 @@ module sukuna_thread_pipe #(
     .itlb_hit_i       (itlb_hit_i),
     .itlb_paddr_w_i   (itlb_paddr_w_i),
     .itlb_fault_i     (itlb_fault_i),
+    .itlb_acc_fault_i (itlb_acc_fault_i),
     .l1i_req_valid_o  (l1i_req_valid_o),
     .l1i_paddr_w_o    (l1i_paddr_w_o),
     .if1_valid_o      (if1_valid),
     .if1_pc_o         (if1_pc),
     .if1_odd_o        (if1_odd),
-    .if1_fault_o      (if1_fault)
+    .if1_fault_o      (if1_fault),
+    .if1_acc_fault_o  (if1_acc_fault)
   );
 
   // --------------------------------------------------------------------------
@@ -332,14 +341,17 @@ module sukuna_thread_pipe #(
     .if1_pc_i         (if1_pc),
     .if1_odd_i        (if1_odd),
     .if1_fault_i      (if1_fault),
+    .if1_acc_fault_i  (if1_acc_fault),
     .l1i_resp_valid_i (l1i_resp_valid_i),
     .l1i_inst_i       (l1i_inst_i),
+    .l1i_err_i        (l1i_err_i),
     .l1i_miss_i       (l1i_miss_i),
     .if2_stall_req_o  (if2_stall_req),
     .if2_valid0_o     (if2_valid0),
     .if2_pc0_o        (if2_pc0),
     .if2_inst0_o      (if2_inst0),
     .if2_fault0_o     (if2_fault0),
+    .if2_acc_fault0_o (if2_acc_fault0),
     .if2_valid1_o     (if2_valid1),
     .if2_pc1_o        (if2_pc1),
     .if2_inst1_o      (if2_inst1)
@@ -400,6 +412,7 @@ module sukuna_thread_pipe #(
     .if2_pc0_i            (if2_pc0),
     .if2_inst0_i          (if2_inst0),
     .if2_fault0_i         (if2_fault0),
+    .if2_acc_fault0_i     (if2_acc_fault0),
     .if2_valid1_i         (if2_valid1),
     .if2_pc1_i            (if2_pc1),
     .if2_inst1_i          (if2_inst1),
@@ -433,6 +446,7 @@ module sukuna_thread_pipe #(
     .ex_l0_pc_o           (ex_l0_pc),
     .ex_l0_inst_o         (ex_l0_inst),
     .ex_l0_fetch_fault_o  (ex_l0_fetch_fault),
+    .ex_l0_acc_fault_o    (ex_l0_acc_fault),
     .ex_l0_illegal_o      (ex_l0_illegal),
     .ex_l0_is_fp_mem_o    (ex_l0_is_fp_mem),
     .ex_l0_rd_o           (ex_l0_rd),
@@ -493,10 +507,12 @@ module sukuna_thread_pipe #(
     .rst_ni                (rst_ni),
     .stall_i               (stall_ex),
     .flush_i               (flush_ex),
+    .flush_pipe_i          (flush_id),
     .l0_valid_i            (ex_l0_valid),
     .l0_pc_i               (ex_l0_pc),
     .l0_inst_i             (ex_l0_inst),
     .l0_fetch_fault_i      (ex_l0_fetch_fault),
+    .l0_acc_fault_i        (ex_l0_acc_fault),
     .l0_illegal_i          (ex_l0_illegal),
     .l0_is_fp_mem_i        (ex_l0_is_fp_mem),
     .l0_rd_i               (ex_l0_rd),
@@ -578,7 +594,9 @@ module sukuna_thread_pipe #(
     .dtlb_vaddr_w_o        (dtlb_vaddr_w_o),
     .dtlb_hit_i            (dtlb_hit_i),
     .dtlb_paddr_w_i        (dtlb_paddr_w_i),
+    .dtlb_is_uncached_i    (dtlb_is_uncached_i),
     .dtlb_fault_i          (dtlb_fault_i),
+    .dtlb_acc_fault_i      (dtlb_acc_fault_i),
     .l1d_req_valid_o       (l1d_req_valid_o),
     .l1d_req_write_o       (l1d_req_write_o),
     .l1d_req_op_o          (l1d_req_op_o),
@@ -710,6 +728,7 @@ module sukuna_thread_pipe #(
     .trap_valid_o       (trap_valid),
     .trap_is_irq_o      (trap_is_irq),
     .trap_irq_deleg_o   (trap_irq_deleg),
+    .trap_irq_cause_o   (trap_irq_cause),
     .trap_exc_code_o    (trap_exc_code),
     .trap_cause_o       (trap_cause),
     .trap_pc_o          (trap_pc),
@@ -778,6 +797,7 @@ module sukuna_thread_pipe #(
     .exception_valid_i  (trap_valid),
     .exception_is_irq_i (trap_is_irq),
     .exception_irq_deleg_i(trap_irq_deleg),
+    .exception_irq_cause_i(trap_irq_cause),
     .exception_exc_code_i(trap_exc_code),
     .exception_cause_i  (trap_cause),
     .exception_pc_i     (trap_pc),

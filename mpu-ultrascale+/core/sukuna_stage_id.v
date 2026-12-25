@@ -22,6 +22,7 @@ module sukuna_stage_id #(
   input  wire [XLEN-1:0]  if2_pc0_i,
   input  wire [31:0]      if2_inst0_i,
   input  wire             if2_fault0_i,
+  input  wire             if2_acc_fault0_i,
 
   input  wire             if2_valid1_i,
   input  wire [XLEN-1:0]  if2_pc1_i,
@@ -68,6 +69,7 @@ module sukuna_stage_id #(
   output reg  [XLEN-1:0]  ex_l0_pc_o,
   output reg  [31:0]      ex_l0_inst_o,
   output reg              ex_l0_fetch_fault_o,
+  output reg              ex_l0_acc_fault_o,
   output reg              ex_l0_illegal_o,
   output reg              ex_l0_is_fp_mem_o,
   output reg  [4:0]       ex_l0_rd_o,
@@ -346,8 +348,8 @@ module sukuna_stage_id #(
                        l0_int_ld_ok || l0_fp_ld_ok || l0_int_st_ok || l0_fp_st_ok ||
                        l0_br_ok || is_jal0 || l0_jalr_ok || is_lui0 || is_auipc0 ||
                        l0_fence_ok || l0_amo_ok || l0_sys_ok || l0_fp_op_ok || l0_fma_ok;
-  wire l0_illegal_inst = !if2_fault0_i && !l0_legal_op;
-  wire l0_has_id_exc   = if2_fault0_i || l0_illegal_inst;
+  wire l0_illegal_inst = !if2_fault0_i && !if2_acc_fault0_i && !l0_legal_op;
+  wire l0_has_id_exc   = if2_fault0_i || if2_acc_fault0_i || l0_illegal_inst;
 
   wire l0_is_ma  = !l0_has_id_exc && (is_load0 || is_store0 || is_amo0 || is_cbo0);
   wire l0_is_int = !l0_has_id_exc && !l0_is_ma && !is_sys0 && !is_fence0;
@@ -367,7 +369,7 @@ module sukuna_stage_id #(
   wire [XLEN-1:0] imm_l1 = is_store1 ? imm_s1 : imm_i1;
 
   // Dual-Issue Pairing: Lane 0 = legal single-cycle INT ALU (no l0_legal_op / is_cbo0 chain!), Lane 1 = Integer Load/Store, no RAW/WAW
-  wire l0_dual_elig = !if2_fault0_i && (
+  wire l0_dual_elig = !if2_fault0_i && !if2_acc_fault0_i && (
                       is_lui0 || is_auipc0 ||
                       (is_op_imm0 && (funct3_0 != 3'b001) && (funct3_0 != 3'b101)) ||
                       (is_opi32_0 && (funct3_0 == 3'b000)) ||
@@ -543,6 +545,7 @@ module sukuna_stage_id #(
       ex_l0_pc_o           <= {XLEN{1'b0}};
       ex_l0_inst_o         <= 32'h00000013;
       ex_l0_fetch_fault_o  <= 1'b0;
+      ex_l0_acc_fault_o    <= 1'b0;
       ex_l0_illegal_o      <= 1'b0;
       ex_l0_is_fp_mem_o    <= 1'b0;
       ex_l0_rd_o           <= 5'd0;
@@ -604,6 +607,7 @@ module sukuna_stage_id #(
         ex_l0_pc_o           <= if2_pc0_i;
         ex_l0_inst_o         <= if2_inst0_i;
         ex_l0_fetch_fault_o  <= if2_fault0_i;
+        ex_l0_acc_fault_o    <= if2_acc_fault0_i;
         ex_l0_illegal_o      <= l0_illegal_inst;
         ex_l0_is_fp_mem_o    <= !l0_has_id_exc && (is_fp_load0 || is_fp_store0);
         ex_l0_rd_o           <= (!l0_has_id_exc && l0_writes_rd) ? if2_inst0_i[11:7] : 5'd0;

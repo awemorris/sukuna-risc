@@ -26,6 +26,7 @@ module sukuna_l2_arbiter #(
   output wire [NUM_HARTS-1:0]                 l1i_req_ready_o,
   output wire [NUM_HARTS-1:0]                 l1i_resp_valid_o,
   output wire [NUM_HARTS*CACHE_LINE_BITS-1:0] l1i_line_data_o,
+  output wire [NUM_HARTS-1:0]                 l1i_resp_err_o,
 
   // NUM_HARTS x L1D Miss/Store-Buffer Requests
   input  wire [NUM_HARTS-1:0]                 l1d_req_valid_i,
@@ -48,6 +49,7 @@ module sukuna_l2_arbiter #(
   output wire                                 ptw_req_ready_o,
   output wire                                 ptw_resp_valid_o,
   output wire [`XLEN-1:0]                     ptw_data_o,
+  output wire                                 ptw_resp_err_o,
 
   // NUM_HARTS x Zicbom Cache-Block Management Requests
   input  wire [NUM_HARTS-1:0]                 cbo_req_valid_i,
@@ -79,9 +81,11 @@ module sukuna_l2_arbiter #(
   // 1. Registered Response Distribution
   // --------------------------------------------------------------------------
   reg [NUM_HARTS-1:0]       l1i_resp_valid_q;
+  reg [NUM_HARTS-1:0]       l1i_resp_err_q;
   reg [NUM_HARTS-1:0]       l1d_resp_valid_q;
   reg [NUM_HARTS-1:0]       l1d_resp_err_q;
   reg                       ptw_resp_valid_q;
+  reg                       ptw_resp_err_q;
   reg [NUM_HARTS-1:0]       cbo_resp_valid_q;
   reg [2:0]                 ptw_dw_q;
   reg [CACHE_LINE_BITS-1:0] resp_rdata_q;
@@ -90,19 +94,23 @@ module sukuna_l2_arbiter #(
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       l1i_resp_valid_q <= {NUM_HARTS{1'b0}};
+      l1i_resp_err_q   <= {NUM_HARTS{1'b0}};
       l1d_resp_valid_q <= {NUM_HARTS{1'b0}};
       l1d_resp_err_q   <= {NUM_HARTS{1'b0}};
       ptw_resp_valid_q <= 1'b0;
+      ptw_resp_err_q   <= 1'b0;
       cbo_resp_valid_q <= {NUM_HARTS{1'b0}};
       resp_rdata_q     <= {CACHE_LINE_BITS{1'b0}};
     end else begin
       for (rh = 0; rh < NUM_HARTS; rh = rh + 1) begin
         l1i_resp_valid_q[rh] <= l2_resp_valid_i && (l2_resp_source_i == rh[3:0]);
+        l1i_resp_err_q[rh]   <= l2_resp_valid_i && (l2_resp_source_i == rh[3:0]) && l2_resp_err_i;
         l1d_resp_valid_q[rh] <= l2_resp_valid_i && (l2_resp_source_i == (SRC_L1D_BASE + rh[3:0]));
         l1d_resp_err_q[rh]   <= l2_resp_valid_i && (l2_resp_source_i == (SRC_L1D_BASE + rh[3:0])) && l2_resp_err_i;
         cbo_resp_valid_q[rh] <= l2_resp_valid_i && (l2_resp_source_i == (SRC_CBO_BASE + rh[3:0]));
       end
       ptw_resp_valid_q <= l2_resp_valid_i && (l2_resp_source_i == SRC_PTW);
+      ptw_resp_err_q   <= l2_resp_valid_i && (l2_resp_source_i == SRC_PTW) && l2_resp_err_i;
       if (l2_resp_valid_i) begin
         resp_rdata_q <= l2_resp_rdata_i;
       end
@@ -110,9 +118,11 @@ module sukuna_l2_arbiter #(
   end
 
   assign l1i_resp_valid_o = l1i_resp_valid_q;
+  assign l1i_resp_err_o   = l1i_resp_err_q;
   assign l1d_resp_valid_o = l1d_resp_valid_q;
   assign l1d_resp_err_o   = l1d_resp_err_q;
   assign ptw_resp_valid_o = ptw_resp_valid_q;
+  assign ptw_resp_err_o   = ptw_resp_err_q;
   assign cbo_resp_valid_o = cbo_resp_valid_q;
   assign l1i_line_data_o  = {NUM_HARTS{resp_rdata_q}};
   assign l1d_rline_data_o = {NUM_HARTS{resp_rdata_q}};

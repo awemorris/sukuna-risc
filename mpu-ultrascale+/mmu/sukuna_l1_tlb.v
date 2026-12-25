@@ -12,7 +12,9 @@ module sukuna_l1_tlb #(
   parameter NUM_ENTRIES = `L1_TLB_ENTRIES,
   parameter VADDR_WIDTH = `VADDR_WIDTH,
   parameter PADDR_WIDTH = `PADDR_WIDTH,
-  parameter IS_ITLB     = 0
+  parameter IS_ITLB     = 0,
+  parameter [PADDR_WIDTH-1:0] DDR_BASE = `SUKUNA_DDR_BASE,
+  parameter [PADDR_WIDTH-1:0] DDR_END  = `SUKUNA_DDR_END
 )(
   input  wire                   clk_i,
   input  wire                   rst_ni,
@@ -30,7 +32,9 @@ module sukuna_l1_tlb #(
   input  wire [VADDR_WIDTH-1:2] vaddr_w_i,
   output wire                   hit_o,
   output wire [PADDR_WIDTH-1:2] paddr_w_o,
+  output wire                   is_uncached_o,
   output wire                   page_fault_o,
+  output wire                   acc_fault_o,
 
   // L2-TLB Refill Interface (on L1 miss)
   output wire                   refill_req_o,
@@ -39,6 +43,7 @@ module sukuna_l1_tlb #(
   input  wire [PADDR_WIDTH-1:2] refill_paddr_w_i,
   input  wire [6:0]             refill_perm_i,    // {D, A, G, U, X, W, R}
   input  wire                   refill_fault_i,
+  input  wire                   refill_acc_fault_i,
 
   // Flush Interface (SFENCE.VMA)
   input  wire                   flush_i
@@ -48,8 +53,12 @@ module sukuna_l1_tlb #(
   // CAM Entry Storage (4 Entries; faults are NEVER cached in CAM!)
   // --------------------------------------------------------------------------
   reg [NUM_ENTRIES-1:0]      entry_valid_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  // Pre-registered per-entry ASID/Global match (satp writes flush pipeline >= 5 cycles -> 0 stale cycles, -4 LUTs!)
+  // Pre-registered per-entry ASID/Global match & DDR PMA attribute (cuts 3 LUT6 levels off DTLB->AGU @ 400 MHz!)
   reg [NUM_ENTRIES-1:0]      entry_asid_match_q;
+  reg [NUM_ENTRIES-1:0]      entry_is_ddr_q;
+
+  wire [PADDR_WIDTH-1:0]     refill_pa_full = {refill_paddr_w_i, 2'b00};
+  wire                       refill_is_ddr  = (refill_pa_full >= DDR_BASE) && (refill_pa_full < DDR_END);
 
   localparam CAM_ENTRY_WIDTH = 27 + (PADDR_WIDTH-12) + 16 + 7;
   wire [CAM_ENTRY_WIDTH-1:0] cam_entry_rdata [0:NUM_ENTRIES-1];
@@ -73,6 +82,7 @@ module sukuna_l1_tlb #(
   reg                        refill_busy_q;
   reg [VADDR_WIDTH-1:2]      refill_vaddr_w_q;
   reg                        refill_fault_hold_q;
+  reg                        refill_acc_fault_hold_q;
 
   genvar ge;
   generate
@@ -176,9 +186,16 @@ module sukuna_l1_tlb #(
   // PADDR: Page offset [11:2] is always vaddr_w_i[11:2]
   assign paddr_w_o = {final_paddr_hi, vaddr_w_i[11:2]};
 
-  // Page Fault: canonical error, transient PTW fault, or parallel per-entry Sv39 permission fault
+  // Fast pre-computed PMA is_uncached (1 LUT6 after match_vec instead of 4 LUT6s after paddr_w_o!)
+  wire [PADDR_WIDTH-1:0] bare_pa_full = {vaddr_w_i[PADDR_WIDTH-1:2], 2'b00};
+  wire bare_is_ddr  = (bare_pa_full >= DDR_BASE) && (bare_pa_full < DDR_END);
+  wire cam_is_ddr   = |(match_vec & entry_is_ddr_q);
+  assign is_uncached_o = !(is_bare ? bare_is_ddr : cam_is_ddr);
+
+  // Page Fault / PTW Access Fault (acc_fault_o is subset of page_fault_o when PTW bus error occurred)
   assign page_fault_o = lookup_valid_i && !is_bare &&
                         (!canonical_ok || fault_hold_match || (|match_fault_vec));
+  assign acc_fault_o  = lookup_valid_i && !is_bare && fault_hold_match && refill_acc_fault_hold_q;
 
   // Refill request to L2-TLB on Sv39 miss (level-held while refill_busy_q=1 so concurrent multi-hart misses never drop!)
   assign refill_req_o     = refill_busy_q;
@@ -192,17 +209,20 @@ module sukuna_l1_tlb #(
     if (!rst_ni) begin
       entry_valid_q       <= {NUM_ENTRIES{1'b0}};
       entry_asid_match_q  <= {NUM_ENTRIES{1'b0}};
+      entry_is_ddr_q      <= {NUM_ENTRIES{1'b0}};
       repl_ptr_q          <= {PTR_BITS{1'b0}};
       pending_vaddr_w_q   <= {(VADDR_WIDTH-2){1'b0}};
       refill_asid_q       <= 16'd0;
       refill_busy_q       <= 1'b0;
-      refill_vaddr_w_q    <= {(VADDR_WIDTH-2){1'b0}};
-      refill_fault_hold_q <= 1'b0;
+      refill_vaddr_w_q        <= {(VADDR_WIDTH-2){1'b0}};
+      refill_fault_hold_q     <= 1'b0;
+      refill_acc_fault_hold_q <= 1'b0;
     end else begin
       // Update pre-registered per-entry ASID/Global match (1 cycle after satp_asid_i changes; 1 immediately on install)
       for (ei = 0; ei < NUM_ENTRIES; ei = ei + 1) begin
         if (cam_entry_wen[ei]) begin
           entry_asid_match_q[ei] <= 1'b1;
+          entry_is_ddr_q[ei]     <= refill_is_ddr;
         end else begin
           entry_asid_match_q[ei] <= entry_perm_q[ei][4] || (entry_asid_q[ei] == satp_asid_i);
         end
@@ -212,12 +232,14 @@ module sukuna_l1_tlb #(
       if (flush_i) begin
         entry_valid_q       <= {NUM_ENTRIES{1'b0}};
         entry_asid_match_q  <= {NUM_ENTRIES{1'b0}};
-        refill_busy_q       <= 1'b0;
-        refill_fault_hold_q <= 1'b0;
+        refill_busy_q           <= 1'b0;
+        refill_fault_hold_q     <= 1'b0;
+        refill_acc_fault_hold_q <= 1'b0;
       end else begin
         // Clear transient fault hold on any active lookup (consumed or redirected to new VPN)
         if (lookup_valid_i && refill_fault_hold_q) begin
-          refill_fault_hold_q <= 1'b0;
+          refill_fault_hold_q     <= 1'b0;
+          refill_acc_fault_hold_q <= 1'b0;
         end
 
         // Capture vaddr & ASID whenever not busy and not holding a pending fault (decoupled CE!)
@@ -238,7 +260,8 @@ module sukuna_l1_tlb #(
           refill_busy_q <= 1'b0;
           if (refill_fault_i) begin
             // NEVER cache faulting walk in CAM; hold transiently until consumed!
-            refill_fault_hold_q <= 1'b1;
+            refill_fault_hold_q     <= 1'b1;
+            refill_acc_fault_hold_q <= refill_acc_fault_i;
           end else if (refill_asid_ok) begin
             entry_valid_q[repl_ptr_q] <= 1'b1;
             repl_ptr_q                <= repl_ptr_q + 1'b1;

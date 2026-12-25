@@ -53,7 +53,9 @@ module sukuna_agu_eu #(
   output wire [VADDR_WIDTH-1:2] dtlb_vaddr_w_o,
   input  wire                   dtlb_hit_i,
   input  wire [PADDR_WIDTH-1:2] dtlb_paddr_w_i,
+  input  wire                   dtlb_is_uncached_i,
   input  wire                   dtlb_fault_i,
+  input  wire                   dtlb_acc_fault_i,
 
   // Dedicated L1D Port (Word-aligned address & byte-enable)
   output wire                   l1d_req_valid_o,
@@ -258,9 +260,8 @@ module sukuna_agu_eu #(
   wire snoop_s1_hit  = snoop_inv_valid_i && (snoop_inv_paddr_w_i[11:6] == s1_vaddr_w_q[11:6]);
   wire sc_match      = res_valid_q && !snoop_res_hit && (res_paddr_w_q == store_paddr_w_q);
 
-  // Physical Memory Attribute (PMA): Full PA check against cacheable DDR window [DDR_BASE, DDR_END)
-  wire [PADDR_WIDTH-1:0] dtlb_paddr_full = {dtlb_paddr_w_i, 2'b00};
-  wire is_uncached = (dtlb_paddr_full < DDR_BASE) || (dtlb_paddr_full >= DDR_END);
+  // Physical Memory Attribute (PMA): Pre-computed in DTLB against [DDR_BASE, DDR_END) for 400 MHz closure
+  wire is_uncached = dtlb_is_uncached_i;
 
   // L1D Request Driving (driven during MA1, SC check, or AMO STORE)
   wire is_amo_or_sc_req      = (agu_state_q == S_AGU_STORE) || (agu_state_q == S_AGU_SC);
@@ -523,8 +524,9 @@ module sukuna_agu_eu #(
   wire s1_dtlb_fault = s1_valid_q && !s1_misaligned_q && dtlb_hit_i && dtlb_fault_i;
   wire s1_has_exc    = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_valid_q &&
                        (s1_misaligned_q || s1_dtlb_fault);
-  wire [5:0]      s1_exc_cause = s1_misaligned_q ? (s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED) :
-                                                   ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_PAGE_FAULT : `EXC_LOAD_PAGE_FAULT);
+  wire [5:0]      s1_exc_cause = s1_misaligned_q  ? (s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED) :
+                                 dtlb_acc_fault_i ? ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT) :
+                                                    ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_PAGE_FAULT : `EXC_LOAD_PAGE_FAULT);
   wire [XLEN-1:0] s1_vaddr_full = {s1_vaddr_w_q, s1_addr_lsb_q[1:0]};
 
   // Zicbom Stage-1 capture & registered PA window check (0 DTLB PA bits on buf_* or cbo_active!)
@@ -560,7 +562,7 @@ module sukuna_agu_eu #(
   // Pre-computed datapath clock enables (0 logic levels from l1d_resp_valid_i / snoop / req_valid_i)
   wire s1_accept_rdy = (agu_state_q == S_AGU_IDLE) && !s1_valid_q && !s2_valid_q && !sc_failed_q && !cbo_active_q;
   wire s2_load_en    = (agu_state_q == S_AGU_IDLE) && s1_valid_q && !s2_valid_q && !s1_is_cbo_q;
-  wire buf_data_en   = (agu_state_q == S_AGU_IDLE) ? (s2_valid_q && !s2_is_alu_amo_q) :
+  wire buf_data_en   = (agu_state_q == S_AGU_IDLE) ? s2_valid_q :
                                                      (agu_state_q != S_AGU_ALU);
   wire amo_rdata_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_alu_amo_q;
   wire res_paddr_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_lr_q;
@@ -585,7 +587,7 @@ module sukuna_agu_eu #(
 
   wire buf_val_if_l1d_resp = s1_has_exc || cbo_done || (
     (agu_state_q == S_AGU_IDLE) ?
-    (s2_valid_q && !s2_is_alu_amo_q && (!s2_is_uncached_q || uncached_resp_valid_i)) :
+    (s2_valid_q && (!s2_is_alu_amo_q || l1d_resp_err_i) && (!s2_is_uncached_q || uncached_resp_valid_i)) :
     (agu_state_q == S_AGU_SC) ? !sc_match : (agu_state_q == S_AGU_STORE));
   wire buf_val_if_no_l1d_resp = s1_has_exc || cbo_done || (
     (agu_state_q == S_AGU_IDLE) ?
@@ -596,7 +598,7 @@ module sukuna_agu_eu #(
 
   wire [1:0] state_idle_no_s2 = (s1_valid_q && s1_is_sc && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i) ? S_AGU_SC : S_AGU_IDLE;
   wire [1:0] state_if_l1d_resp = (agu_state_q == S_AGU_IDLE) ?
-    (s2_valid_q ? ((s2_is_alu_amo_q && (!s2_is_uncached_q || uncached_resp_valid_i)) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
+    (s2_valid_q ? ((s2_is_alu_amo_q && !l1d_resp_err_i && (!s2_is_uncached_q || uncached_resp_valid_i)) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
     (agu_state_q == S_AGU_SC) ? (!sc_match ? S_AGU_IDLE : (l1d_req_ready_i ? S_AGU_STORE : S_AGU_SC)) :
     (agu_state_q == S_AGU_ALU) ? S_AGU_STORE : S_AGU_IDLE;
   wire [1:0] state_if_no_l1d_resp = (agu_state_q == S_AGU_IDLE) ?

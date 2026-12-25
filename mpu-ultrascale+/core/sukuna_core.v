@@ -73,6 +73,7 @@ module sukuna_core #(
   wire [NUM_HARTS-1:0]                 itlb_hit;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] itlb_paddr_w;
   wire [NUM_HARTS-1:0]                 itlb_fault;
+  wire [NUM_HARTS-1:0]                 itlb_acc_fault;
 
   // L1I lines (word-aligned)
   wire [NUM_HARTS-1:0]                 l1i_req_valid;
@@ -81,6 +82,7 @@ module sukuna_core #(
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1i_paddr_w;
   wire [NUM_HARTS-1:0]                 l1i_resp_valid;
   wire [NUM_HARTS*64-1:0]              l1i_inst;
+  wire [NUM_HARTS-1:0]                 l1i_err;
   wire [NUM_HARTS-1:0]                 l1i_miss;
 
   // L1-DTLB lines (word-aligned)
@@ -89,7 +91,9 @@ module sukuna_core #(
   wire [NUM_HARTS*(VADDR_WIDTH-2)-1:0] dtlb_vaddr_w;
   wire [NUM_HARTS-1:0]                 dtlb_hit;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] dtlb_paddr_w;
+  wire [NUM_HARTS-1:0]                 dtlb_is_uncached;
   wire [NUM_HARTS-1:0]                 dtlb_fault;
+  wire [NUM_HARTS-1:0]                 dtlb_acc_fault;
 
   // L1D lines (word-aligned & byte-enables)
   wire [NUM_HARTS-1:0]                 l1d_req_valid;
@@ -138,6 +142,7 @@ module sukuna_core #(
   wire                   ptw_mem_req_ready;
   wire                   ptw_mem_resp_valid;
   wire [XLEN-1:0]        ptw_mem_resp_data;
+  wire                   ptw_mem_resp_err;
 
   // Registered per-Hart store-pipeline drain status
   reg [NUM_HARTS-1:0] l1d_sbuf_all_empty_q;
@@ -294,6 +299,7 @@ module sukuna_core #(
         .itlb_hit_i            (itlb_hit[h]),
         .itlb_paddr_w_i        (itlb_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .itlb_fault_i          (itlb_fault[h]),
+        .itlb_acc_fault_i      (itlb_acc_fault[h]),
 
         .l1i_req_valid_o       (l1i_req_valid[h]),
         .l1i_stall_o           (l1i_stall[h]),
@@ -301,6 +307,7 @@ module sukuna_core #(
         .l1i_paddr_w_o         (l1i_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1i_resp_valid_i      (l1i_resp_valid[h]),
         .l1i_inst_i            (l1i_inst[h*64 +: 64]),
+        .l1i_err_i             (l1i_err[h]),
         .l1i_miss_i            (l1i_miss[h]),
         .fence_i_flush_o       (fence_i_flush[h]),
 
@@ -309,7 +316,9 @@ module sukuna_core #(
         .dtlb_vaddr_w_o        (dtlb_vaddr_w[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .dtlb_hit_i            (dtlb_hit[h]),
         .dtlb_paddr_w_i        (dtlb_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
+        .dtlb_is_uncached_i    (dtlb_is_uncached[h]),
         .dtlb_fault_i          (dtlb_fault[h]),
+        .dtlb_acc_fault_i      (dtlb_acc_fault[h]),
 
         .l1d_req_valid_o       (l1d_req_valid[h]),
         .l1d_req_write_o       (l1d_req_write[h]),
@@ -379,12 +388,15 @@ module sukuna_core #(
     .itlb_hit_o           (itlb_hit),
     .itlb_paddr_w_o       (itlb_paddr_w),
     .itlb_page_fault_o    (itlb_fault),
+    .itlb_acc_fault_o     (itlb_acc_fault),
     .dtlb_lookup_valid_i  (dtlb_lookup_valid),
     .dtlb_is_store_i      (dtlb_is_store),
     .dtlb_vaddr_w_i       (dtlb_vaddr_w),
     .dtlb_hit_o           (dtlb_hit),
     .dtlb_paddr_w_o       (dtlb_paddr_w),
+    .dtlb_is_uncached_o   (dtlb_is_uncached),
     .dtlb_page_fault_o    (dtlb_fault),
+    .dtlb_acc_fault_o     (dtlb_acc_fault),
     .satp_i               (satp_flat),
     .itlb_priv_i          (itlb_priv_flat),
     .dtlb_priv_i          (dtlb_priv_flat),
@@ -395,7 +407,8 @@ module sukuna_core #(
     .ptw_mem_req_paddr_w_o(ptw_mem_req_paddr_w),
     .ptw_mem_req_ready_i  (ptw_mem_req_ready),
     .ptw_mem_resp_valid_i (ptw_mem_resp_valid),
-    .ptw_mem_resp_data_i  (ptw_mem_resp_data)
+    .ptw_mem_resp_data_i  (ptw_mem_resp_data),
+    .ptw_mem_resp_err_i   (ptw_mem_resp_err)
   );
 
   // --------------------------------------------------------------------------
@@ -415,6 +428,7 @@ module sukuna_core #(
     .fetch_paddr_w_i      (l1i_paddr_w),
     .fetch_resp_valid_o   (l1i_resp_valid),
     .fetch_inst_o         (l1i_inst),
+    .fetch_err_o          (l1i_err),
     .fetch_miss_o         (l1i_miss),
     .mem_req_valid_i      (l1d_req_valid),
     .mem_req_write_i      (l1d_req_write),
@@ -435,6 +449,7 @@ module sukuna_core #(
     .ptw_req_ready_o      (ptw_mem_req_ready),
     .ptw_resp_valid_o     (ptw_mem_resp_valid),
     .ptw_data_o           (ptw_mem_resp_data),
+    .ptw_resp_err_o       (ptw_mem_resp_err),
     .cbo_req_valid_i      (cbo_req_valid),
     .cbo_req_op_i         (cbo_req_op),
     .cbo_paddr_w_i        (cbo_paddr_w),

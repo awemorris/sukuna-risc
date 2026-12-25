@@ -623,7 +623,14 @@ UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna
   - PLIC の Claim 読出しで `pending_q && !claimed_q` を原子的に再検証し、Claim 成立時に同一 ID を保持する全コンテキスト候補と進行中スキャンを無効化（および Complete 時の対象コンテキスト enable 検証 `r-3`）。
 - **フル物理アドレス PMA & バスエラー伝播 (`S-8`, `m-9`, `m-10`)**:
   - `sukuna_defines.vh` に `SUKUNA_DDR_BASE = 40'h00_8000_0000` / `SUKUNA_DDR_END = 40'h00_C000_0000` を定義し、AGU の `is_uncached` と Zicbom `cbo_line_is_ddr` をフル PA 範囲比較化。オンチップ CLINT/PLIC デコードも `sel_addr[63:32] == 0` を要求し、4 GiB 超 PCIe 64-bit MMIO とのエイリアシング・誤キャッシュを完全防止。
-  - BIU → L2 → L2 Arbiter → L1D → AGU へキャッシュラインリフィル時の AXI4 `rresp` エラーを伝播し、DECERR/SLVERR で Load/Store Access Fault（cause 5/7）を発生（エラーラインは L2/L1D へ未登録）。
+  - BIU → L2 → L2 Arbiter → L1D/L1I/PTW → AGU/IF2/MMU へキャッシュラインリフィル時の AXI4 `rresp` エラーを完全伝播し、DECERR/SLVERR 時にエラーラインを L2/L1D/L1I/TLB へ未登録としたうえで精密アクセスフォルトを送出：
+    - ロード / LR: Load Access Fault（cause 5、`mtval` = 仮想アドレス）
+    - ALU AMO（`amoadd.d` 等）: Store/AMO Access Fault（cause 7、`mtval` = 仮想アドレス、AMO ロック即解放）
+    - 命令フェッチ: Instruction Access Fault（cause 1、`mtval` = フェッチ PC）
+    - Sv39 PTW ページテーブル読出し: 要求種別に応じた Access Fault（I-fetch: cause 1、Load: cause 5、Store/AMO/CBO: cause 7、`mtval` = 仮想アドレス）
+  - **非同期ライト系バスエラー方針（`m-10` 補足、RISC-V Unprivileged §1.6 / Privileged §3.6・§3.6.1 準拠）**:
+    - **(a) ストア・ライトミス時のリフィル（write-allocate）バスエラー**: **例外なし（精密／不精密とも非発行）・エラーログ CSR なし**。L2 はライン登録を抑止（`is_refill_wr` 無効化・`victim_ptr_q` 非更新）し、汚染ラインがキャッシュへ登録されることを防止します。L1D は 4 エントリ・ライトスルーストアバッファを持つためストア命令は L2 リフィル前にリタイア済みであり、RISC-V Unprivileged §1.6（精密例外境界）および Privileged §3.6 / §3.6.1（PMA 領域契約）上、リタイア後の非同期ストアエラーを精密トラップとして送出せず、有効 DDR4 PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)` の範囲外へのキャッシュ可能アクセス自体を `S-8` で禁止しています。
+    - **(b) Dirty キャッシュライン書き戻し（eviction / `cbo.clean` / `cbo.flush`）バスエラー**: **例外なし・エラーログ CSR なし**。BIU は AXI4 `B` チャネル応答（`m_axi_bresp`）を受理してハンドシェイクを完了し L2 を `S_IDLE` へ戻します。Dirty ラインの生成は有効な DDR4 UMA PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)`（`0x0_8000_0000..0x0_BFFF_FFFF`）に厳密限定され（Privileged §3.6.1）、eviction 書き戻しはラインを汚した元ストア命令とは非同期に発生するためです（Unprivileged §1.6）。
   - CLINT `mtimecmp`/`mtime`/`msip` 書込で `req_wstrb_i` バイトストローブを厳密適用。
 - **RISC-V 特権・CSR・MMU 厳密準拠 (`S-4`, `S-6`, `m-1`〜`m-8`, `r-1`, `r-4`, `r-5`, `r-6`)**:
   - `sys_ma_stall` に `sys_csr_wen_q` を追加し、連続 CSR 書込→読出しで WB コミット後の最新値を保証。

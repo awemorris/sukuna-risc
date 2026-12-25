@@ -20,12 +20,14 @@ module sukuna_stage_ex #(
   // Pipeline flow controls
   input  wire                   stall_i,
   input  wire                   flush_i,
+  input  wire                   flush_pipe_i,
 
   // Lane 0 Bus from ID (older)
   input  wire                   l0_valid_i,
   input  wire [XLEN-1:0]        l0_pc_i,
   input  wire [31:0]            l0_inst_i,
   input  wire                   l0_fetch_fault_i,
+  input  wire                   l0_acc_fault_i,
   input  wire                   l0_illegal_i,
   input  wire                   l0_is_fp_mem_i,
   input  wire [4:0]             l0_rd_i,
@@ -125,7 +127,9 @@ module sukuna_stage_ex #(
   output wire [VADDR_WIDTH-1:2] dtlb_vaddr_w_o,
   input  wire                   dtlb_hit_i,
   input  wire [PADDR_WIDTH-1:2] dtlb_paddr_w_i,
+  input  wire                   dtlb_is_uncached_i,
   input  wire                   dtlb_fault_i,
+  input  wire                   dtlb_acc_fault_i,
 
   // L1D Cache Interface
   output wire                   l1d_req_valid_o,
@@ -401,9 +405,9 @@ module sukuna_stage_ex #(
   // Cycle 2: Commit csr_rdata_q to result_o & csr_calc_wdata to sys_csr_wdata_q
   // RISC-V Spec §9.1: CSRRS/CSRRC suppresses write iff rs1==x0 (or uimm==0), NOT runtime value!
   // --------------------------------------------------------------------------
-  wire is_csr_op  = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i &&
+  wire is_csr_op  = l0_valid_i && !l0_fetch_fault_i && !l0_acc_fault_i && !l0_illegal_i &&
                     (l0_sys_op_i == `SYS_CSRRW || l0_sys_op_i == `SYS_CSRRS || l0_sys_op_i == `SYS_CSRRC);
-  wire is_priv_op = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i && (l0_sys_op_i == `SYS_PRIV);
+  wire is_priv_op = l0_valid_i && !l0_fetch_fault_i && !l0_acc_fault_i && !l0_illegal_i && (l0_sys_op_i == `SYS_PRIV);
 
   wire csr_w_is_zero     = l0_csr_is_imm_i ? (l0_imm_i[4:0] == 5'd0) : (l0_rs1_i == 5'd0);
   wire csr_intends_write = (l0_sys_op_i == `SYS_CSRRW) || !csr_w_is_zero;
@@ -473,26 +477,27 @@ module sukuna_stage_ex #(
   wire illegal_priv   = illegal_mret || illegal_sret || illegal_sfence;
   wire csr_illegal    = is_csr_op && csr_done_q && csr_illegal_q;
 
-  wire l0_fetch_fault = l0_valid_i && l0_fetch_fault_i;
-  wire l0_illegal_exc = l0_valid_i && (l0_illegal_i || fp_fs_exc || fp_rm_exc || cbo_illegal || illegal_priv || csr_illegal);
+  wire l0_acc_fault   = l0_valid_i && l0_acc_fault_i;
+  wire l0_fetch_fault = l0_valid_i && l0_fetch_fault_i && !l0_acc_fault_i;
+  wire l0_illegal_exc = l0_valid_i && !l0_acc_fault_i && (l0_illegal_i || fp_fs_exc || fp_rm_exc || cbo_illegal || illegal_priv || csr_illegal);
 
   // Forward declarations for branch/jump target misalignment (m-4: IALIGN=32)
-  wire            br_misaligned;
   wire [XLEN-1:0] br_target_raw;
 
-  wire [5:0] priv_cause = l0_fetch_fault ? `EXC_INST_PAGE_FAULT :
+  wire [5:0] priv_cause = l0_acc_fault   ? `EXC_INST_ACCESS_FAULT :
+                          l0_fetch_fault ? `EXC_INST_PAGE_FAULT :
                           l0_illegal_exc ? `EXC_ILLEGAL_INST :
                           is_ecall       ? ((priv_mode_i == 2'b11) ? `EXC_ECALL_M :
                                             (priv_mode_i == 2'b01) ? `EXC_ECALL_S : `EXC_ECALL_U) :
                           is_ebreak      ? `EXC_BREAKPOINT :
-                          br_misaligned  ? `EXC_INST_ADDR_MISALIGNED : 6'd0;
+                                           `EXC_INST_ADDR_MISALIGNED;
 
-  wire priv_has_exc = l0_fetch_fault || l0_illegal_exc || is_ecall || is_ebreak;
-  wire any_l0_exc   = priv_has_exc || br_misaligned;
-  wire [XLEN-1:0] priv_tval = (l0_fetch_fault || is_ebreak) ? l0_pc_i :
-                              l0_illegal_exc                ? {32'd0, l0_inst_i} :
-                              br_misaligned                 ? br_target_raw :
-                                                              {XLEN{1'b0}};
+  wire priv_has_exc = l0_acc_fault || l0_fetch_fault || l0_illegal_exc || is_ecall || is_ebreak;
+  // Decouple priv_tval from cmp_ltu (br_misaligned): select br_target_raw on FF-only (is_branch0||is_jump0)!
+  wire [XLEN-1:0] priv_tval = (l0_acc_fault || l0_fetch_fault || is_ebreak) ? l0_pc_i :
+                              l0_illegal_exc                                ? {32'd0, l0_inst_i} :
+                              (is_branch0 || is_jump0)                      ? br_target_raw :
+                                                                              {XLEN{1'b0}};
 
   // --------------------------------------------------------------------------
   // Control Flow: Branch Condition & Jump Evaluation (Pre-evaluated cb0/cb1!)
@@ -526,7 +531,9 @@ module sukuna_stage_ex #(
     end
   end
 
-  wire br_go_en = l0_valid_i && !priv_has_exc && !ex_freeze && !flush_i;
+  // Decouple br_go_en from trap_flush (flush_i = trap_flush || flush_pipe_i); redirect_valid_q & flush_pipe_q OR with trap_flush!
+  // Pre-combine br_go_en && !br_target_bit1 before cmp_ltu so addsub_cb hits only 1 LUT3!
+  wire br_go_en = l0_valid_i && !priv_has_exc && !ex_freeze && !flush_pipe_i;
 
   // --------------------------------------------------------------------------
   // INT-EU Operand Routing (Lane 0 only — 0-MUX direct from fwd_l0_src1/2!)
@@ -607,14 +614,21 @@ module sukuna_stage_ex #(
     .co()
   );
 
-  wire br_taken_raw   = cmp_ltu ? br_take_if_ltu1 : br_take_if_ltu0;
   // Fast 1-LUT4 target bit[1] check (no 64-bit carry dependency!) for IALIGN=32 misaligned trap (m-4)
   assign br_target_bit1      = (branch_base[1] ^ l0_imm_i[1]) ^ (branch_base[0] & l0_imm_i[0]);
   assign br_target_raw       = (l0_jump_type_i == `JUMP_JALR) ? {calc_target_pc[XLEN-1:1], 1'b0} : calc_target_pc;
-  assign br_misaligned       = l0_valid_i && !l0_fetch_fault_i && !l0_illegal_i &&
-                               (is_branch0 || is_jump0) && br_taken_raw && br_target_bit1;
-  assign branch_mispredict_o = br_go_en && br_taken_raw && !br_target_bit1;
+  wire br_misal_pre          = l0_valid_i && !l0_fetch_fault_i && !l0_acc_fault_i && !l0_illegal_i &&
+                               (is_branch0 || is_jump0) && br_target_bit1;
+  wire br_go_valid           = br_go_en && !br_target_bit1;
+  wire br_misp_d_1           = br_go_valid && br_take_if_ltu1;
+  wire br_misp_d_0           = br_go_valid && br_take_if_ltu0;
+  assign branch_mispredict_o = cmp_ltu ? br_misp_d_1 : br_misp_d_0;
   assign branch_target_o     = br_target_raw;
+
+  // Separate br_misal_q FF decoupled from priv_has_exc / is_csr_op / is_priv_op for 400 MHz closure!
+  wire br_misal_go   = !flush_i && !ex_freeze && br_misal_pre;
+  wire br_misal_d_1  = br_misal_go && br_take_if_ltu1;
+  wire br_misal_d_0  = br_misal_go && br_take_if_ltu0;
 
   // --------------------------------------------------------------------------
   // MA-EU Selection & In-Order Memory Commit (Blocker A + Blocker 2 Precise!)
@@ -675,7 +689,9 @@ module sukuna_stage_ex #(
     .dtlb_vaddr_w_o        (dtlb_vaddr_w_o),
     .dtlb_hit_i            (dtlb_hit_i),
     .dtlb_paddr_w_i        (dtlb_paddr_w_i),
+    .dtlb_is_uncached_i    (dtlb_is_uncached_i),
     .dtlb_fault_i          (dtlb_fault_i),
+    .dtlb_acc_fault_i      (dtlb_acc_fault_i),
     .l1d_req_valid_o       (l1d_req_valid_o),
     .l1d_req_write_o       (l1d_req_write_o),
     .l1d_req_op_o          (l1d_req_op_o),
@@ -739,6 +755,7 @@ module sukuna_stage_ex #(
   // --------------------------------------------------------------------------
   reg            sys_was_l0_q;
   reg            sys_valid_q;
+  reg            br_misal_q;
   reg [4:0]      sys_rd_q;
   reg            sys_exc_q;
   reg [5:0]      sys_cause_q;
@@ -764,6 +781,7 @@ module sukuna_stage_ex #(
       mip_seip_sw_q        <= 1'b0;
       sys_was_l0_q         <= 1'b0;
       sys_valid_q          <= 1'b0;
+      br_misal_q           <= 1'b0;
       sys_rd_q             <= 5'd0;
       sys_exc_q            <= 1'b0;
       sys_cause_q          <= 6'd0;
@@ -810,6 +828,9 @@ module sukuna_stage_ex #(
       end
       l0_tval_q            <= priv_tval;
 
+      // Single final LUT3 on cmp_ltu for br_misal_q (decoupled from sys_valid_q / sys_exc_q @ 400 MHz!)
+      br_misal_q <= cmp_ltu ? br_misal_d_1 : br_misal_d_0;
+
       if (flush_i) begin
         sys_was_l0_q   <= 1'b0;
         sys_valid_q    <= 1'b0;
@@ -823,9 +844,9 @@ module sukuna_stage_ex #(
         is_fp_op_q     <= 1'b0;
         l0_force_irq_q <= 1'b0;
       end else if (!ex_freeze) begin
-        sys_was_l0_q   <= is_csr_op || is_priv_op || any_l0_exc;
-        sys_valid_q    <= l0_valid_i && (is_csr_op || is_priv_op || any_l0_exc || ma_irq_preempt);
-        sys_exc_q      <= any_l0_exc;
+        sys_was_l0_q   <= is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
+        sys_valid_q    <= l0_valid_i && (is_csr_op || is_priv_op || priv_has_exc || ma_irq_preempt);
+        sys_exc_q      <= priv_has_exc;
         sys_csr_wen_q  <= is_csr_op && csr_intends_write && !priv_has_exc;
         sys_mret_q     <= is_mret && !illegal_mret;
         sys_sret_q     <= is_sret && !illegal_sret;
@@ -851,7 +872,7 @@ module sukuna_stage_ex #(
   // Single unified Lane-0 WB data register (int_out_result holds INT/JAL/CSR/FP -> 0 MUX!)
   assign int_wb_data = int_out_result;
 
-  wire int_wb_valid = sys_valid_q || int_out_valid;
+  wire int_wb_valid = sys_valid_q || br_misal_q || int_out_valid;
 
   // Pure FF-driven WB lane outputs (decouples ma_out_writes_fpr from Lane 0 & u_wb/u_csr!)
   assign ex_wb_l0_valid_o           = int_wb_valid;
@@ -860,7 +881,7 @@ module sukuna_stage_ex #(
                                       is_fp_op_q   ? fp_out_rd_q :
                                                      int_out_rd;
   assign ex_wb_l0_data_o            = int_out_result;
-  assign ex_wb_l0_exc_o             = sys_exc_q;
+  assign ex_wb_l0_exc_o             = sys_exc_q || br_misal_q;
   assign ex_wb_l0_cause_o           = sys_cause_q;
   assign ex_wb_l0_tval_o            = l0_tval_q;
 

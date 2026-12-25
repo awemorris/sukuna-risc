@@ -99,14 +99,15 @@ module sukuna_l2_cache #(
 
   // Registered Tag Comparison & Victim Metadata (S_COMPARE -> S_ACTION)
   reg [WAYS-1:0]        way_hit_q;
-  reg                   hit_dirty_q;
+  reg [WAYS-1:0]        way_dirty_q;
   reg                   victim_valid_q;
   reg                   victim_dirty_q;
   reg [TAG_WIDTH-1:0]   victim_tag_q;
   reg [1:0]             cbo_sync_cnt_q;
 
-  wire hit    = |way_hit_q;
-  wire is_cbo = (req_cbo_op_q != `CBO_NONE);
+  wire hit       = |way_hit_q;
+  wire hit_dirty = |(way_hit_q & way_dirty_q);
+  wire is_cbo    = (req_cbo_op_q != `CBO_NONE);
 
   assign req_ready_o     = (state_q == S_IDLE);
   assign write_pending_o = (state_q != S_IDLE) && (req_write_q || is_cbo);
@@ -127,7 +128,7 @@ module sukuna_l2_cache #(
   wire is_refill_wr  = (state_q == S_REFILL) && mem_resp_valid_i && !mem_resp_err_i;
   wire is_hit_wr     = (state_q == S_ACTION) && !is_cbo && req_write_q && hit;
   wire is_cbo_tag_wr = (state_q == S_ACTION) && is_cbo && hit &&
-                       ((req_cbo_op_q != `CBO_CLEAN) || hit_dirty_q);
+                       ((req_cbo_op_q != `CBO_CLEAN) || hit_dirty);
 
   wire [63:0] shared_wstrb = is_refill_wr ? 64'hFFFF_FFFF_FFFF_FFFF : subline_strb64;
 
@@ -148,7 +149,7 @@ module sukuna_l2_cache #(
   wire [TAG_WIDTH+1:0]       tag_rdata     [0:WAYS-1]; // {dirty, valid, tag}
   wire [CACHE_LINE_BITS-1:0] data_rdata    [0:WAYS-1];
   wire [WAYS-1:0]            way_tag_match;
-  wire [WAYS-1:0]            way_dirty_hit;
+  wire [WAYS-1:0]            way_dirty_raw;
 
   wire ram_ren = (state_q == S_READ);
 
@@ -199,8 +200,8 @@ module sukuna_l2_cache #(
         );
       end
 
-      assign way_tag_match[w] = tag_rdata[w][TAG_WIDTH] && (tag_rdata[w][TAG_WIDTH-1:0] == req_tag_q);
-      assign way_dirty_hit[w] = way_tag_match[w] && tag_rdata[w][TAG_WIDTH+1];
+      assign way_tag_match[w] = ({tag_rdata[w][TAG_WIDTH], tag_rdata[w][TAG_WIDTH-1:0]} == {1'b1, req_tag_q});
+      assign way_dirty_raw[w] = tag_rdata[w][TAG_WIDTH+1];
     end
   endgenerate
 
@@ -236,7 +237,7 @@ module sukuna_l2_cache #(
       req_be_q           <= 8'd0;
       req_wdata64_q      <= 64'd0;
       way_hit_q          <= {WAYS{1'b0}};
-      hit_dirty_q        <= 1'b0;
+      way_dirty_q        <= {WAYS{1'b0}};
       victim_valid_q     <= 1'b0;
       victim_dirty_q     <= 1'b0;
       victim_tag_q       <= {TAG_WIDTH{1'b0}};
@@ -283,7 +284,7 @@ module sukuna_l2_cache #(
 
         S_COMPARE: begin
           way_hit_q      <= way_tag_match;
-          hit_dirty_q    <= |way_dirty_hit;
+          way_dirty_q    <= way_dirty_raw;
           victim_valid_q <= tag_rdata[victim_ptr_q][TAG_WIDTH];
           victim_dirty_q <= tag_rdata[victim_ptr_q][TAG_WIDTH] && tag_rdata[victim_ptr_q][TAG_WIDTH+1];
           victim_tag_q   <= tag_rdata[victim_ptr_q][TAG_WIDTH-1:0];
@@ -293,7 +294,7 @@ module sukuna_l2_cache #(
         S_ACTION: begin
           if (is_cbo) begin
             if (req_cbo_op_q == `CBO_CLEAN) begin
-              if (hit && hit_dirty_q) begin
+              if (hit && hit_dirty) begin
                 mem_req_valid_o   <= 1'b1;
                 mem_req_write_o   <= 1'b1;
                 mem_req_paddr_w_o <= ref_paddr_w;
@@ -305,7 +306,7 @@ module sukuna_l2_cache #(
                 state_q       <= S_IDLE;
               end
             end else if (req_cbo_op_q == `CBO_FLUSH) begin
-              if (hit && hit_dirty_q) begin
+              if (hit && hit_dirty) begin
                 mem_req_valid_o   <= 1'b1;
                 mem_req_write_o   <= 1'b1;
                 mem_req_paddr_w_o <= ref_paddr_w;

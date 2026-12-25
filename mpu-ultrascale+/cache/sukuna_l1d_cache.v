@@ -438,10 +438,10 @@ module sukuna_l1d_cache #(
         mshr_valid_q <= 1'b0;
       end
 
-      // Atomic lock management
+      // Atomic lock management (release on drain completion OR refill bus error!)
       if (accept_req && req_is_amo_rw_s1) begin
         amo_rw_pend_q <= 1'b1;
-      end else if (amo_drain_done) begin
+      end else if (amo_drain_done || (refill_done_q && refill_err_q)) begin
         amo_rw_pend_q <= 1'b0;
       end
 

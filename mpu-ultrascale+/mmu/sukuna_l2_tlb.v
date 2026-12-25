@@ -28,6 +28,7 @@ module sukuna_l2_tlb #(
   output reg  [PADDR_WIDTH-1:0] resp_paddr_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [6:0]             resp_perm_o,       // {D, A, G, U, X, W, R}
   output reg                    resp_fault_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg                    resp_acc_fault_o,
 
   // Interface to Hardware Page Table Walker (on L2-TLB miss)
   output reg                    ptw_req_valid_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -39,6 +40,7 @@ module sukuna_l2_tlb #(
   input  wire [PADDR_WIDTH-1:0] ptw_resp_paddr_i,
   input  wire [6:0]             ptw_resp_perm_i,
   input  wire                   ptw_resp_fault_i,
+  input  wire                   ptw_resp_acc_fault_i,
 
   // Flush Interface (SFENCE.VMA)
   input  wire                   flush_i
@@ -207,6 +209,7 @@ module sukuna_l2_tlb #(
       resp_paddr_o      <= {PADDR_WIDTH{1'b0}};
       resp_perm_o       <= 7'd0;
       resp_fault_o      <= 1'b0;
+      resp_acc_fault_o  <= 1'b0;
       ptw_req_valid_o   <= 1'b0;
       ptw_req_hart_id_o <= 2'd0;
       ptw_req_vaddr_o   <= {VADDR_WIDTH{1'b0}};
@@ -243,9 +246,10 @@ module sukuna_l2_tlb #(
             resp_valid_o   <= 1'b1;
             resp_hart_id_o <= hart_id_q;
             resp_paddr_o   <= {selected_hit_ppn, vaddr_q[11:0]};
-            resp_perm_o    <= selected_hit_perm;
-            resp_fault_o   <= 1'b0;
-            state_q        <= S_IDLE;
+            resp_perm_o      <= selected_hit_perm;
+            resp_fault_o     <= 1'b0;
+            resp_acc_fault_o <= 1'b0;
+            state_q          <= S_IDLE;
           end else if (ptw_req_ready_i) begin
             // L2-TLB Miss: Request Hardware PTW
             ptw_req_valid_o   <= 1'b1;
@@ -271,6 +275,7 @@ module sukuna_l2_tlb #(
             resp_paddr_o     <= ptw_resp_paddr_i;
             resp_perm_o      <= ptw_resp_perm_i;
             resp_fault_o     <= ptw_resp_fault_i;
+            resp_acc_fault_o <= ptw_resp_acc_fault_i;
             flush_suppress_q <= 1'b0;
             state_q          <= S_IDLE;
           end

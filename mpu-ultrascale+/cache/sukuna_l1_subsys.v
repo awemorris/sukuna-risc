@@ -25,6 +25,7 @@ module sukuna_l1_subsys #(
   input  wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0]   fetch_paddr_w_i,
   output wire [NUM_HARTS-1:0]                   fetch_resp_valid_o,
   output wire [NUM_HARTS*64-1:0]                fetch_inst_o,
+  output wire [NUM_HARTS-1:0]                   fetch_err_o,
   output wire [NUM_HARTS-1:0]                   fetch_miss_o,
 
   // AGU/MA Interfaces from 3 Harts (Word-aligned address & byte enable)
@@ -51,6 +52,7 @@ module sukuna_l1_subsys #(
   output wire                                   ptw_req_ready_o,
   output wire                                   ptw_resp_valid_o,
   output wire [XLEN-1:0]                        ptw_data_o,
+  output wire                                   ptw_resp_err_o,
 
   // Zicbom Cache-Block Management Interface from Harts
   input  wire [NUM_HARTS-1:0]                   cbo_req_valid_i,
@@ -87,6 +89,7 @@ module sukuna_l1_subsys #(
   wire [NUM_HARTS-1:0]                   l1i_refill_req_ready;
   wire [NUM_HARTS-1:0]                   l1i_refill_resp_valid;
   wire [NUM_HARTS*CACHE_LINE_BITS-1:0]   l1i_refill_line_data;
+  wire [NUM_HARTS-1:0]                   l1i_refill_resp_err;
 
   // Wires connecting L1D to Arbiter
   wire [NUM_HARTS-1:0]                   l1d_refill_req_valid;
@@ -123,12 +126,14 @@ module sukuna_l1_subsys #(
         .fetch_paddr_w_i      (fetch_paddr_w_i[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .fetch_resp_valid_o   (fetch_resp_valid_o[h]),
         .fetch_inst_o         (fetch_inst_o[h*64 +: 64]),
+        .fetch_err_o          (fetch_err_o[h]),
         .fetch_miss_o         (fetch_miss_o[h]),
         .refill_req_valid_o   (l1i_refill_req_valid[h]),
         .refill_line_paddr_w_o(l1i_refill_line_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .refill_req_ready_i   (l1i_refill_req_ready[h]),
         .refill_resp_valid_i  (l1i_refill_resp_valid[h]),
         .refill_line_data_i   (l1i_refill_line_data[h*CACHE_LINE_BITS +: CACHE_LINE_BITS]),
+        .refill_resp_err_i    (l1i_refill_resp_err[h]),
         .fence_i_flush_i      (fence_i_flush_i[h])
       );
 
@@ -203,6 +208,7 @@ module sukuna_l1_subsys #(
     .l1i_req_ready_o  (l1i_refill_req_ready),
     .l1i_resp_valid_o (l1i_refill_resp_valid),
     .l1i_line_data_o  (l1i_refill_line_data),
+    .l1i_resp_err_o   (l1i_refill_resp_err),
     .l1d_req_valid_i  (l1d_refill_req_valid),
     .l1d_req_write_i  (l1d_refill_req_write),
     .l1d_line_paddr_w_i(l1d_refill_line_paddr_w),
@@ -219,6 +225,7 @@ module sukuna_l1_subsys #(
     .ptw_req_ready_o  (ptw_req_ready_o),
     .ptw_resp_valid_o (ptw_resp_valid_o),
     .ptw_data_o       (ptw_data_o),
+    .ptw_resp_err_o   (ptw_resp_err_o),
     .cbo_req_valid_i  (cbo_req_valid_i),
     .cbo_req_op_i     (cbo_req_op_i),
     .cbo_paddr_w_i    (cbo_paddr_w_i),

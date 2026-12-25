@@ -76,6 +76,7 @@ module sukuna_stage_wb #(
   output wire             trap_valid_o,
   output wire             trap_is_irq_o,
   output wire             trap_irq_deleg_o,
+  output wire [3:0]       trap_irq_cause_o,
   output wire [3:0]       trap_exc_code_o,
   output wire [5:0]       trap_cause_o,
   output wire [XLEN-1:0]  trap_pc_o,
@@ -154,6 +155,7 @@ module sukuna_stage_wb #(
   assign trap_valid_o     = lane0_has_trap || lane1_has_trap || irq_taken;
   assign trap_is_irq_o    = irq_taken;
   assign trap_irq_deleg_o = l0_force_irq_i ? l0_force_irq_deleg_i : interrupt_deleg_i;
+  assign trap_irq_cause_o = l0_force_irq_i ? l0_force_irq_cause_i[3:0] : interrupt_cause_i[3:0];
   assign trap_exc_code_o  = exc_cause_only[3:0];
   assign trap_cause_o    = l0_force_irq_i ? l0_force_irq_cause_i :
                            irq_taken      ? interrupt_cause_i :
