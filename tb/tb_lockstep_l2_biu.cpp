@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
 
   bool ractive = false; int rbeat = 0; int rerr_beat = -1; uint64_t raddr = 0;
   bool wactive = false; int wbeat = 0; bool bpend = false; uint64_t waddr = 0;
-  uint64_t cnt_rerr[4] = {0, 0, 0, 0}, cnt_berr = 0, cnt_reqs = 0;
+  uint64_t cnt_rerr[4] = {0, 0, 0, 0}, cnt_berr = 0, cnt_reqs = 0, cnt_wb = 0;
   uint64_t cnt_s_init_start = 1, cnt_s_init_end = 0;
   uint64_t cnt_mid_scrub_reset = 0, cnt_mid_req_reset = 0, cnt_b2b_reqs = 0;
   int rst_hold = 0;
@@ -178,6 +178,10 @@ int main(int argc, char **argv) {
     bool aw_hs = g->m_axi_awvalid && awready;
     bool w_hs  = g->m_axi_wvalid && wready;
     bool b_hs  = bvalid && g->m_axi_bready;
+    // Capture write channel payload before the clock edge updates DUT outputs
+    bool cap_wlast = g->m_axi_wlast;
+    uint32_t cap_wdata[4];
+    for (int k = 0; k < 4; k++) cap_wdata[k] = g->m_axi_wdata[k];
 
     g->clk_i = d->clk_i = 0; g->eval(); d->eval(); check_eq(g, d, cyc, 0);
     g->clk_i = d->clk_i = 1; g->eval(); d->eval(); check_eq(g, d, cyc, 1);
@@ -192,11 +196,11 @@ int main(int argc, char **argv) {
         if (rbeat == 3) ractive = false;
         else rbeat++;
       }
-      if (aw_hs) { wactive = true; wbeat = 0; waddr = g->m_axi_awaddr; }
+      if (aw_hs) { wactive = true; wbeat = 0; waddr = g->m_axi_awaddr; cnt_wb++; }
       if (w_hs) {
         uint32_t lidx = (uint32_t)((((waddr >> 16) & 7) << 2) | ((waddr >> 6) & 3));
-        for (int k = 0; k < 4; k++) mem[lidx][wbeat * 4 + k] = g->m_axi_wdata[k];
-        if (g->m_axi_wlast) { wactive = false; bpend = true; }
+        for (int k = 0; k < 4; k++) mem[lidx][wbeat * 4 + k] = cap_wdata[k];
+        if (cap_wlast) { wactive = false; bpend = true; }
         else wbeat++;
       }
       if (b_hs) bpend = false;
@@ -204,8 +208,8 @@ int main(int argc, char **argv) {
   }
 
   g->final(); d->final(); delete g; delete d;
-  printf("LOCKSTEP L2+BIU PASS: cycles=%lu reqs=%lu rerr_beat0..3=%lu/%lu/%lu/%lu berr=%lu\n",
-         (unsigned long)cycles, (unsigned long)cnt_reqs,
+  printf("LOCKSTEP L2+BIU PASS: cycles=%lu reqs=%lu wb=%lu rerr_beat0..3=%lu/%lu/%lu/%lu berr=%lu\n",
+         (unsigned long)cycles, (unsigned long)cnt_reqs, (unsigned long)cnt_wb,
          (unsigned long)cnt_rerr[0], (unsigned long)cnt_rerr[1],
          (unsigned long)cnt_rerr[2], (unsigned long)cnt_rerr[3],
          (unsigned long)cnt_berr);
@@ -214,5 +218,15 @@ int main(int argc, char **argv) {
   printf("  SCEN mid_scrub_reset = %lu\n", (unsigned long)cnt_mid_scrub_reset);
   printf("  SCEN mid_req_reset   = %lu\n", (unsigned long)cnt_mid_req_reset);
   printf("  SCEN b2b_reqs        = %lu\n", (unsigned long)cnt_b2b_reqs);
+
+  // Enforce minimum activity floors so a stalled slave cannot silently pass
+  uint64_t min_reqs = (cycles >= 100000) ? 2000 : (cycles / 100);
+  uint64_t min_wb   = (cycles >= 100000) ? 200  : (cycles / 1000);
+  if (cnt_reqs < min_reqs || cnt_wb < min_wb) {
+    fprintf(stderr, "LOCKSTEP L2+BIU ACTIVITY FAIL: reqs=%lu (min %lu) wb=%lu (min %lu)\n",
+            (unsigned long)cnt_reqs, (unsigned long)min_reqs,
+            (unsigned long)cnt_wb, (unsigned long)min_wb);
+    return 1;
+  }
   return 0;
 }

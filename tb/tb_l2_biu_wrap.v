@@ -1,5 +1,5 @@
 // Wrapper pairing sukuna_l2_cache and sukuna_biu_axi4 for before/after lockstep.
-// Define GOLD_L2_BIU when compiling baseline 5bcc0e2e (without mem_resp_good_*).
+// Define GOLD_L2_BIU when compiling baseline (without mem_resp_good_*).
 `include "sukuna_defines.vh"
 
 module tb_l2_biu_wrap (
