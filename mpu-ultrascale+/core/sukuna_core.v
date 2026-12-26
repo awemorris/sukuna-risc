@@ -105,6 +105,7 @@ module sukuna_core #(
   wire [NUM_HARTS*8-1:0]               l1d_req_byte_en;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1d_paddr_w;
   wire [NUM_HARTS*XLEN-1:0]            l1d_wdata;
+  wire [NUM_HARTS-1:0]                 agu_kill_younger;
   wire [NUM_HARTS-1:0]                 l1d_req_ready;
   wire [NUM_HARTS-1:0]                 l1d_resp_valid;
   wire [NUM_HARTS*XLEN-1:0]            l1d_rdata;
@@ -332,6 +333,7 @@ module sukuna_core #(
         .l1d_req_byte_en_o     (l1d_req_byte_en[h*8 +: 8]),
         .l1d_paddr_w_o         (l1d_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1d_wdata_o           (l1d_wdata[h*XLEN +: XLEN]),
+        .agu_kill_younger_o    (agu_kill_younger[h]),
         .l1d_req_ready_i       (l1d_req_ready[h]),
         .l1d_resp_valid_i      (l1d_resp_valid[h]),
         .l1d_rdata_i           (l1d_rdata[h*XLEN +: XLEN]),
@@ -445,6 +447,7 @@ module sukuna_core #(
     .mem_byte_en_i        (l1d_req_byte_en),
     .mem_paddr_w_i        (l1d_paddr_w),
     .mem_wdata_i          (l1d_wdata),
+    .agu_kill_younger_i   (agu_kill_younger),
     .mem_req_ready_o      (l1d_req_ready),
     .mem_resp_valid_o     (l1d_resp_valid),
     .mem_rdata_o          (l1d_rdata),

@@ -21,6 +21,7 @@ module sukuna_stage_ex #(
   input  wire                   stall_i,
   input  wire                   flush_i,
   input  wire                   flush_pipe_i,
+  input  wire                   trap_flush_i,
 
   // Lane 0 Bus from ID (older)
   input  wire                   l0_valid_i,
@@ -139,6 +140,7 @@ module sukuna_stage_ex #(
   output wire [7:0]             l1d_req_byte_en_o,
   output wire [PADDR_WIDTH-1:2] l1d_paddr_w_o,
   output wire [XLEN-1:0]        l1d_wdata_o,
+  output wire                   agu_kill_younger_o,
   input  wire                   l1d_req_ready_i,
   input  wire                   l1d_resp_valid_i,
   input  wire [XLEN-1:0]        l1d_rdata_i,
@@ -213,11 +215,24 @@ module sukuna_stage_ex #(
   input  wire [1:0]             fwd_sel_fpr_rs2_i,
   input  wire [1:0]             fwd_sel_fpr_rs3_i,
 
-  // In-flight MA1 / MA2 destination specifiers to ID
+  // In-flight MA0 / MA1 / MA2A / MA2B destination specifiers to ID
+  output wire                   ma_s0_valid_o,
+  output wire [4:0]             ma_s0_rd_o,
+  output wire                   ma_s0_is_fp_o,
+  output wire                   ma_s0_has_gpr_rd_o,
   output wire                   ma_s1_valid_o,
   output wire [4:0]             ma_s1_rd_o,
-  output wire                   ma_s2_valid_o,
-  output wire [4:0]             ma_s2_rd_o
+  output wire                   ma_s1_is_fp_o,
+  output wire                   ma_s1_has_gpr_rd_o,
+  output wire                   ma_s2a_valid_o,
+  output wire [4:0]             ma_s2a_rd_o,
+  output wire                   ma_s2a_is_fp_o,
+  output wire                   ma_s2a_has_gpr_rd_o,
+  output wire                   ma_s2b_valid_o,
+  output wire [4:0]             ma_s2b_rd_o,
+  output wire                   ma_s2b_is_fp_o,
+  output wire                   ma_s2b_has_gpr_rd_o,
+  output wire                   ma_s2b_resp_ok_o
 );
 
   // --------------------------------------------------------------------------
@@ -230,20 +245,26 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] int_wb_data;
   wire [XLEN-1:0] ma_wb_data;
 
-  wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? ma_wb_data  :
+  // EX MA-WB Operand Capture FF (preserves FWD_MA_WB across ex_freeze;
+  // FWD_INT_WB is held by u_int_eu when int_freeze=1 and must stay live when int_busy=1!)
+  reg            ma_wb_cap_vld_q;
+  reg [XLEN-1:0] ma_wb_cap_data_q;
+  wire [XLEN-1:0] eff_ma_wb_data = ma_wb_cap_vld_q ? ma_wb_cap_data_q : ma_wb_data;
+
+  wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data    :
+                                (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb_data :
                                 l0_src1_i;
 
-  wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? ma_wb_data  :
+  wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data    :
+                                (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb_data :
                                 l0_src2_i;
 
-  wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? ma_wb_data  :
+  wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data    :
+                                (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb_data :
                                 l1_src1_i;
 
-  wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? ma_wb_data  :
+  wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data    :
+                                (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb_data :
                                 l1_src2_i;
 
   // --------------------------------------------------------------------------
@@ -278,14 +299,14 @@ module sukuna_stage_ex #(
   reg            fp_wfpr_q;
   reg [4:0]      fp_fflags_q;
 
-  wire [XLEN-1:0] fwd_fpr_src1 = (fwd_sel_fpr_rs1_i == FWD_INT_WB) ? fp_unit_res_q :
-                                 (fwd_sel_fpr_rs1_i == FWD_MA_WB)  ? ma_wb_data    :
+  wire [XLEN-1:0] fwd_fpr_src1 = (fwd_sel_fpr_rs1_i == FWD_INT_WB) ? fp_unit_res_q  :
+                                 (fwd_sel_fpr_rs1_i == FWD_MA_WB)  ? eff_ma_wb_data :
                                  fpr_src1_i;
-  wire [XLEN-1:0] fwd_fpr_src2 = (fwd_sel_fpr_rs2_i == FWD_INT_WB) ? fp_unit_res_q :
-                                 (fwd_sel_fpr_rs2_i == FWD_MA_WB)  ? ma_wb_data    :
+  wire [XLEN-1:0] fwd_fpr_src2 = (fwd_sel_fpr_rs2_i == FWD_INT_WB) ? fp_unit_res_q  :
+                                 (fwd_sel_fpr_rs2_i == FWD_MA_WB)  ? eff_ma_wb_data :
                                  fpr_src2_i;
-  wire [XLEN-1:0] fwd_fpr_src3 = (fwd_sel_fpr_rs3_i == FWD_INT_WB) ? fp_unit_res_q :
-                                 (fwd_sel_fpr_rs3_i == FWD_MA_WB)  ? ma_wb_data    :
+  wire [XLEN-1:0] fwd_fpr_src3 = (fwd_sel_fpr_rs3_i == FWD_INT_WB) ? fp_unit_res_q  :
+                                 (fwd_sel_fpr_rs3_i == FWD_MA_WB)  ? eff_ma_wb_data :
                                  fpr_src3_i;
 
   // Forward declarations for stall control
@@ -645,16 +666,24 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] ma_offset = ma_en_l0_i ? l0_imm_i    : l1_imm_i;
   wire [XLEN-1:0] ma_wdata  = ma_en_l0_i ? (is_fp_store ? fwd_fpr_src2 : fwd_l0_src2) : fwd_l1_src2;
 
-  // Preempt memory ops BEFORE entering MA-EU when an asynchronous interrupt is pending!
-  // Ensures zero double-execution on amoadd/LR/SC/MMIO/ld+addi and dual-issue (INT, LD/ST).
-  assign ma_irq_preempt = ma_valid && !ex_freeze && !flush_i && interrupt_pending_i;
-  wire ma_req_valid   = ma_valid && !ex_freeze && !flush_i && !interrupt_pending_i;
+  // Preempt memory ops BEFORE entering MA-EU when an asynchronous interrupt is pending (drain MA first!)
+  wire irq_ma_drain_stall = interrupt_pending_i && ma_valid && (ma_busy || ma_out_valid);
+  assign ma_irq_preempt   = ma_valid && !ex_freeze && !flush_i && interrupt_pending_i && !ma_busy && !ma_out_valid;
+  wire ma_req_valid       = ma_valid && !ex_freeze && !flush_i && !interrupt_pending_i;
 
+  wire            ma_accept_rdy;
+  wire            ma_s0_valid, ma_s0_is_fp, ma_s0_has_gpr_rd;
+  wire [4:0]      ma_s0_rd;
   wire            ma_s1_valid, ma_s1_is_fp, ma_s1_has_gpr_rd;
   wire [4:0]      ma_s1_rd;
+  wire            ma_s2a_valid, ma_s2a_is_fp, ma_s2a_has_gpr_rd;
+  wire [4:0]      ma_s2a_rd;
+  wire            ma_s2b_valid, ma_s2b_is_fp, ma_s2b_has_gpr_rd, ma_s2b_resp_ok;
+  wire [4:0]      ma_s2b_rd;
   wire            ma_s2_valid, ma_s2_is_fp, ma_s2_has_gpr_rd;
   wire [4:0]      ma_s2_rd;
   wire            ma_miss_or_amo_stall;
+  wire [2:0]      ma_issue_seq, ma_safe_seq;
 
   wire            ma_out_valid, ma_out_writes_fpr, ma_out_exc;
   wire [XLEN-1:0] ma_out_pc, ma_out_rdata, ma_out_tval;
@@ -668,6 +697,7 @@ module sukuna_stage_ex #(
   ) u_agu_eu (
     .clk_i                 (clk_i),
     .rst_ni                (rst_ni),
+    .trap_flush_i          (trap_flush_i),
     .req_valid_i           (ma_req_valid),
     .req_pc_i              (ma_pc),
     .req_op_i              (ma_op),
@@ -676,15 +706,32 @@ module sukuna_stage_ex #(
     .req_offset_i          (ma_offset),
     .req_wdata_i           (ma_wdata),
     .busy_o                (ma_busy),
+    .ma_accept_rdy_o       (ma_accept_rdy),
+    .agu_kill_younger_o    (agu_kill_younger_o),
+    .s0_valid_o            (ma_s0_valid),
+    .s0_rd_o               (ma_s0_rd),
+    .s0_is_fp_o            (ma_s0_is_fp),
+    .s0_has_gpr_rd_o       (ma_s0_has_gpr_rd),
     .s1_valid_o            (ma_s1_valid),
     .s1_rd_o               (ma_s1_rd),
     .s1_is_fp_o            (ma_s1_is_fp),
     .s1_has_gpr_rd_o       (ma_s1_has_gpr_rd),
+    .s2a_valid_o           (ma_s2a_valid),
+    .s2a_rd_o              (ma_s2a_rd),
+    .s2a_is_fp_o           (ma_s2a_is_fp),
+    .s2a_has_gpr_rd_o      (ma_s2a_has_gpr_rd),
+    .s2b_valid_o           (ma_s2b_valid),
+    .s2b_rd_o              (ma_s2b_rd),
+    .s2b_is_fp_o           (ma_s2b_is_fp),
+    .s2b_has_gpr_rd_o      (ma_s2b_has_gpr_rd),
+    .s2b_resp_ok_o         (ma_s2b_resp_ok),
     .s2_valid_o            (ma_s2_valid),
     .s2_rd_o               (ma_s2_rd),
     .s2_is_fp_o            (ma_s2_is_fp),
     .s2_has_gpr_rd_o       (ma_s2_has_gpr_rd),
     .miss_or_amo_stall_o   (ma_miss_or_amo_stall),
+    .ma_issue_seq_o        (ma_issue_seq),
+    .ma_safe_seq_o         (ma_safe_seq),
     .snoop_inv_valid_i     (snoop_inv_valid_i),
     .snoop_inv_paddr_w_i   (snoop_inv_paddr_w_i),
     .dtlb_lookup_valid_o   (dtlb_lookup_valid_o),
@@ -732,22 +779,43 @@ module sukuna_stage_ex #(
     .resp_tval_o           (ma_out_tval)
   );
 
-  assign ma_s1_valid_o = 1'b0;
-  assign ma_s1_rd_o    = 5'd0;
-  assign ma_s2_valid_o = 1'b0;
-  assign ma_s2_rd_o    = 5'd0;
-  assign ma_wb_data    = ma_out_rdata;
-  assign ma_busy_o     = ma_busy;
+  assign ma_s0_valid_o       = ma_s0_valid;
+  assign ma_s0_rd_o          = ma_s0_rd;
+  assign ma_s0_is_fp_o       = ma_s0_is_fp;
+  assign ma_s0_has_gpr_rd_o  = ma_s0_has_gpr_rd;
+  assign ma_s1_valid_o       = ma_s1_valid;
+  assign ma_s1_rd_o          = ma_s1_rd;
+  assign ma_s1_is_fp_o       = ma_s1_is_fp;
+  assign ma_s1_has_gpr_rd_o  = ma_s1_has_gpr_rd;
+  assign ma_s2a_valid_o      = ma_s2a_valid;
+  assign ma_s2a_rd_o         = ma_s2a_rd;
+  assign ma_s2a_is_fp_o      = ma_s2a_is_fp;
+  assign ma_s2a_has_gpr_rd_o = ma_s2a_has_gpr_rd;
+  assign ma_s2b_valid_o      = ma_s2b_valid;
+  assign ma_s2b_rd_o         = ma_s2b_rd;
+  assign ma_s2b_is_fp_o      = ma_s2b_is_fp;
+  assign ma_s2b_has_gpr_rd_o = ma_s2b_has_gpr_rd;
+  assign ma_s2b_resp_ok_o    = ma_s2b_resp_ok;
+  assign ma_wb_data          = ma_out_rdata;
+  assign ma_busy_o           = ma_busy;
 
-  // Pure In-Order Memory Commit: hold younger EX instructions while MA-EU is active!
-  // Also wait for in-WB FP commit (is_fp_op_q && int_out_valid) before CSR reads (fresh fflags & mstatus.FS/SD),
-  // and drain local L1D store buffer + L2 writes before dispatching Zicbom cbo.*!
+  // Stage B Stall Control:
+  //   - Normal cached/uncached MA-only ops stream into AGU at 1/cycle (gated by FF-only ma_accept_rdy)
+  //   - LR/SC/AMO/CBO serialize after full drain (ma_serial_stall)
+  //   - Non-MA ops (INT/FP/BR/JUMP/dual-issue) wait for older MA to reach BUF (ex_non_ma_wait)
+  //   - SYS/CSR/priv_has_exc/br_misal_pre wait for full drain (sys_ma_stall)
   reg            is_fp_op_q;
   reg            sys_csr_wen_q;
-  wire sys_ma_stall      = l0_valid_i && (l0_op_is_sys || priv_has_exc) &&
+  wire ma_is_amo_cbo     = (ma_op[7:4] != `AMO_NONE) && (ma_op[7:4] != `AMO_FP);
+  wire ex_ma_only        = l0_valid_i && ma_en_l0_i && !l1_valid_i && !priv_has_exc && !l0_op_is_sys && !l0_op_is_fp;
+  wire ex_non_ma_wait    = l0_valid_i && !ex_ma_only && ma_busy;
+  wire ma_pipe_stall     = ma_valid && !ma_accept_rdy;
+  wire ma_serial_stall   = ma_valid && ma_is_amo_cbo && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
+  wire sys_ma_stall      = l0_valid_i && (l0_op_is_sys || priv_has_exc || br_misal_pre) &&
                            (ma_busy || ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q);
   wire cbo_drain_stall   = is_cbo_any && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
-  assign non_eu_stall    = ma_busy || sys_ma_stall || cbo_drain_stall || csr_stall;
+  assign non_eu_stall    = ex_non_ma_wait || ma_pipe_stall || ma_serial_stall || irq_ma_drain_stall ||
+                           sys_ma_stall || cbo_drain_stall || csr_stall;
   wire other_ex_stall    = fp_busy || non_eu_stall;
 
   assign ex_stall_o = int_busy || other_ex_stall;
@@ -780,6 +848,8 @@ module sukuna_stage_ex #(
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
+      ma_wb_cap_vld_q      <= 1'b0;
+      ma_wb_cap_data_q     <= {XLEN{1'b0}};
       csr_done_q           <= 1'b0;
       csr_rdata_q          <= {XLEN{1'b0}};
       csr_illegal_q        <= 1'b0;
@@ -807,6 +877,14 @@ module sukuna_stage_ex #(
       int_pc_plus4_q       <= 64'd4;
       l0_tval_q            <= {XLEN{1'b0}};
     end else begin
+      // EX MA-WB Operand Capture (capture ma_wb_data on first cycle of ex_freeze)
+      if (flush_i || !ex_freeze) begin
+        ma_wb_cap_vld_q <= 1'b0;
+      end else if (!ma_wb_cap_vld_q) begin
+        ma_wb_cap_vld_q  <= 1'b1;
+        ma_wb_cap_data_q <= ma_wb_data;
+      end
+
       // 2-cycle registered CSR read (captures after MA/sbuf drain so mtime/mcycle/mstatus are fresh)
       if (!csr_done_q) begin
         csr_rdata_q   <= csr_rdata_i;
@@ -922,7 +1000,7 @@ module sukuna_stage_ex #(
   wire _unused = &{1'b0, stall_i, fp_resp_wgpr_i, l0_use_imm_i, l0_use_pc_i, fp_out_valid_q,
                    cmp_lt, fp_commit_rd, fp_commit_data,
                    l0_rs2_i, l1_rs1_i, l1_rs2_i, l0_uses_gpr_rs2_i, l0_writes_gpr_i,
-                   ma_s1_valid, ma_s1_rd, ma_s1_is_fp, ma_s1_has_gpr_rd,
-                   ma_s2_valid, ma_s2_rd, ma_s2_is_fp, ma_s2_has_gpr_rd, ma_miss_or_amo_stall, 1'b0};
+                   ma_s2_valid, ma_s2_rd, ma_s2_is_fp, ma_s2_has_gpr_rd, ma_miss_or_amo_stall,
+                   ma_issue_seq, ma_safe_seq, 1'b0};
 
 endmodule

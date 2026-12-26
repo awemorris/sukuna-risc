@@ -78,6 +78,7 @@ uint64_t xrand() {
 struct HartObs {
   uint64_t ma_accepted = 0;
   uint64_t ma_resp     = 0;
+  uint64_t ma_killed   = 0;
   uint64_t retired     = 0;
   uint64_t stores      = 0;
   uint64_t traps       = 0;
@@ -154,12 +155,13 @@ int main(int argc, char **argv) {
 
   auto observe_hart = [&](int h) {
     /* Extract WB signals */
-    bool l0_c, l1_c, rf_w0, rf_w1, fpr_w, ffl_w, tr_v, tr_irq, old_l1, l1_exc;
-    uint8_t rd0, rd1, frd, ffl, tr_cause, ret_cnt;
-    uint64_t pc0, pc1, wd0, wd1, fwd, tr_pc, tr_tval;
+    bool l0_c, l1_c, rf_w0, rf_w1, l1_wfpr, fpr_w, ffl_w, tr_v, tr_irq, old_l1, l1_exc;
+    uint8_t rd0, rd1, l1_rd, frd, ffl, tr_cause, ret_cnt;
+    uint64_t pc0, pc1, wd0, wd1, l1_data, fwd, tr_pc, tr_tval;
 
     /* Extract AGU & L1D signals */
     bool agu_req, agu_rdy, s1_v, s1_clr, s1_exc, s1_s2, s1_cbo, s1_sc;
+    uint8_t killed_cnt;
     bool agu_resp, unc_v, unc_rdy, unc_wr;
     uint64_t unc_addr, unc_wdata;
     uint8_t unc_wstrb;
@@ -191,16 +193,20 @@ int main(int argc, char **argv) {
       tr_tval  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__trap_tval_o;
       old_l1   = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__older_is_l1;
       l1_exc   = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_exc_i;
+      l1_rd    = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_rd_i;
+      l1_data  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_data_i;
+      l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
-      agu_req   = ex->u_agu_eu__DOT__req_valid_i;
-      agu_rdy   = ex->u_agu_eu__DOT__s1_accept_rdy;
-      s1_v      = ex->u_agu_eu__DOT__s1_valid_q;
-      s1_clr    = ex->u_agu_eu__DOT__s1_clear_now;
-      s1_exc    = ex->u_agu_eu__DOT__s1_has_exc;
-      s1_s2     = ex->u_agu_eu__DOT__s1_launch_s2;
-      s1_cbo    = ex->u_agu_eu__DOT__s1_cbo_ready;
-      s1_sc     = ex->u_agu_eu__DOT__s1_is_sc;
+      agu_req    = ex->u_agu_eu__DOT__req_valid_i;
+      agu_rdy    = ex->u_agu_eu__DOT__s1_accept_rdy;
+      s1_v       = ex->u_agu_eu__DOT__s1_valid_q;
+      s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
+      s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
+      s1_s2      = ex->u_agu_eu__DOT__s1_launch_s2;
+      s1_cbo     = ex->u_agu_eu__DOT__s1_cbo_ready;
+      s1_sc      = ex->u_agu_eu__DOT__s1_is_sc;
+      killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;
       unc_rdy   = ex->u_agu_eu__DOT__uncached_req_ready_i;
@@ -239,16 +245,20 @@ int main(int argc, char **argv) {
       tr_tval  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__trap_tval_o;
       old_l1   = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__older_is_l1;
       l1_exc   = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_exc_i;
+      l1_rd    = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_rd_i;
+      l1_data  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_data_i;
+      l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_stage_ex;
-      agu_req   = ex->u_agu_eu__DOT__req_valid_i;
-      agu_rdy   = ex->u_agu_eu__DOT__s1_accept_rdy;
-      s1_v      = ex->u_agu_eu__DOT__s1_valid_q;
-      s1_clr    = ex->u_agu_eu__DOT__s1_clear_now;
-      s1_exc    = ex->u_agu_eu__DOT__s1_has_exc;
-      s1_s2     = ex->u_agu_eu__DOT__s1_launch_s2;
-      s1_cbo    = ex->u_agu_eu__DOT__s1_cbo_ready;
-      s1_sc     = ex->u_agu_eu__DOT__s1_is_sc;
+      agu_req    = ex->u_agu_eu__DOT__req_valid_i;
+      agu_rdy    = ex->u_agu_eu__DOT__s1_accept_rdy;
+      s1_v       = ex->u_agu_eu__DOT__s1_valid_q;
+      s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
+      s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
+      s1_s2      = ex->u_agu_eu__DOT__s1_launch_s2;
+      s1_cbo     = ex->u_agu_eu__DOT__s1_cbo_ready;
+      s1_sc      = ex->u_agu_eu__DOT__s1_is_sc;
+      killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;
       unc_rdy   = ex->u_agu_eu__DOT__uncached_req_ready_i;
@@ -292,6 +302,7 @@ int main(int argc, char **argv) {
 
     if (agu_req && agu_rdy) obs[h].ma_accepted++;
     if (agu_resp)           obs[h].ma_resp++;
+    obs[h].ma_killed += killed_cnt;
     obs[h].retired += ret_cnt;
 
     if (((check_harts >> h) & 1U) == 0U)
@@ -324,6 +335,9 @@ int main(int argc, char **argv) {
       if (rf_w1) {
         ev.rd  = rd1;
         ev.val = wd1;
+      } else if (!l1_wfpr && l1_rd != 0) {
+        ev.rd  = l1_rd;
+        ev.val = l1_data;
       } else if (fpr_w) {
         ev.rd     = frd;
         ev.is_fpr = 1;
@@ -481,28 +495,40 @@ int main(int argc, char **argv) {
   delete u;
 
   if (!done) {
-    std::fprintf(stderr, "TIMEOUT after %llu cycles\n", (unsigned long long)cycles);
-    return 3;
-  }
-  if (exit_code != 0) {
-    std::fprintf(stderr, "TEST EXIT %llu after %llu cycles (events=%zu); last inst PCs:",
-                 (unsigned long long)exit_code, (unsigned long long)cycles, trace.size());
+    std::fprintf(stderr, "TIMEOUT after %llu cycles (events=%zu); last inst PCs:",
+                 (unsigned long long)cycles, trace.size());
     int shown = 0;
-    for (size_t i = trace.size(); i > 0 && shown < 8; i--) {
+    for (size_t i = trace.size(); i > 0 && shown < 10; i--) {
       if (trace[i - 1].kind == EV_INST) {
         std::fprintf(stderr, " 0x%llx", (unsigned long long)trace[i - 1].pc);
         shown++;
       }
     }
     std::fprintf(stderr, "\n");
+    return 3;
+  }
+  if (exit_code != 0) {
+    std::fprintf(stderr, "TEST EXIT %llu after %llu cycles (events=%zu); last 15 events:\n",
+                 (unsigned long long)exit_code, (unsigned long long)cycles, trace.size());
+    size_t start = trace.size() > 15 ? trace.size() - 15 : 0;
+    for (size_t i = start; i < trace.size(); i++) {
+      const auto &e = trace[i];
+      std::fprintf(stderr, "  [%zu] kind=%u pc=0x%llx rd=%u val=0x%llx addr=0x%llx\n",
+                   i, e.kind, (unsigned long long)e.pc, e.rd,
+                   (unsigned long long)e.val, (unsigned long long)e.addr);
+    }
     return static_cast<int>(exit_code);
   }
-  /* A5: MA conservation (at exit, the final uncached exit store may still be completing -> allow <=1 in flight) */
+  /* A5: MA conservation (accepted == resp + killed; allow <=2 still in flight at exit) */
   for (int h = 0; h < 2; h++) {
-    int64_t diff = static_cast<int64_t>(obs[h].ma_accepted) - static_cast<int64_t>(obs[h].ma_resp);
+    int64_t diff = static_cast<int64_t>(obs[h].ma_accepted) -
+                   static_cast<int64_t>(obs[h].ma_resp) -
+                   static_cast<int64_t>(obs[h].ma_killed);
     if (diff < 0 || diff > 2) {
-      std::fprintf(stderr, "ASSERT FAIL [A5 MA conservation] h=%d accepted=%llu resp=%llu\n",
-                   h, (unsigned long long)obs[h].ma_accepted, (unsigned long long)obs[h].ma_resp);
+      std::fprintf(stderr, "ASSERT FAIL [A5 MA conservation] h=%d accepted=%llu resp=%llu killed=%llu\n",
+                   h, (unsigned long long)obs[h].ma_accepted,
+                   (unsigned long long)obs[h].ma_resp,
+                   (unsigned long long)obs[h].ma_killed);
       assert_fails++;
     }
   }

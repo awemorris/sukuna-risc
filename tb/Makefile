@@ -3,6 +3,7 @@ ROOT := $(abspath $(CURDIR)/../../../../..)
 MPU  := $(ROOT)/rtl/soc/mp1/mpu/mpu-ultrascale+
 LIB  := $(ROOT)/rtl/lib/lib-v003-ultrascale+
 LIBY := $(shell find $(LIB) -type d | sed 's/^/-y /')
+DUT_SRCS := $(shell find $(MPU) $(LIB) -type f \( -name '*.v' -o -name '*.vh' \)) $(MPU)/../sukuna_top.v
 WORK := $(ROOT)/build/mp1-mpu-tb
 JOBS ?= 1
 
@@ -263,7 +264,7 @@ lockstep-csr: $(WORK)/lockstep_csr_$(BASE_SHA)
 lockstep-all: lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top
 
 # Cycle-independent retire-stream comparison & live pipeline assertions
-$(WORK)/obj_retire/Vretire_top: tb_retire_trace.cpp tb_retire_trace.vlt $(MPU)/../sukuna_top.v
+$(WORK)/obj_retire/Vretire_top: tb_retire_trace.cpp tb_retire_trace.vlt $(DUT_SRCS)
 	@mkdir -p $(WORK)
 	verilator --cc --exe --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
 	  --x-assign 0 --x-initial 0 --prefix Vretire_top $(VERILATOR_EXTRA) \

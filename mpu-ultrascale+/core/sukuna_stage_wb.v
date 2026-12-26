@@ -137,8 +137,10 @@ module sukuna_stage_wb #(
   assign fp_fflags_wen_o = l0_can_commit && l0_fp_fflags_wen_i;
   assign fp_fflags_o     = l0_fp_fflags_i;
 
-  // Port 1: Lane 1 Commit (suppressed if instruction wrote to FPR)
-  assign rf_wen_p1_o   = l1_can_commit && !l1_writes_fpr_i && (l1_rd_i != 5'd0);
+  // Port 1: Lane 1 Commit (suppressed if instruction wrote to FPR, OR same-rd WAW when Lane 1 is older — Condition 5)
+  wire same_rd_l1_older = l0_can_commit && l1_can_commit && older_is_l1 &&
+                          !l0_writes_fpr_i && !l1_writes_fpr_i && (l0_rd_i == l1_rd_i);
+  assign rf_wen_p1_o   = l1_can_commit && !l1_writes_fpr_i && (l1_rd_i != 5'd0) && !same_rd_l1_older;
   assign rf_waddr_p1_o = l1_rd_i;
   assign rf_wdata_p1_o = l1_data_i;
 

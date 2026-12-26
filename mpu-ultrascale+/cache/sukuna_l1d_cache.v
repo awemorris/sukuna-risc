@@ -34,6 +34,7 @@ module sukuna_l1d_cache #(
   input  wire [7:0]                 mem_byte_en_i,
   input  wire [PADDR_WIDTH-1:2]     mem_paddr_w_i,
   input  wire [XLEN-1:0]            mem_wdata_i,
+  input  wire                       agu_kill_younger_i,
   output wire                       mem_req_ready_o,
   output wire                       mem_resp_valid_o,
   output wire [XLEN-1:0]            mem_rdata_o,
@@ -113,7 +114,6 @@ module sukuna_l1d_cache #(
 
   reg [2:0]             state_q;
   reg [WAY_BITS-1:0]    victim_ptr_q;
-  reg                   refill_is_mshr_q;
   reg                   refill_snoop_inv_q;
   reg [2:0]             ref_beat_q;
   reg [447:0]           refill_shift_q;
@@ -129,6 +129,14 @@ module sukuna_l1d_cache #(
   reg [PADDR_WIDTH-1:2] req_paddr_w_q;
   reg [XLEN-1:0]        req_wdata_q;
 
+  // 1-Entry Replay Buffer (captures younger accepted req when S2 misses; re-looked up on S_IDLE)
+  reg                   rep_valid_q;
+  reg                   rep_write_q;
+  reg [3:0]             rep_op_q;
+  reg [7:0]             rep_byte_en_q;
+  reg [PADDR_WIDTH-1:2] rep_paddr_w_q;
+  reg [XLEN-1:0]        rep_wdata_q;
+
   // Store-Hit 1-Cycle Pipelined BRAM Write Registers
   reg                   wr_pipe_busy_q;
   reg [WAYS-1:0]        sw_hit_way_q;
@@ -136,13 +144,6 @@ module sukuna_l1d_cache #(
   reg [2:0]             sw_dw_q;
   reg [7:0]             sw_be_q;
   reg [XLEN-1:0]        sw_wdata_q;
-
-  // 1-Entry Write-Allocate MSHR
-  reg                   store_miss_q;
-  reg [PADDR_WIDTH-1:6] store_line_q;
-  reg                   mshr_valid_q;
-  reg [PADDR_WIDTH-1:6] mshr_line_q;
-  reg                   mshr_match_req_q;
 
   // Atomic Lock Tracking
   reg                   amo_lock_q;
@@ -158,6 +159,12 @@ module sukuna_l1d_cache #(
   wire [TAG_WIDTH-1:0]  req_tag_s2   = req_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
   wire [2:0]            req_dw_s2    = req_paddr_w_q[5:3];
 
+  wire [INDEX_BITS-1:0] rep_idx      = rep_paddr_w_q[5+INDEX_BITS:6];
+  wire [2:0]            rep_dw       = rep_paddr_w_q[5:3];
+
+  wire [INDEX_BITS-1:0] mem_idx_s1   = mem_paddr_w_i[5+INDEX_BITS:6];
+  wire [2:0]            mem_dw_s1    = mem_paddr_w_i[5:3];
+
   wire [INDEX_BITS-1:0] refill_index = refill_paddr_w_q[5+INDEX_BITS:6];
   wire [TAG_WIDTH-1:0]  refill_tag   = refill_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
 
@@ -169,8 +176,12 @@ module sukuna_l1d_cache #(
   wire req_is_amo_rw = (req_op_q >= `AMO_SWAP && req_op_q <= `AMO_MAXU);
   wire req_is_atomic = req_is_lr || req_is_sc || req_is_amo_rw;
 
+  // Immediate younger-than-fault kill (Condition 1: blocks sbuf_push, accept, req/rep)
+  wire l1d_err_kill_now = refill_done_q && refill_err_q;
+  wire l1d_kill_now     = l1d_err_kill_now || agu_kill_younger_i;
+
   // --------------------------------------------------------------------------
-  // 4-Entry Store Buffer FIFO (Write-Through to L2)
+  // 4-Entry Store Buffer FIFO (Write-Through to L2; No-Write-Allocate on Store Miss)
   // --------------------------------------------------------------------------
   reg [1:0]   sbuf_wptr_q, sbuf_rptr_q;
   reg [2:0]   sbuf_count_q;
@@ -178,7 +189,8 @@ module sukuna_l1d_cache #(
 
   wire sbuf_empty = (sbuf_count_q == 3'd0);
   wire sbuf_full  = (sbuf_count_q == 3'd4);
-  wire sbuf_push  = (state_q == S_IDLE) && req_valid_q && req_write_q && !sbuf_full;
+  wire [2:0] sbuf_inflight = sbuf_count_q + {2'd0, req_valid_q && req_write_q} + {2'd0, rep_valid_q && rep_write_q};
+  wire sbuf_push  = (state_q == S_IDLE) && req_valid_q && req_write_q && !sbuf_full && !l1d_kill_now;
   wire sbuf_pop   = !sbuf_empty && l2_req_ready_i;
 
   wire [109:0] sbuf_head = sbuf_mem_q[sbuf_rptr_q];
@@ -208,25 +220,37 @@ module sukuna_l1d_cache #(
     end
   end
 
-  assign sbuf_empty_o      = sbuf_empty && !req_valid_q && !resp_valid_q && !wr_pipe_busy_q && !store_miss_q;
+  assign sbuf_empty_o      = sbuf_empty && !req_valid_q && !rep_valid_q && !resp_valid_q && !wr_pipe_busy_q;
   assign l2_req_valid_o    = (!sbuf_empty) || (state_q == S_REFILL_REQ);
   assign l2_req_write_o    = !sbuf_empty;
   assign l2_line_paddr_w_o = (!sbuf_empty) ? sbuf_head[109:72] : {refill_paddr_w_q[PADDR_WIDTH-1:6], 4'b0000};
   assign l2_wline_data_o   = (!sbuf_empty) ? {{(CACHE_LINE_BITS-72){1'b0}}, sbuf_head[71:0]} : {CACHE_LINE_BITS{1'b0}};
 
   // --------------------------------------------------------------------------
-  // Stage 1 Acceptance & Lookup Address (MSHR decoupled from mem_req_valid_i!)
+  // Stage 1 Acceptance, Store->Load 2-Stage Hazard, & Lookup Address (Condition 3)
   // --------------------------------------------------------------------------
-  wire mshr_snoop_cancel = snoop_valid_q && (snoop_index_q == mshr_line_q[5+INDEX_BITS:6]);
-  wire mshr_ready        = (state_q == S_IDLE) && mshr_valid_q && !store_miss_q && sbuf_empty &&
-                           !wr_pipe_busy_q && !req_valid_q && !mshr_snoop_cancel;
+  wire wr_haz_s2    = !mem_req_write_i && req_valid_q && req_write_q &&
+                      (req_idx_s2 == mem_idx_s1) && (req_dw_s2 == mem_dw_s1);
+  wire wr_haz_sw    = !mem_req_write_i && wr_pipe_busy_q &&
+                      (sw_idx_q == mem_idx_s1) && (sw_dw_q == mem_dw_s1);
+  wire wr_haz_stall = wr_haz_s2 || wr_haz_sw;
+  wire wr_haz_rep   = !rep_write_q && wr_pipe_busy_q &&
+                      (sw_idx_q == rep_idx) && (sw_dw_q == rep_dw);
 
-  assign mem_req_ready_o = (state_q == S_IDLE) && !req_valid_q && !resp_valid_q && !wr_pipe_busy_q && !sbuf_full &&
-                           !mshr_ready && (!is_sc_pipe_q || (sbuf_empty && amo_lock_grant_q));
+  wire rep_promote  = (state_q == S_IDLE) && !req_valid_q && rep_valid_q && !l1d_kill_now && !wr_haz_rep;
+
+  assign mem_req_ready_o = (state_q == S_IDLE) && !rep_valid_q && !(req_valid_q && req_is_atomic) &&
+                           !wr_haz_stall && (sbuf_inflight < 3'd4) &&
+                           (!is_sc_pipe_q || (sbuf_empty && amo_lock_grant_q)) && !l1d_kill_now;
   wire accept_req = mem_req_valid_i && mem_req_ready_o;
 
-  wire [INDEX_BITS-1:0] look_idx = req_valid_q ? req_idx_s2 : mem_paddr_w_i[5+INDEX_BITS:6];
-  wire [2:0]            look_dw  = req_valid_q ? req_dw_s2  : mem_paddr_w_i[5:3];
+  // Condition 3: use rep on rep promotion, otherwise mem on accept (FF-only select; atomic keeps req_idx_s2 while waiting)
+  wire [INDEX_BITS-1:0] look_idx = rep_valid_q ? rep_idx :
+                                   (req_valid_q && req_is_atomic) ? req_idx_s2 :
+                                   mem_idx_s1;
+  wire [2:0]            look_dw  = rep_valid_q ? rep_dw  :
+                                   (req_valid_q && req_is_atomic) ? req_dw_s2  :
+                                   mem_dw_s1;
 
   // --------------------------------------------------------------------------
   // Shared 64-bit Write Bus to Data & Tag Arrays (8-Beat Refill or Store Hit)
@@ -362,14 +386,15 @@ module sukuna_l1d_cache #(
   assign mem_miss_stall_o = req_valid_q && !req_complete_now;
 
   // --------------------------------------------------------------------------
-  // MSHR, 8-Beat Refill, and Atomic State Machine
+  // 8-Beat Refill and Atomic State Machine (No MSHR; S_REFILL_REQ waits for sbuf_empty)
   // --------------------------------------------------------------------------
-  wire demand_miss = (state_q == S_IDLE) && req_valid_q && !req_write_q && atomic_ready && !any_hit;
+  wire demand_miss = (state_q == S_IDLE) && req_valid_q && !req_write_q &&
+                     (!req_is_atomic || atomic_ready) && !any_hit && !l1d_kill_now;
 
   wire [WAY_BITS-1:0] victim_ptr_next =
     (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
 
-  wire amo_lock_idle  = (state_q == S_IDLE) && !req_valid_q;
+  wire amo_lock_idle  = (state_q == S_IDLE) && !req_valid_q && !rep_valid_q;
   wire amo_lock_s1    = req_is_amo_rw_s1 || req_is_sc_s1;
   wire amo_lock_clr   = amo_drain_done || (amo_lock_idle && !amo_rw_pend_q && !is_sc_pipe_q);
   wire amo_lock_if_v1 = (amo_lock_idle && (amo_lock_s1 || is_sc_pipe_q)) ? 1'b1 : amo_lock_q;
@@ -379,7 +404,6 @@ module sukuna_l1d_cache #(
     if (!rst_ni) begin
       state_q            <= S_IDLE;
       victim_ptr_q       <= {WAY_BITS{1'b0}};
-      refill_is_mshr_q   <= 1'b0;
       refill_snoop_inv_q <= 1'b0;
       ref_beat_q         <= 3'd0;
       refill_shift_q     <= 448'd0;
@@ -392,17 +416,18 @@ module sukuna_l1d_cache #(
       req_byte_en_q      <= 8'd0;
       req_paddr_w_q      <= {(PADDR_WIDTH-2){1'b0}};
       req_wdata_q        <= {XLEN{1'b0}};
+      rep_valid_q        <= 1'b0;
+      rep_write_q        <= 1'b0;
+      rep_op_q           <= 4'd0;
+      rep_byte_en_q      <= 8'd0;
+      rep_paddr_w_q      <= {(PADDR_WIDTH-2){1'b0}};
+      rep_wdata_q        <= {XLEN{1'b0}};
       wr_pipe_busy_q     <= 1'b0;
       sw_hit_way_q       <= {WAYS{1'b0}};
       sw_idx_q           <= {INDEX_BITS{1'b0}};
       sw_dw_q            <= 3'd0;
       sw_be_q            <= 8'd0;
       sw_wdata_q         <= {XLEN{1'b0}};
-      store_miss_q       <= 1'b0;
-      store_line_q       <= {(PADDR_WIDTH-6){1'b0}};
-      mshr_valid_q       <= 1'b0;
-      mshr_line_q        <= {(PADDR_WIDTH-6){1'b0}};
-      mshr_match_req_q   <= 1'b0;
       amo_lock_q         <= 1'b0;
       amo_rw_pend_q      <= 1'b0;
       resp_valid_q       <= 1'b0;
@@ -411,32 +436,18 @@ module sukuna_l1d_cache #(
       refill_err_q       <= 1'b0;
     end else begin
       // Registered Stage-3 response outputs (pure FF boundary to u_agu_eu)
-      resp_valid_q <= req_complete_now;
+      resp_valid_q <= req_complete_now && !agu_kill_younger_i;
       resp_err_q   <= refill_done_q && refill_err_q;
       if (req_valid_q || refill_done_q) begin
         resp_rdata_q <= resp_rdata_comb;
       end
-      // Pipelined store-hit write to data BRAM (1 cycle after sbuf_push)
-      wr_pipe_busy_q <= sbuf_push;
+      // Pipelined store-hit write to data BRAM (1 cycle after sbuf_push; store miss writes L2 only)
+      wr_pipe_busy_q <= sbuf_push && any_hit;
       sw_hit_way_q   <= sbuf_push ? way_hit : {WAYS{1'b0}};
       sw_idx_q       <= req_idx_s2;
       sw_dw_q        <= req_dw_s2;
       sw_be_q        <= req_byte_en_q;
       sw_wdata_q     <= req_wdata_q;
-
-      // Store-miss detection & 1-entry MSHR capture
-      store_miss_q     <= sbuf_push && !any_hit;
-      store_line_q     <= req_paddr_w_q[PADDR_WIDTH-1:6];
-      mshr_match_req_q <= (mshr_line_q == req_paddr_w_q[PADDR_WIDTH-1:6]);
-
-      if (store_miss_q && !mshr_valid_q &&
-          !(snoop_valid_q && (snoop_index_q == store_line_q[5+INDEX_BITS:6]))) begin
-        mshr_valid_q <= 1'b1;
-        mshr_line_q  <= store_line_q;
-      end else if (mshr_snoop_cancel ||
-                   ((state_q == S_REFILL_REQ) && (refill_is_mshr_q || mshr_match_req_q))) begin
-        mshr_valid_q <= 1'b0;
-      end
 
       // Atomic lock management (release on drain completion OR refill bus error!)
       if (accept_req && req_is_amo_rw_s1) begin
@@ -448,15 +459,38 @@ module sukuna_l1d_cache #(
       // Single final LUT3 on mem_req_valid_i -> amo_lock_q/D (cuts DTLB -> amo_lock_q by 2 LUT5 levels!)
       amo_lock_q <= mem_req_valid_i ? amo_lock_if_v1 : amo_lock_if_v0;
 
-      // Stage 1 -> Stage 2 request capture (single final LUT3 on mem_req_valid_i -> req_valid_q/D!)
-      if (!req_valid_q) begin
-        req_write_q   <= mem_req_write_i;
-        req_op_q      <= mem_req_op_i;
-        req_byte_en_q <= mem_byte_en_i;
-        req_paddr_w_q <= mem_paddr_w_i;
-        req_wdata_q   <= mem_wdata_i;
+      // Stage 1 -> Stage 2 / Replay request capture (kill beats accept!)
+      if (l1d_kill_now) begin
+        req_valid_q <= 1'b0;
+        rep_valid_q <= 1'b0;
+      end else if (rep_promote) begin
+        req_valid_q   <= 1'b1;
+        req_write_q   <= rep_write_q;
+        req_op_q      <= rep_op_q;
+        req_byte_en_q <= rep_byte_en_q;
+        req_paddr_w_q <= rep_paddr_w_q;
+        req_wdata_q   <= rep_wdata_q;
+        rep_valid_q   <= 1'b0;
+      end else if (req_valid_q && !req_complete_now) begin
+        req_valid_q <= 1'b1;
+        if (accept_req) begin
+          rep_valid_q   <= 1'b1;
+          rep_write_q   <= mem_req_write_i;
+          rep_op_q      <= mem_req_op_i;
+          rep_byte_en_q <= mem_byte_en_i;
+          rep_paddr_w_q <= mem_paddr_w_i;
+          rep_wdata_q   <= mem_wdata_i;
+        end
+      end else begin
+        req_valid_q <= accept_req;
+        if (accept_req) begin
+          req_write_q   <= mem_req_write_i;
+          req_op_q      <= mem_req_op_i;
+          req_byte_en_q <= mem_byte_en_i;
+          req_paddr_w_q <= mem_paddr_w_i;
+          req_wdata_q   <= mem_wdata_i;
+        end
       end
-      req_valid_q <= (req_valid_q && !req_complete_now) || (mem_req_valid_i && mem_req_ready_o);
 
       // Decouple 448-bit refill_shift_q CE from l2_resp_valid_i / refill_snoop_hit / ref_beat_q!
       if (state_q == S_REFILL_WAIT) begin
@@ -482,12 +516,7 @@ module sukuna_l1d_cache #(
           if (sbuf_push && req_is_atomic) begin
             state_q <= S_AMO_DRAIN;
           end else if (demand_miss) begin
-            refill_is_mshr_q <= 1'b0;
             refill_paddr_w_q <= req_paddr_w_q;
-            state_q          <= S_REFILL_REQ;
-          end else if (mshr_ready) begin
-            refill_is_mshr_q <= 1'b1;
-            refill_paddr_w_q <= {mshr_line_q, 4'b0000};
             state_q          <= S_REFILL_REQ;
           end
         end
@@ -502,16 +531,12 @@ module sukuna_l1d_cache #(
           if (l2_resp_valid_i) begin
             if (l2_resp_err_i) begin
               refill_snoop_inv_q <= 1'b0;
-              if (refill_is_mshr_q) begin
-                state_q <= S_IDLE;
-              end else begin
-                refill_done_q <= 1'b1;
-                refill_err_q  <= 1'b1;
-                state_q       <= S_REFILL_DONE;
-              end
+              refill_done_q      <= 1'b1;
+              refill_err_q       <= 1'b1;
+              state_q            <= S_REFILL_DONE;
             end else if (refill_snoop_hit) begin
               refill_snoop_inv_q <= 1'b0;
-              state_q            <= refill_is_mshr_q ? S_IDLE : S_REFILL_REQ;
+              state_q            <= S_REFILL_REQ;
             end else begin
               // Beat 0 written on this edge; capture if req_dw_s2==0 (refill_shift_q updated unconditionally above)
               if (req_dw_s2 == 3'd0) begin
@@ -530,10 +555,7 @@ module sukuna_l1d_cache #(
           if (ref_beat_q == 3'd7) begin
             if (refill_snoop_hit) begin
               refill_snoop_inv_q <= 1'b0;
-              state_q            <= refill_is_mshr_q ? S_IDLE : S_REFILL_REQ;
-            end else if (refill_is_mshr_q) begin
-              victim_ptr_q <= victim_ptr_next;
-              state_q      <= S_IDLE;
+              state_q            <= S_REFILL_REQ;
             end else begin
               refill_done_q <= 1'b1;
               state_q       <= S_REFILL_DONE;
