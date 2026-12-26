@@ -37,6 +37,7 @@ _start:
     csrw    fcsr, zero
 
     /* Install trap handler */
+    li      s5, 0
     lla     t0, trap_handler
     csrw    mtvec, t0
 
@@ -214,6 +215,9 @@ t2c_resume:
     li      t0, 0x80081000
     li      t1, (0x80082000 >> 12) << 10 | 0x01
     sd      t1, 0(t0)
+    /* L1[7] = 2MiB megapage 0x80E00000..0x80FFFFFF (covers DECERR window 0x80F00000) */
+    li      t1, (0x80E00 << 10) | 0xDF
+    sd      t1, 56(t0)
     /* L0[0..255]: 4 KiB pages for 0x80000000..0x800FFFFF; L0[256..511] left invalid (page fault!) */
     li      t0, 0x80082000
     li      t1, 0
@@ -623,6 +627,81 @@ t7c2_resume:
     li      t0, 7
     sd      t0, 0(s11)
 
+    /* =====================================================================
+     * TEST 8: Oldest DECERR + younger DTLB miss (valid page & unmapped page);
+     *         trap handler touches same/valid page while killed walk completes
+     * ===================================================================== */
+    li      t3, 0x80065000      /* valid mapped 4 KiB page */
+    li      t4, 0x55AA12349876CAFE
+    sd      t4, 0(t3)
+    fence   rw, rw
+
+    /* Enable Sv39 SUM=1, MPRV=1, MPP=S (L0 pages have U=1) */
+    li      t0, (1 << 18) | (1 << 17) | (1 << 11)
+    csrs    mstatus, t0
+
+    /* 8a: Oldest ld DECERR (0x80F00000, DTLB hit via 2MiB megapage),
+     *     younger ld DTLB miss to valid page 0x80065000;
+     *     trap handler touches 0x80065000 immediately before mret. */
+    sfence.vma zero, zero
+    li      t0, 0x80E00000
+    ld      t0, 0(t0)           /* warm 2MiB megapage covering 0x80F00000 */
+    li      s0, 0
+    li      s5, 0x80065000      /* tell trap_handler to load 0(s5) -> s6 */
+    li      s6, 0
+    li      a1, 0x7777
+    lla     s2, t8a_resume
+    ld      a0, 0(s7)           /* oldest: DECERR (cause 5) */
+    ld      a1, 0(t3)           /* younger: DTLB miss (valid page), killed by DECERR */
+t8a_resume:
+    li      s5, 0
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 5
+    bne     s1, t0, fail_test
+    li      t0, 0x7777
+    bne     a1, t0, fail_test   /* younger ld must NOT commit */
+    bne     s6, t4, fail_test   /* handler's load from same page must return valid data */
+
+    /* 8b: Oldest ld DECERR (0x80F00000), younger ld DTLB miss to unmapped page 0x80102000;
+     *     trap handler touches valid page 0x80065000 (must not see killed walk's fault),
+     *     then resume touches 0x80102000 (must cleanly take Load Page Fault cause 13). */
+    sfence.vma zero, zero
+    li      t0, 0x80E00000
+    ld      t0, 0(t0)           /* warm 2MiB megapage covering 0x80F00000 */
+    li      t6, 0x80102000      /* unmapped page */
+    li      s0, 0
+    li      s5, 0x80065000      /* handler loads valid page 0x80065000 -> s6 */
+    li      s6, 0
+    li      a1, 0x8888
+    lla     s2, t8b_resume
+    ld      a0, 0(s7)           /* oldest: DECERR (cause 5) */
+    ld      a1, 0(t6)           /* younger: DTLB miss (unmapped), killed by DECERR */
+t8b_resume:
+    li      s5, 0
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 5
+    bne     s1, t0, fail_test
+    li      t0, 0x8888
+    bne     a1, t0, fail_test
+    bne     s6, t4, fail_test   /* valid page load in handler must succeed */
+
+    /* Now touch the unmapped page 0x80102000 legitimately -> must take cause 13 */
+    li      s0, 0
+    lla     s2, t8b2_resume
+    ld      a1, 0(t6)
+t8b2_resume:
+    li      t0, (1 << 17)
+    csrc    mstatus, t0         /* disable MPRV */
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 13
+    bne     s1, t0, fail_test
+
+    li      t0, 8
+    sd      t0, 0(s11)
+
     /* All tests passed! */
     li      t0, 0
     sd      t0, 8(s11)
@@ -647,6 +726,9 @@ trap_handler:
     csrw    mepc, t0
     mret
 1:
+    beqz    s5, 2f
+    ld      s6, 0(s5)
+2:
     csrw    mepc, s2
     mret
 
@@ -657,6 +739,8 @@ trap_is_irq:
     mret
 
 fail_test:
+    li      t0, (1 << 17)
+    csrc    mstatus, t0
     li      t0, 1
     sd      t0, 8(s11)
     j       done_loop

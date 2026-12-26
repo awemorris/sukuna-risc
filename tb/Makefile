@@ -10,7 +10,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run retire-test lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run retire-test retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
 
 all: run
 
@@ -298,3 +298,9 @@ retire-test: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_stress.bin $(WORK)/re
 	@echo "=== [retire-test 6/6] 2-Hart coherence/litmus/AMO/LR-SC (+rand_axi=7, +rand_axi=13) ==="
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=7 +check_harts=3
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=13 +check_harts=3
+
+RND_FIRST ?= 1
+RND_LAST  ?= 20
+RND_COUNT ?= 400
+retire-rnd: $(WORK)/obj_retire/Vretire_top
+	bash rnd/run_rnd.sh $(RND_FIRST) $(RND_LAST) $(RND_COUNT) $(WORK)/obj_retire/Vretire_top $(WORK)

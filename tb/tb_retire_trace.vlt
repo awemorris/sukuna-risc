@@ -31,6 +31,7 @@ public_flat_rd -module "sukuna_stage_wb" -var "ma_busy_i"
 
 public_flat_rd -module "sukuna_agu_eu" -var "req_valid_i"
 public_flat_rd -module "sukuna_agu_eu" -var "s1_accept_rdy"
+public_flat_rd -module "sukuna_agu_eu" -var "ex_accept_now"
 public_flat_rd -module "sukuna_agu_eu" -var "s1_valid_q"
 public_flat_rd -module "sukuna_agu_eu" -var "s1_clear_now"
 public_flat_rd -module "sukuna_agu_eu" -var "s1_has_exc"

@@ -53,15 +53,19 @@ struct RetireEvent {
   uint8_t  fflags;
   uint8_t  strb;
   uint8_t  is_irq;
-  uint8_t  pad;
+  uint8_t  suppressed;
   uint64_t pc;
   uint64_t val;
   uint64_t addr;
 
-  bool operator==(const RetireEvent &o) const {
+  bool same_core(const RetireEvent &o) const {
     return kind == o.kind && hart == o.hart && rd == o.rd && is_fpr == o.is_fpr &&
            fflags == o.fflags && strb == o.strb && is_irq == o.is_irq &&
            pc == o.pc && val == o.val && addr == o.addr;
+  }
+
+  bool operator==(const RetireEvent &o) const {
+    return same_core(o) && suppressed == o.suppressed;
   }
 };
 
@@ -160,7 +164,7 @@ int main(int argc, char **argv) {
     uint64_t pc0, pc1, wd0, wd1, l1_data, fwd, tr_pc, tr_tval;
 
     /* Extract AGU & L1D signals */
-    bool agu_req, agu_rdy, s1_v, s1_clr, s1_exc, s1_s2, s1_cbo, s1_sc;
+    bool agu_accept, s1_v, s1_clr, s1_exc, s1_s2, s1_cbo, s1_sc;
     uint8_t killed_cnt;
     bool agu_resp, unc_v, unc_rdy, unc_wr;
     uint64_t unc_addr, unc_wdata;
@@ -198,8 +202,7 @@ int main(int argc, char **argv) {
       l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
-      agu_req    = ex->u_agu_eu__DOT__req_valid_i;
-      agu_rdy    = ex->u_agu_eu__DOT__s1_accept_rdy;
+      agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
       s1_v       = ex->u_agu_eu__DOT__s1_valid_q;
       s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
       s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
@@ -250,8 +253,7 @@ int main(int argc, char **argv) {
       l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_stage_ex;
-      agu_req    = ex->u_agu_eu__DOT__req_valid_i;
-      agu_rdy    = ex->u_agu_eu__DOT__s1_accept_rdy;
+      agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
       s1_v       = ex->u_agu_eu__DOT__s1_valid_q;
       s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
       s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
@@ -300,8 +302,17 @@ int main(int argc, char **argv) {
       assert_fails++;
     }
 
-    if (agu_req && agu_rdy) obs[h].ma_accepted++;
-    if (agu_resp)           obs[h].ma_resp++;
+    if (l1_c && !l1_wfpr && l1_rd != 0 && !rf_w1) {
+      /* A7: Suppressed lane-1 GPR write is only valid when a younger lane-0 write targets the same rd */
+      if (!(l0_c && old_l1 && rf_w0 && (rd0 == l1_rd))) {
+        std::fprintf(stderr, "ASSERT FAIL [A7 suppressed lane-1 write] h=%d cyc=%llu l1_rd=%u l0_c=%d old_l1=%d rf_w0=%d rd0=%u\n",
+                     h, (unsigned long long)cycles, l1_rd, l0_c, old_l1, rf_w0, rd0);
+        assert_fails++;
+      }
+    }
+
+    if (agu_accept) obs[h].ma_accepted++;
+    if (agu_resp)   obs[h].ma_resp++;
     obs[h].ma_killed += killed_cnt;
     obs[h].retired += ret_cnt;
 
@@ -336,8 +347,9 @@ int main(int argc, char **argv) {
         ev.rd  = rd1;
         ev.val = wd1;
       } else if (!l1_wfpr && l1_rd != 0) {
-        ev.rd  = l1_rd;
-        ev.val = l1_data;
+        ev.rd         = l1_rd;
+        ev.val        = l1_data;
+        ev.suppressed = 1;
       } else if (fpr_w) {
         ev.rd     = frd;
         ev.is_fpr = 1;
@@ -563,17 +575,27 @@ int main(int argc, char **argv) {
 
     size_t lim = std::min(gold.size(), trace.size());
     for (size_t i = 0; i < lim; i++) {
-      if (!(gold[i] == trace[i])) {
-        const auto &g = gold[i];
-        const auto &d = trace[i];
+      const auto &g = gold[i];
+      const auto &d = trace[i];
+      bool ok = (g == d);
+      if (!ok && g.same_core(d) && g.suppressed != d.suppressed) {
+        /* Suppressed lane-1 write may differ from baseline ONLY if the next event is a younger write to the same GPR */
+        if (d.kind == EV_INST && !d.is_fpr && d.rd != 0 && (i + 1) < trace.size()) {
+          const auto &nxt = trace[i + 1];
+          if (nxt.kind == EV_INST && nxt.hart == d.hart && !nxt.is_fpr && nxt.rd == d.rd) {
+            ok = true;
+          }
+        }
+      }
+      if (!ok) {
         std::fprintf(stderr,
           "RETIRE TRACE MISMATCH at event %zu:\n"
-          "  GOLD: kind=%u h=%u pc=0x%llx rd=%u fpr=%u ffl=%u strb=0x%x irq=%u val=0x%llx addr=0x%llx\n"
-          "  DUT : kind=%u h=%u pc=0x%llx rd=%u fpr=%u ffl=%u strb=0x%x irq=%u val=0x%llx addr=0x%llx\n",
+          "  GOLD: kind=%u h=%u pc=0x%llx rd=%u fpr=%u ffl=%u strb=0x%x irq=%u sup=%u val=0x%llx addr=0x%llx\n"
+          "  DUT : kind=%u h=%u pc=0x%llx rd=%u fpr=%u ffl=%u strb=0x%x irq=%u sup=%u val=0x%llx addr=0x%llx\n",
           i,
-          g.kind, g.hart, (unsigned long long)g.pc, g.rd, g.is_fpr, g.fflags, g.strb, g.is_irq,
+          g.kind, g.hart, (unsigned long long)g.pc, g.rd, g.is_fpr, g.fflags, g.strb, g.is_irq, g.suppressed,
           (unsigned long long)g.val, (unsigned long long)g.addr,
-          d.kind, d.hart, (unsigned long long)d.pc, d.rd, d.is_fpr, d.fflags, d.strb, d.is_irq,
+          d.kind, d.hart, (unsigned long long)d.pc, d.rd, d.is_fpr, d.fflags, d.strb, d.is_irq, d.suppressed,
           (unsigned long long)d.val, (unsigned long long)d.addr);
         return 6;
       }
