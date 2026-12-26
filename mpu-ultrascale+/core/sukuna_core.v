@@ -92,6 +92,7 @@ module sukuna_core #(
   wire [NUM_HARTS-1:0]                 dtlb_hit;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] dtlb_paddr_w;
   wire [NUM_HARTS-1:0]                 dtlb_is_uncached;
+  wire [NUM_HARTS-1:0]                 dtlb_cached_ok;
   wire [NUM_HARTS-1:0]                 dtlb_fault;
   wire [NUM_HARTS-1:0]                 dtlb_acc_fault;
 
@@ -317,6 +318,7 @@ module sukuna_core #(
         .dtlb_hit_i            (dtlb_hit[h]),
         .dtlb_paddr_w_i        (dtlb_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .dtlb_is_uncached_i    (dtlb_is_uncached[h]),
+        .dtlb_cached_ok_i      (dtlb_cached_ok[h]),
         .dtlb_fault_i          (dtlb_fault[h]),
         .dtlb_acc_fault_i      (dtlb_acc_fault[h]),
 
@@ -395,6 +397,7 @@ module sukuna_core #(
     .dtlb_hit_o           (dtlb_hit),
     .dtlb_paddr_w_o       (dtlb_paddr_w),
     .dtlb_is_uncached_o   (dtlb_is_uncached),
+    .dtlb_cached_ok_o     (dtlb_cached_ok),
     .dtlb_page_fault_o    (dtlb_fault),
     .dtlb_acc_fault_o     (dtlb_acc_fault),
     .satp_i               (satp_flat),

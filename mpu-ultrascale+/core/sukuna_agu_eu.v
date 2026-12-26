@@ -54,6 +54,7 @@ module sukuna_agu_eu #(
   input  wire                   dtlb_hit_i,
   input  wire [PADDR_WIDTH-1:2] dtlb_paddr_w_i,
   input  wire                   dtlb_is_uncached_i,
+  input  wire                   dtlb_cached_ok_i,
   input  wire                   dtlb_fault_i,
   input  wire                   dtlb_acc_fault_i,
 
@@ -271,10 +272,11 @@ module sukuna_agu_eu #(
   assign l1d_req_byte_en_o   = is_amo_or_sc_req ? s2_byte_en_q : s1_byte_en_q;
   assign l1d_wdata_o         = is_amo_or_sc_req ? amo_wdata_q : s1_wdata_q;
 
-  // Pre-registered s1_l1d_elig_q (includes s1_valid_q) -> guaranteed SINGLE LUT5 after dtlb_hit_i, dtlb_fault_i & is_uncached!
+  // s1_l1d_elig_q is only asserted when s1_valid_q && !s1_misaligned_q, so
+  // dtlb_lookup_valid_o is 1 and dtlb_cached_ok_i equals (dtlb_hit_i && !dtlb_fault_i && !is_uncached).
   wire l1d_non_s1_req = (agu_state_q == S_AGU_SC)    ? sc_match :
                         (agu_state_q == S_AGU_STORE) ? !amo_req_sent_q : 1'b0;
-  assign l1d_req_valid_o = l1d_non_s1_req || (s1_l1d_elig_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached);
+  assign l1d_req_valid_o = l1d_non_s1_req || (s1_l1d_elig_q && dtlb_cached_ok_i);
   assign l1d_req_write_o     = is_amo_or_sc_req             ? 1'b1 :
                                (s1_is_alu_amo || s1_is_sc)  ? 1'b0 : s1_op_q[3];
 
@@ -524,9 +526,9 @@ module sukuna_agu_eu #(
   // Per RISC-V Zicbom §2.3, all cbo.* page faults report Store/AMO Page Fault (cause 15) with tval = rs1.
   // All uncached regions (outside [DDR_BASE, DDR_END), incl. CLINT/PLIC/MMIO/OCM/BootROM) are AMONone/RsrvNone:
   //   lr.{w,d} -> Load Access Fault (5); sc.{w,d} (regardless of reservation) & amo* -> Store/AMO Access Fault (7).
+  wire unc_ok           = dtlb_hit_i && !dtlb_fault_i && is_uncached;
   wire s1_dtlb_fault    = s1_valid_q && !s1_misaligned_q && dtlb_hit_i && dtlb_fault_i;
-  wire s1_unc_amo_fault = s1_valid_q && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i &&
-                          is_uncached && s1_is_amo_any_q;
+  wire s1_unc_amo_fault = s1_valid_q && !s1_misaligned_q && unc_ok && s1_is_amo_any_q;
   wire s1_has_exc    = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_valid_q &&
                        (s1_misaligned_q || s1_dtlb_fault || s1_unc_amo_fault);
   wire [5:0]      s1_exc_cause = s1_misaligned_q  ? (s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED) :
@@ -572,11 +574,14 @@ module sukuna_agu_eu #(
                                                      (agu_state_q != S_AGU_ALU);
   wire amo_rdata_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_alu_amo_q;
   wire res_paddr_en  = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_is_lr_q;
+  // Launch S2 on a cacheable hit when L1D is ready, or on a non-AMO uncached hit.
+  // s1_l1d_elig_q implies dtlb_lookup_valid_o == 1, so dtlb_cached_ok_i and unc_ok are disjoint.
   wire s1_launch_s2  = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_l1d_elig_q &&
-                       dtlb_hit_i && !dtlb_fault_i && !s1_unc_amo_fault && (is_uncached || l1d_req_ready_i);
-  // Single-LUT6 s1_valid_q clear condition on dtlb_hit_i/dtlb_fault_i (breaks 3-LUT cascade!)
+                       ((dtlb_cached_ok_i && l1d_req_ready_i) || (unc_ok && !s1_is_amo_any_q));
+  // Clear S1 on misaligned access, on non-cached DTLB hit/fault, or on cached hit when not L1D-eligible or L1D is ready.
+  // dtlb_lookup_valid_o gates dtlb_cached_ok_i because dtlb_cached_ok_i does not include lookup_valid.
   wire s1_clear_now  = !s2_valid_q && !cbo_active_q &&
-                       (s1_misaligned_q || (dtlb_hit_i && (dtlb_fault_i || !s1_l1d_elig_q || is_uncached || l1d_req_ready_i)));
+                       (s1_misaligned_q || ((dtlb_cached_ok_i && dtlb_lookup_valid_o) ? (!s1_l1d_elig_q || l1d_req_ready_i) : dtlb_hit_i));
 
   // Pre-computed single-LUT3 branches on l1d_resp_valid_i for control flip-flops
   wire s2_resp_err   = s2_is_uncached_q ? uncached_resp_err_i : l1d_resp_err_i;
@@ -603,7 +608,7 @@ module sukuna_agu_eu #(
 
   wire fpr_wb_en = (agu_state_q == S_AGU_IDLE) && s2_valid_q && s2_writes_fpr_q;
 
-  wire [1:0] state_idle_no_s2 = (s1_valid_q && s1_is_sc && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached) ? S_AGU_SC : S_AGU_IDLE;
+  wire [1:0] state_idle_no_s2 = (s1_valid_q && s1_is_sc && !s1_misaligned_q && dtlb_cached_ok_i) ? S_AGU_SC : S_AGU_IDLE;
   wire [1:0] state_if_l1d_resp = (agu_state_q == S_AGU_IDLE) ?
     (s2_valid_q ? ((s2_is_alu_amo_q && !s2_resp_err && (!s2_is_uncached_q || uncached_resp_valid_i)) ? S_AGU_ALU : S_AGU_IDLE) : state_idle_no_s2) :
     (agu_state_q == S_AGU_SC) ? (!sc_match ? S_AGU_IDLE : (l1d_req_ready_i ? S_AGU_STORE : S_AGU_SC)) :
@@ -864,6 +869,58 @@ module sukuna_agu_eu #(
 
   // Avoid unused warnings
   wire _unused = &{1'b0, dtlb_fault_i, l1d_miss_stall_i, 1'b0};
+
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  wire eq_l1d_req_valid_ref = l1d_non_s1_req || (s1_l1d_elig_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached);
+  wire eq_s1_launch_s2_ref  = (agu_state_q == S_AGU_IDLE) && !s2_valid_q && !cbo_active_q && s1_l1d_elig_q &&
+                              dtlb_hit_i && !dtlb_fault_i && !s1_unc_amo_fault && (is_uncached || l1d_req_ready_i);
+  wire eq_s1_clear_now_ref  = !s2_valid_q && !cbo_active_q &&
+                              (s1_misaligned_q || (dtlb_hit_i && (dtlb_fault_i || !s1_l1d_elig_q || is_uncached || l1d_req_ready_i)));
+  wire [1:0] eq_state_idle_no_s2_ref = (s1_valid_q && s1_is_sc && !s1_misaligned_q && dtlb_hit_i && !dtlb_fault_i && !is_uncached)
+                                       ? S_AGU_SC : S_AGU_IDLE;
+  reg [63:0] eq_agu_checks_q;
+  reg [63:0] eq_agu_mismatches_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_agu_checks_q     <= 64'd0;
+      eq_agu_mismatches_q <= 64'd0;
+    end else begin
+      eq_agu_checks_q <= eq_agu_checks_q + 64'd1;
+      if (s1_l1d_elig_q && !dtlb_lookup_valid_o) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] invariant violated: s1_l1d_elig_q=1 with dtlb_lookup_valid_o=0");
+        $fatal(1, "agu_eu s1_l1d_elig_q invariant failed");
+      end
+      if (l1d_req_valid_o !== eq_l1d_req_valid_ref) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] l1d_req_valid_o mismatch: got=%b ref=%b", l1d_req_valid_o, eq_l1d_req_valid_ref);
+        $fatal(1, "agu_eu l1d_req_valid_o equivalence monitor failed");
+      end
+      if (s1_launch_s2 !== eq_s1_launch_s2_ref) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] s1_launch_s2 mismatch: got=%b ref=%b", s1_launch_s2, eq_s1_launch_s2_ref);
+        $fatal(1, "agu_eu s1_launch_s2 equivalence monitor failed");
+      end
+      if (s1_clear_now !== eq_s1_clear_now_ref) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] s1_clear_now mismatch: got=%b ref=%b", s1_clear_now, eq_s1_clear_now_ref);
+        $fatal(1, "agu_eu s1_clear_now equivalence monitor failed");
+      end
+      if (state_idle_no_s2 !== eq_state_idle_no_s2_ref) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] state_idle_no_s2 mismatch: got=%b ref=%b", state_idle_no_s2, eq_state_idle_no_s2_ref);
+        $fatal(1, "agu_eu state_idle_no_s2 equivalence monitor failed");
+      end
+    end
+  end
+  final begin
+    if (eq_agu_checks_q != 64'd0 || eq_agu_mismatches_q != 64'd0) begin
+      $display("EQ_MON [agu_eu]: checks=%0d mismatches=%0d", eq_agu_checks_q, eq_agu_mismatches_q);
+    end
+  end
+`endif
+`endif
 
 endmodule
 

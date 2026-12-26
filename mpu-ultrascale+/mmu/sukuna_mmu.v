@@ -30,6 +30,7 @@ module sukuna_mmu #(
   output wire [NUM_HARTS-1:0]                 dtlb_hit_o,
   output wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] dtlb_paddr_w_o,
   output wire [NUM_HARTS-1:0]                 dtlb_is_uncached_o,
+  output wire [NUM_HARTS-1:0]                 dtlb_cached_ok_o,
   output wire [NUM_HARTS-1:0]                 dtlb_page_fault_o,
   output wire [NUM_HARTS-1:0]                 dtlb_acc_fault_o,
 
@@ -90,6 +91,8 @@ module sukuna_mmu #(
     end
   end
 
+  wire [NUM_HARTS-1:0]                      itlb_cached_ok_unused;
+
   generate
     for (h = 0; h < NUM_HARTS; h = h + 1) begin : gen_tlb_instances
       sukuna_l1_tlb #(
@@ -111,6 +114,7 @@ module sukuna_mmu #(
         .hit_o              (itlb_hit_o[h]),
         .paddr_w_o          (itlb_paddr_w_o[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .is_uncached_o      (),
+        .cached_ok_o        (itlb_cached_ok_unused[h]),
         .page_fault_o       (itlb_page_fault_o[h]),
         .acc_fault_o        (itlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[h]),
@@ -146,6 +150,7 @@ module sukuna_mmu #(
         .hit_o              (dtlb_hit_o[h]),
         .paddr_w_o          (dtlb_paddr_w_o[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .is_uncached_o      (dtlb_is_uncached_o[h]),
+        .cached_ok_o        (dtlb_cached_ok_o[h]),
         .page_fault_o       (dtlb_page_fault_o[h]),
         .acc_fault_o        (dtlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[NUM_HARTS + h]),
@@ -397,6 +402,6 @@ module sukuna_mmu #(
     end
   end
 
-  wire _unused_mmu = &{1'b0, l2_tlb_req_ready, l2_resp_hart_id, 1'b0};
+  wire _unused_mmu = &{1'b0, l2_tlb_req_ready, l2_resp_hart_id, itlb_cached_ok_unused, 1'b0};
 
 endmodule

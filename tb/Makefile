@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run
+.PHONY: all clean run lockstep-mmu lockstep-top
 
 all: run
 
@@ -80,3 +80,69 @@ run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_
 
 clean:
 	rm -rf $(WORK)
+
+BASE_REV ?= 5bcc0e2e
+BASE_DIR := $(WORK)/base_$(BASE_REV)
+BASE_MPU := $(BASE_DIR)/rtl/soc/mp1/mpu/mpu-ultrascale+
+BASE_LIB := $(BASE_DIR)/rtl/lib/lib-v003-ultrascale+
+VERILATOR_EXTRA ?=
+
+$(BASE_DIR)/.extracted:
+	@mkdir -p $(BASE_DIR)
+	git -C $(ROOT) archive $(BASE_REV) rtl/soc/mp1/mpu rtl/lib/lib-v003-ultrascale+ | tar -x -C $(BASE_DIR)
+	@touch $@
+
+$(WORK)/obj_mmu_gold/Vmmu_gold__ALL.a: $(BASE_DIR)/.extracted
+	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign 0 --x-initial 0 --prefix Vmmu_gold \
+	  -I$(BASE_MPU)/include -y $(BASE_MPU)/mmu -y $(BASE_LIB)/mem -y $(BASE_LIB)/arith \
+	  --top-module sukuna_mmu --Mdir $(WORK)/obj_mmu_gold \
+	  $(BASE_MPU)/mmu/sukuna_mmu.v
+
+$(WORK)/obj_mmu_dut/Vmmu_dut__ALL.a: $(MPU)/mmu/sukuna_mmu.v $(MPU)/mmu/sukuna_l1_tlb.v
+	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign 0 --x-initial 0 --prefix Vmmu_dut $(VERILATOR_EXTRA) \
+	  -I$(MPU)/include -y $(MPU)/mmu $(LIBY) \
+	  --top-module sukuna_mmu --Mdir $(WORK)/obj_mmu_dut \
+	  $(MPU)/mmu/sukuna_mmu.v
+
+$(WORK)/lockstep_mmu: tb_lockstep_mmu.cpp $(WORK)/obj_mmu_gold/Vmmu_gold__ALL.a $(WORK)/obj_mmu_dut/Vmmu_dut__ALL.a
+	g++ -O2 -std=c++17 -I/usr/share/verilator/include -I/usr/share/verilator/include/vltstd \
+	  -I$(WORK)/obj_mmu_gold -I$(WORK)/obj_mmu_dut \
+	  tb_lockstep_mmu.cpp \
+	  $(WORK)/obj_mmu_gold/Vmmu_gold__ALL.a $(WORK)/obj_mmu_dut/Vmmu_dut__ALL.a \
+	  /usr/share/verilator/include/verilated.cpp /usr/share/verilator/include/verilated_threads.cpp \
+	  -lpthread -o $@
+
+lockstep-mmu: $(WORK)/lockstep_mmu
+	$(WORK)/lockstep_mmu +seed=1001 +cycles=250000
+
+$(WORK)/obj_top_gold/Vtop_gold__ALL.a: $(BASE_DIR)/.extracted
+	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign 0 --x-initial 0 --prefix Vtop_gold \
+	  -I$(BASE_MPU)/include -y $(BASE_MPU)/core -y $(BASE_MPU)/mmu -y $(BASE_MPU)/cache -y $(BASE_MPU)/bus -y $(BASE_MPU)/interrupt \
+	  $$(find $(BASE_LIB) -type d | sed 's/^/-y /') \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_top_gold \
+	  $(BASE_MPU)/../sukuna_top.v
+
+$(WORK)/obj_top_dut/Vtop_dut__ALL.a: $(MPU)/../sukuna_top.v $(MPU)/mmu/sukuna_l1_tlb.v $(MPU)/core/sukuna_agu_eu.v
+	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign 0 --x-initial 0 --prefix Vtop_dut $(VERILATOR_EXTRA) \
+	  -I$(MPU)/include -y $(MPU)/core -y $(MPU)/mmu -y $(MPU)/cache -y $(MPU)/bus -y $(MPU)/interrupt $(LIBY) \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_top_dut \
+	  $(MPU)/../sukuna_top.v
+
+$(WORK)/lockstep_top: tb_lockstep_top.cpp $(WORK)/obj_top_gold/Vtop_gold__ALL.a $(WORK)/obj_top_dut/Vtop_dut__ALL.a
+	g++ -O2 -std=c++17 -I/usr/share/verilator/include -I/usr/share/verilator/include/vltstd \
+	  -I$(WORK)/obj_top_gold -I$(WORK)/obj_top_dut \
+	  tb_lockstep_top.cpp \
+	  $(WORK)/obj_top_gold/Vtop_gold__ALL.a $(WORK)/obj_top_dut/Vtop_dut__ALL.a \
+	  /usr/share/verilator/include/verilated.cpp /usr/share/verilator/include/verilated_threads.cpp \
+	  -lpthread -o $@
+
+LOCKSTEP_SEEDS  ?= 200
+LOCKSTEP_CYCLES ?= 6000
+lockstep-top: $(WORK)/lockstep_top $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
+	$(WORK)/lockstep_top +seeds=$(LOCKSTEP_SEEDS) +cycles=$(LOCKSTEP_CYCLES) \
+	  +prog=$(WORK)/audit_suite.bin +prog=$(WORK)/uncached_amo.bin \
+	  +prog=$(WORK)/sc_spec_test.bin +prog=$(WORK)/lr_fault_reservation.bin

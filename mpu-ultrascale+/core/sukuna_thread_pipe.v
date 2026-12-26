@@ -59,6 +59,7 @@ module sukuna_thread_pipe #(
   input  wire                       dtlb_hit_i,
   input  wire [PADDR_WIDTH-1:2]     dtlb_paddr_w_i,
   input  wire                       dtlb_is_uncached_i,
+  input  wire                       dtlb_cached_ok_i,
   input  wire                       dtlb_fault_i,
   input  wire                       dtlb_acc_fault_i,
 
@@ -595,6 +596,7 @@ module sukuna_thread_pipe #(
     .dtlb_hit_i            (dtlb_hit_i),
     .dtlb_paddr_w_i        (dtlb_paddr_w_i),
     .dtlb_is_uncached_i    (dtlb_is_uncached_i),
+    .dtlb_cached_ok_i      (dtlb_cached_ok_i),
     .dtlb_fault_i          (dtlb_fault_i),
     .dtlb_acc_fault_i      (dtlb_acc_fault_i),
     .l1d_req_valid_o       (l1d_req_valid_o),
