@@ -622,7 +622,7 @@ module sukuna_stage_id #(
         ex_l0_imm_o          <= imm_l0;
         ex_l0_alu_op_o       <= alu_op0_comb;
         ex_l0_mem_op_o       <= {amo_type0, (is_store0 || is_amo_write0), funct3_0};
-        ex_l0_sys_op_o       <= (!if2_fault0_i && !if2_acc_fault0_i && l0_sys_ok) ? sys_op0 : `SYS_NONE;
+        ex_l0_sys_op_o       <= (!if2_fault0_i && !if2_acc_fault0_i && (l0_sys_ok || l0_fence_ok)) ? sys_op0 : `SYS_NONE;
         ex_l0_priv_op_o      <= (!if2_fault0_i && !if2_acc_fault0_i && (l0_sys_ok || l0_fence_ok)) ? priv_op0 : `PRIV_NONE;
         // For R4-type FMA, synthesize internal funct7 = {3'b100, op0[3:2], fmt[1:0]} so rs3 never aliases OP-FP!
         ex_l0_csr_addr_o     <= is_fma0 ? {3'b100, op0[3:2], if2_inst0_i[26:25], 5'd0} : funct12_0;
@@ -634,7 +634,7 @@ module sukuna_stage_id #(
                                 is_load0 || is_store0 || is_amo0 || is_cbo0 || is_jal0 || is_jalr0;
         ex_l0_use_pc_o       <= is_auipc0 || is_jal0;
         ex_l0_is_fp_o        <= !if2_fault0_i && !if2_acc_fault0_i && (l0_fp_op_ok || l0_fma_ok);
-        ex_l0_is_sys_o       <= !if2_fault0_i && !if2_acc_fault0_i && l0_sys_ok && (sys_op0 != `SYS_NONE);
+        ex_l0_is_sys_o       <= !if2_fault0_i && !if2_acc_fault0_i && (l0_sys_ok || l0_fence_ok) && (sys_op0 != `SYS_NONE);
         ex_l0_uses_gpr_rs2_o <= next_l0_uses_rs2;
         ex_l0_writes_gpr_o   <= next_l0_writes_gpr;
 
