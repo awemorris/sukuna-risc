@@ -579,8 +579,9 @@ module sukuna_agu_eu #(
                        (s1_misaligned_q || (dtlb_hit_i && (dtlb_fault_i || !s1_l1d_elig_q || is_uncached || l1d_req_ready_i)));
 
   // Pre-computed single-LUT3 branches on l1d_resp_valid_i for control flip-flops
+  wire s2_resp_err   = s2_is_uncached_q ? uncached_resp_err_i : l1d_resp_err_i;
   wire res_keep      = res_valid_q && !snoop_res_hit;
-  wire res_on_s2_fin = s2_is_lr_q ? !(s2_snoop_hit_q || snoop_s2_hit) :
+  wire res_on_s2_fin = s2_is_lr_q ? !(s2_snoop_hit_q || snoop_s2_hit || s2_resp_err) :
                        (s2_op_q[3] && !s2_is_alu_amo_q) ? 1'b0 : res_keep;
   wire res_val_if_l1d_resp = (agu_state_q == S_AGU_IDLE) ?
     (s2_valid_q ? ((!s2_is_uncached_q || uncached_resp_valid_i) ? res_on_s2_fin : res_keep) : res_keep) :
@@ -590,8 +591,6 @@ module sukuna_agu_eu #(
     ((s2_valid_q && s2_is_uncached_q && uncached_resp_valid_i) ? res_on_s2_fin : res_keep) :
     (agu_state_q == S_AGU_SC) ? ((sc_match && !l1d_req_ready_i) ? res_keep : 1'b0) :
     res_keep;
-
-  wire s2_resp_err = s2_is_uncached_q ? uncached_resp_err_i : l1d_resp_err_i;
 
   wire buf_val_if_l1d_resp = s1_has_exc || cbo_done || (
     (agu_state_q == S_AGU_IDLE) ?
