@@ -7,7 +7,7 @@
 //   - Single shared 512-bit write-data & 64-bit byte-strobe bus across all ways
 //   - Data BRAM uses am_bram_sdp_be(PIPE=2) with DOB_REG enabled
 //   - Clean dirty eviction handshake (waits for AXI write B-resp before refill)
-//   - Per-way replicated index and read-enable FFs drive tag and data BRAMs
+//   - Per-way index/read-enable FFs drive tag BRAMs; per-bank FFs drive data BRAMs
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -157,15 +157,15 @@ module sukuna_l2_cache #(
   wire [WAYS-1:0]            way_dirty_raw;
 
   wire ram_ren = (state_q == S_READ);
-  wire [WAYS-1:0] eq_way_idx_ok;
-  wire [WAYS-1:0] eq_way_ren_ok;
+  wire [WAYS-1:0]   eq_way_idx_ok;
+  wire [WAYS-1:0]   eq_way_ren_ok;
+  wire [WAYS*4-1:0] eq_bank_idx_ok;
+  wire [WAYS*4-1:0] eq_bank_ren_ok;
 
   genvar w, gb;
   generate
     for (w = 0; w < WAYS; w = w + 1) begin : gen_l2way
-      // Per-way replicas of req_idx_q and (state_q == S_READ) with identical
-      // reset and next-state equations so each way's BRAMs have local address
-      // and read-enable drivers.
+      // Per-way replicas of req_idx_q and (state_q == S_READ) driving the tag BRAM.
       (* dont_touch = "true" *) reg [INDEX_BITS-1:0] req_idx_way_q;
       (* dont_touch = "true" *) reg                  ram_ren_way_q;
 
@@ -216,6 +216,31 @@ module sukuna_l2_cache #(
 
       // 4 x 128-bit Data BRAMs with PIPE=2 (DOB_REG enabled)
       for (gb = 0; gb < 4; gb = gb + 1) begin : gen_dbank
+        // Per-bank replicas of req_idx_q and (state_q == S_READ) driving this data BRAM bank.
+        (* dont_touch = "true" *) reg [INDEX_BITS-1:0] req_idx_bank_q;
+        (* dont_touch = "true" *) reg                  ram_ren_bank_q;
+
+        always @(posedge clk_i or negedge rst_ni) begin
+          if (!rst_ni) begin
+            req_idx_bank_q <= {INDEX_BITS{1'b0}};
+            ram_ren_bank_q <= 1'b0;
+          end else begin
+            ram_ren_bank_q <= (state_q == S_IDLE) && req_valid_i;
+            if (state_q == S_INIT) begin
+              if (req_idx_bank_q == LAST_SET_IDX[INDEX_BITS-1:0]) begin
+                req_idx_bank_q <= {INDEX_BITS{1'b0}};
+              end else begin
+                req_idx_bank_q <= req_idx_bank_q + {{(INDEX_BITS-1){1'b0}}, 1'b1};
+              end
+            end else if ((state_q == S_IDLE) && req_valid_i) begin
+              req_idx_bank_q <= req_paddr_w_i[5+INDEX_BITS:6];
+            end
+          end
+        end
+
+        assign eq_bank_idx_ok[w*4 + gb] = (req_idx_bank_q == req_idx_q);
+        assign eq_bank_ren_ok[w*4 + gb] = (ram_ren_bank_q == ram_ren);
+
         am_bram_sdp_be #(
           .W        (128),
           .AW       (INDEX_BITS),
@@ -227,10 +252,10 @@ module sukuna_l2_cache #(
           .clk  (clk_i),
           .we   (way_data_wen),
           .wstrb(shared_wstrb[gb*16 +: 16]),
-          .waddr(req_idx_way_q),
+          .waddr(req_idx_bank_q),
           .wdata(shared_wdata[gb*128 +: 128]),
-          .re   (ram_ren_way_q),
-          .raddr(req_idx_way_q),
+          .re   (ram_ren_bank_q),
+          .raddr(req_idx_bank_q),
           .rdata(data_rdata[w][gb*128 +: 128])
         );
       end
@@ -458,7 +483,8 @@ module sukuna_l2_cache #(
     end
   end
 
-  wire _unused_l2 = &{1'b0, req_paddr_w_i[2], req_wdata_i[CACHE_LINE_BITS-1:72], eq_way_idx_ok, eq_way_ren_ok, 1'b0};
+  wire _unused_l2 = &{1'b0, req_paddr_w_i[2], req_wdata_i[CACHE_LINE_BITS-1:72],
+                      eq_way_idx_ok, eq_way_ren_ok, eq_bank_idx_ok, eq_bank_ren_ok, 1'b0};
 
 `ifndef SYNTHESIS
 `ifndef DISABLE_EQ_MON
@@ -479,6 +505,16 @@ module sukuna_l2_cache #(
         eq_l2_rep_mismatches_q <= eq_l2_rep_mismatches_q + 64'd1;
         $display("ERROR [l2_cache] ram_ren_way_q mismatch: ok=%b state_q=%0d", eq_way_ren_ok, state_q);
         $fatal(1, "l2_cache ram_ren_way_q equivalence monitor failed");
+      end
+      if (!(&eq_bank_idx_ok)) begin
+        eq_l2_rep_mismatches_q <= eq_l2_rep_mismatches_q + 64'd1;
+        $display("ERROR [l2_cache] req_idx_bank_q mismatch: ok=%b req_idx_q=%0x", eq_bank_idx_ok, req_idx_q);
+        $fatal(1, "l2_cache req_idx_bank_q equivalence monitor failed");
+      end
+      if (!(&eq_bank_ren_ok)) begin
+        eq_l2_rep_mismatches_q <= eq_l2_rep_mismatches_q + 64'd1;
+        $display("ERROR [l2_cache] ram_ren_bank_q mismatch: ok=%b state_q=%0d", eq_bank_ren_ok, state_q);
+        $fatal(1, "l2_cache ram_ren_bank_q equivalence monitor failed");
       end
     end
   end
