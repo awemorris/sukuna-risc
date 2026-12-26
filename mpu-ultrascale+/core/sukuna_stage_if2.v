@@ -264,4 +264,21 @@ module sukuna_stage_if2 #(
   wire [31:0] _unused_hart = HART_ID;
   wire _unused = &{1'b0, _unused_hart, l1i_miss_i, 1'b0};
 
+`ifndef SYNTHESIS
+  always @(posedge clk_i) begin
+    if (rst_ni && !flush_i) begin
+      if (skid_push && !skid_pop && (&skid_valid_q)) begin
+        $display("ERROR [sukuna_stage_if2 hart %0d]: push when skid ring buffer is full (valid=%b rd=%0d wr=%0d)",
+                 HART_ID, skid_valid_q, skid_rd_q, skid_wr_q);
+        $fatal(1, "sukuna_stage_if2: skid push-when-full");
+      end
+      if (skid_pop && !skid_any_valid_q) begin
+        $display("ERROR [sukuna_stage_if2 hart %0d]: pop when skid ring buffer is empty (valid=%b rd=%0d wr=%0d)",
+                 HART_ID, skid_valid_q, skid_rd_q, skid_wr_q);
+        $fatal(1, "sukuna_stage_if2: skid pop-when-empty");
+      end
+    end
+  end
+`endif
+
 endmodule
