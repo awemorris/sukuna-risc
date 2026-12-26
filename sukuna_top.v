@@ -140,6 +140,8 @@ module sukuna_top #(
   wire [CACHE_LINE_BITS-1:0] mem_req_wdata;
   wire                       mem_req_ready;
   wire                       mem_resp_valid;
+  wire                       mem_resp_good;
+  wire [3:0]                 mem_resp_good_way;
   wire [CACHE_LINE_BITS-1:0] mem_resp_rdata;
   wire                       mem_resp_err;
 
@@ -319,6 +321,8 @@ module sukuna_top #(
     .mem_req_wdata_o (mem_req_wdata),
     .mem_req_ready_i (mem_req_ready),
     .mem_resp_valid_i(mem_resp_valid),
+    .mem_resp_good_i (mem_resp_good),
+    .mem_resp_good_way_i(mem_resp_good_way),
     .mem_resp_rdata_i(mem_resp_rdata),
     .mem_resp_err_i  (mem_resp_err)
   );
@@ -341,6 +345,8 @@ module sukuna_top #(
     .mem_req_wdata_i (mem_req_wdata),
     .mem_req_ready_o (mem_req_ready),
     .mem_resp_valid_o(mem_resp_valid),
+    .mem_resp_good_o (mem_resp_good),
+    .mem_resp_good_way_o(mem_resp_good_way),
     .mem_resp_rdata_o(mem_resp_rdata),
     .mem_resp_err_o  (mem_resp_err),
     .mmio_req_valid_i(ext_mmio_req_valid),

@@ -50,6 +50,8 @@ module sukuna_l2_cache #(
   output reg  [CACHE_LINE_BITS-1:0] mem_req_wdata_o,
   input  wire                       mem_req_ready_i,
   input  wire                       mem_resp_valid_i,
+  input  wire                       mem_resp_good_i,
+  input  wire [WAYS-1:0]            mem_resp_good_way_i,
   input  wire [CACHE_LINE_BITS-1:0] mem_resp_rdata_i,
   input  wire                       mem_resp_err_i
 );
@@ -128,8 +130,8 @@ module sukuna_l2_cache #(
   end
 
   wire is_init_scrub = (state_q == S_INIT);
-  wire is_refill_wr  = (state_q == S_REFILL) && mem_resp_valid_i && !mem_resp_err_i;
-  wire is_hit_wr     = (state_q == S_ACTION) && !is_cbo && req_write_q && hit;
+  wire is_refill_wr  = (state_q == S_REFILL) && mem_resp_good_i;
+  wire is_hit_wr_pre = (state_q == S_ACTION) && !is_cbo && req_write_q;
   wire is_cbo_tag_wr = (state_q == S_ACTION) && is_cbo && hit &&
                        ((req_cbo_op_q != `CBO_CLEAN) || hit_dirty);
 
@@ -188,10 +190,12 @@ module sukuna_l2_cache #(
       assign eq_way_idx_ok[w] = (req_idx_way_q == req_idx_q);
       assign eq_way_ren_ok[w] = (ram_ren_way_q == ram_ren);
 
-      wire way_refill_wen = is_refill_wr && (victim_ptr_q == w[WAY_BITS-1:0]);
-      wire way_hit_wen    = is_hit_wr    && way_hit_q[w];
+      // way_hit_q[w] implies hit, so is_hit_wr_pre && way_hit_q[w] is equivalent to is_hit_wr && way_hit_q[w].
+      // mem_resp_good_way_i[w] enters directly into the final BRAM write-enable combine.
+      wire way_refill_pre = (state_q == S_REFILL) && (victim_ptr_q == w[WAY_BITS-1:0]);
+      wire way_hit_wen    = is_hit_wr_pre && way_hit_q[w];
       wire way_cbo_wen    = is_cbo_tag_wr && way_hit_q[w];
-      wire way_data_wen   = way_refill_wen || way_hit_wen;
+      wire way_data_wen   = (way_refill_pre && mem_resp_good_way_i[w]) || way_hit_wen;
       wire way_tag_wen    = way_data_wen || way_cbo_wen || is_init_scrub;
       wire tag_new_dirty  = (is_init_scrub || way_cbo_wen) ? 1'b0 : (way_hit_wen || req_write_q);
       wire tag_new_valid  = is_init_scrub ? 1'b0 : (way_cbo_wen ? (req_cbo_op_q == `CBO_CLEAN) : 1'b1);

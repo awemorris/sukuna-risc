@@ -24,6 +24,8 @@ module sukuna_biu_axi4 #(
   input  wire [CACHE_LINE_BITS-1:0] mem_req_wdata_i,
   output wire                       mem_req_ready_o,
   output reg                        mem_resp_valid_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg                        mem_resp_good_o,    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) output reg [3:0] mem_resp_good_way_o,
   output wire [CACHE_LINE_BITS-1:0] mem_resp_rdata_o,
   output reg                        mem_resp_err_o,
 
@@ -191,10 +193,12 @@ module sukuna_biu_axi4 #(
       rdata_buf0_q      <= 128'd0;
       rdata_buf1_q      <= 128'd0;
       rdata_buf2_q      <= 128'd0;
-      rdata_buf3_q      <= 128'd0;
-      mem_resp_valid_o  <= 1'b0;
-      mem_resp_err_o    <= 1'b0;
-      mmio_resp_valid_o <= 1'b0;
+      rdata_buf3_q        <= 128'd0;
+      mem_resp_valid_o    <= 1'b0;
+      mem_resp_good_o     <= 1'b0;
+      mem_resp_good_way_o <= 4'b0000;
+      mem_resp_err_o      <= 1'b0;
+      mmio_resp_valid_o   <= 1'b0;
       mmio_resp_rdata_o <= 64'd0;
       mmio_resp_err_o   <= 1'b0;
       m_axi_awvalid     <= 1'b0;
@@ -205,9 +209,11 @@ module sukuna_biu_axi4 #(
       m_axi_arvalid     <= 1'b0;
       m_axi_araddr      <= {AXI_ADDR_WIDTH{1'b0}};
     end else begin
-      mem_resp_valid_o  <= 1'b0;
-      mem_resp_err_o    <= 1'b0;
-      mmio_resp_valid_o <= 1'b0;
+      mem_resp_valid_o    <= 1'b0;
+      mem_resp_good_o     <= 1'b0;
+      mem_resp_good_way_o <= 4'b0000;
+      mem_resp_err_o      <= 1'b0;
+      mmio_resp_valid_o   <= 1'b0;
 
       case (state_q)
         S_IDLE: begin
@@ -270,9 +276,11 @@ module sukuna_biu_axi4 #(
               endcase
 
               if (m_axi_rlast || (beat_cnt_q == 2'd3)) begin
-                mem_resp_valid_o <= 1'b1;
-                mem_resp_err_o   <= mem_rerr_q || (m_axi_rresp != 2'b00);
-                state_q          <= S_IDLE;
+                mem_resp_valid_o    <= 1'b1;
+                mem_resp_err_o      <= mem_rerr_q || (m_axi_rresp != 2'b00);
+                mem_resp_good_o     <= !mem_rerr_q && (m_axi_rresp == 2'b00);
+                mem_resp_good_way_o <= {4{!mem_rerr_q && (m_axi_rresp == 2'b00)}};
+                state_q             <= S_IDLE;
               end else begin
                 mem_rerr_q <= mem_rerr_q || (m_axi_rresp != 2'b00);
                 beat_cnt_q <= beat_cnt_q + 1'b1;
@@ -320,7 +328,9 @@ module sukuna_biu_axi4 #(
               mmio_resp_valid_o <= 1'b1;
               mmio_resp_err_o   <= (m_axi_bresp != 2'b00);
             end else begin
-              mem_resp_valid_o <= 1'b1;
+              mem_resp_valid_o    <= 1'b1;
+              mem_resp_good_o     <= 1'b1;
+              mem_resp_good_way_o <= 4'b1111;
             end
             state_q <= S_IDLE;
           end
@@ -330,5 +340,36 @@ module sukuna_biu_axi4 #(
       endcase
     end
   end
+
+  wire eq_biu_good_ok = (mem_resp_good_o == (mem_resp_valid_o && !mem_resp_err_o)) &&
+                        (mem_resp_good_way_o == {4{mem_resp_good_o}});
+  wire _unused_biu_eq = &{1'b0, eq_biu_good_ok, 1'b0};
+
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  reg [63:0] eq_biu_checks_q;
+  reg [63:0] eq_biu_mismatches_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_biu_checks_q     <= 64'd0;
+      eq_biu_mismatches_q <= 64'd0;
+    end else begin
+      eq_biu_checks_q <= eq_biu_checks_q + 64'd1;
+      if (mem_resp_good_o !== (mem_resp_valid_o && !mem_resp_err_o) ||
+          mem_resp_good_way_o !== {4{mem_resp_good_o}}) begin
+        eq_biu_mismatches_q <= eq_biu_mismatches_q + 64'd1;
+        $display("ERROR [biu_axi4] mem_resp_good mismatch: good=%b way=%b valid=%b err=%b",
+                 mem_resp_good_o, mem_resp_good_way_o, mem_resp_valid_o, mem_resp_err_o);
+        $fatal(1, "biu_axi4 mem_resp_good equivalence monitor failed");
+      end
+    end
+  end
+  final begin
+    if (eq_biu_checks_q != 64'd0 || eq_biu_mismatches_q != 64'd0) begin
+      $display("EQ_MON [biu_axi4]: checks=%0d mismatches=%0d", eq_biu_checks_q, eq_biu_mismatches_q);
+    end
+  end
+`endif
+`endif
 
 endmodule
