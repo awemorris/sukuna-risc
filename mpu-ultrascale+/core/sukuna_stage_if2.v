@@ -131,6 +131,8 @@ module sukuna_stage_if2 #(
   (* max_fanout = 16 *) wire skid0_wr_en = !skid_valid_q[0] && (skid_wr_q == 2'd0);
   (* max_fanout = 16 *) wire skid1_wr_en = !skid_valid_q[1] && (skid_wr_q == 2'd1);
   (* max_fanout = 16 *) wire skid2_wr_en = !skid_valid_q[2] && (skid_wr_q == 2'd2);
+  (* max_fanout = 16 *) wire if2_main_en = !stall_i;
+  (* max_fanout = 16 *) wire if2_pair_en = !stall_i && !hold_slot1;
 
   wire skid_pop  = !stall_i && !hold_slot1 && skid_any_valid_q;
   wire skid_push = resp_available && (stall_i || hold_slot1 || skid_any_valid_q);
@@ -201,7 +203,7 @@ module sukuna_stage_if2 #(
       end
 
       // Main stage datapath updates: decoupled from l1i_resp_valid_i
-      if (!stall_i) begin
+      if (if2_main_en) begin
         reg_inst0_q <= next_inst0;
         if (hold_slot1) begin
           reg_pc0_q        <= reg_pc1_q;
@@ -209,16 +211,21 @@ module sukuna_stage_if2 #(
           reg_acc_fault0_q <= 1'b0;
         end else if (skid_any_valid_q) begin
           reg_pc0_q        <= head_odd ? {head_pc[XLEN-1:3], 3'b100} : head_pc;
-          reg_pc1_q        <= {head_pc[XLEN-1:3], 3'b100};
-          reg_inst1_q      <= head_data[63:32];
           reg_fault0_q     <= head_fault;
           reg_acc_fault0_q <= head_acc_fault;
         end else begin
           reg_pc0_q        <= if1_odd_i ? {if1_pc_i[XLEN-1:3], 3'b100} : if1_pc_i;
-          reg_pc1_q        <= {if1_pc_i[XLEN-1:3], 3'b100};
-          reg_inst1_q      <= l1i_inst_i[63:32];
           reg_fault0_q     <= if1_fault_i;
           reg_acc_fault0_q <= in_acc_fault;
+        end
+      end
+      if (if2_pair_en) begin
+        if (skid_any_valid_q) begin
+          reg_pc1_q   <= {head_pc[XLEN-1:3], 3'b100};
+          reg_inst1_q <= head_data[63:32];
+        end else begin
+          reg_pc1_q   <= {if1_pc_i[XLEN-1:3], 3'b100};
+          reg_inst1_q <= l1i_inst_i[63:32];
         end
       end
 

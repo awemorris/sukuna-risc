@@ -182,7 +182,52 @@ module sukuna_int_eu #(
                                    : (is_word_i ? {{33{1'b0}}, src2_i[31:0]} : {1'b0, src2_i});
 
   generate
-    if (MUL_LAT >= 4) begin : gen_mul_split
+    if (MUL_LAT >= 5) begin : gen_mul_split5
+      wire [32:0] mul_a_lo = {1'b0, mul_a[31:0]};
+      wire [32:0] mul_a_hi = mul_a[64:32];
+      wire [32:0] mul_b_lo = {1'b0, mul_b[31:0]};
+      wire [32:0] mul_b_hi = mul_b[64:32];
+
+      wire [65:0] p_ll, p_lh, p_hl, p_hh;
+
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 2)) u_mul_ll (
+        .clk(clk_i), .en(1'b1), .a(mul_a_lo), .b(mul_b_lo), .p(p_ll)
+      );
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 2)) u_mul_lh (
+        .clk(clk_i), .en(1'b1), .a(mul_a_lo), .b(mul_b_hi), .p(p_lh)
+      );
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 2)) u_mul_hl (
+        .clk(clk_i), .en(1'b1), .a(mul_a_hi), .b(mul_b_lo), .p(p_hl)
+      );
+      am_mul #(.AW(33), .BW(33), .SIGNED(1), .LAT(MUL_LAT - 2)) u_mul_hh (
+        .clk(clk_i), .en(1'b1), .a(mul_a_hi), .b(mul_b_hi), .p(p_hh)
+      );
+
+      // Stage N-2: mid partial-product sum + capture lo/hi
+      reg [66:0]  mul_mid_q;
+      reg [127:0] mul_hilo_q;
+
+      // Stage N-1: 48+48 carry-select partial sums registered before final mux
+      wire [95:0] mul_a96 = mul_hilo_q[127:32];
+      wire [95:0] mul_b96 = {{29{mul_mid_q[66]}}, mul_mid_q};
+      reg [48:0]  mul_lo49_q;
+      reg [47:0]  mul_hi48_c0_q;
+      reg [47:0]  mul_hi48_c1_q;
+      reg [31:0]  mul_lo32_q;
+
+      always @(posedge clk_i) begin
+        mul_mid_q     <= {p_lh[65], p_lh} + {p_hl[65], p_hl};
+        mul_hilo_q    <= {p_hh[63:0], p_ll[63:0]};
+        mul_lo49_q    <= {1'b0, mul_a96[47:0]} + {1'b0, mul_b96[47:0]};
+        mul_hi48_c0_q <= mul_a96[95:48] + mul_b96[95:48];
+        mul_hi48_c1_q <= mul_a96[95:48] + mul_b96[95:48] + 48'd1;
+        mul_lo32_q    <= mul_hilo_q[31:0];
+      end
+
+      wire [95:0] mul_hi96 = {mul_lo49_q[48] ? mul_hi48_c1_q : mul_hi48_c0_q, mul_lo49_q[47:0]};
+      assign mul_full_prod = {mul_hi96, mul_lo32_q};
+      wire _unused_p = &{1'b0, p_ll[65:64], p_hh[65:64], 1'b0};
+    end else if (MUL_LAT >= 4) begin : gen_mul_split
       wire [32:0] mul_a_lo = {1'b0, mul_a[31:0]};
       wire [32:0] mul_a_hi = mul_a[64:32];
       wire [32:0] mul_b_lo = {1'b0, mul_b[31:0]};

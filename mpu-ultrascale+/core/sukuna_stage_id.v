@@ -529,6 +529,7 @@ module sukuna_stage_id #(
                                     fpr_rdata_l0_rs3_i;
 
   // EX unit enables & pre-decoded hazard flags (removes decode from EX stall critical path)
+  (* max_fanout = 16 *) wire l0_src2_is_imm = is_op_imm0 || is_opi32_0 || is_lui0 || is_auipc0;
   wire next_int_en_l0     = if2_valid0_i && !l0_has_id_exc && (l0_is_int || is_branch0 || is_jal0 || is_jalr0);
   wire next_ma_en_l0      = if2_valid0_i && l0_is_ma;
   wire next_ma_en_l1      = can_dual;
@@ -614,7 +615,7 @@ module sukuna_stage_id #(
         ex_l0_rs1_o          <= eff_rs1_0;
         ex_l0_rs2_o          <= eff_rs2_0;
         ex_l0_src1_o         <= is_auipc0 ? if2_pc0_i : l0_rs1_wb_mux;
-        ex_l0_src2_o         <= (is_op_imm0 || is_opi32_0 || is_lui0 || is_auipc0) ? imm_l0 : l0_rs2_wb_mux;
+        ex_l0_src2_o         <= l0_src2_is_imm ? imm_l0 : l0_rs2_wb_mux;
         ex_l0_fpr_src1_o     <= l0_fpr_src1_mux;
         ex_l0_fpr_src2_o     <= l0_fpr_src2_mux;
         ex_l0_fpr_src3_o     <= l0_fpr_src3_mux;

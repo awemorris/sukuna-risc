@@ -65,7 +65,7 @@
 
 // Execution Unit Multiplier Latencies (2x2 split DSP tiles for 400 MHz closure)
 `ifndef MUL_LAT
-`define MUL_LAT           4
+`define MUL_LAT           5
 `endif
 
 `ifndef FP_MUL_LAT
