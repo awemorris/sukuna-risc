@@ -261,7 +261,7 @@ module sukuna_thread_pipe #(
   assign dtlb_priv_o = ((priv_mode == 2'b11) && mstatus_mprv) ? mstatus_mpp : priv_mode;
 
   // EX -> WB
-  wire            ex_wb_l0_valid, ex_wb_l1_valid;
+  wire            ex_wb_l0_valid, ex_wb_l0_hold, ex_wb_l1_valid;
   wire [XLEN-1:0] ex_wb_l0_pc, ex_wb_l0_pc_plus4, ex_wb_l1_pc;
   wire [4:0]      ex_wb_l0_rd, ex_wb_l1_rd;
   wire [XLEN-1:0] ex_wb_l0_data, ex_wb_l1_data;
@@ -440,10 +440,10 @@ module sukuna_thread_pipe #(
     .fpr_rdata_l0_rs1_i   (fpr_rdata_rs1),
     .fpr_rdata_l0_rs2_i   (fpr_rdata_rs2),
     .fpr_rdata_l0_rs3_i   (fpr_rdata_rs3),
-    .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
+    .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && !ex_wb_l0_hold && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
     .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd),
     .fwd_ex_fpr_data_i    (ex_wb_l1_writes_fpr ? ex_wb_l1_data : ex_wb_l0_data),
-    .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_writes_fpr),
+    .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_hold && !ex_wb_l0_writes_fpr),
     .fwd_wb_l0_rd_i       (ex_wb_l0_rd),
     .fwd_wb_l0_data_i     (ex_wb_l0_data),
     .fwd_wb_l1_val_i      (ex_wb_l1_valid && !ex_wb_l1_writes_fpr),
@@ -655,6 +655,7 @@ module sukuna_thread_pipe #(
     .cbo_req_ready_i       (cbo_req_ready_i),
     .cbo_resp_valid_i      (cbo_resp_valid_i),
     .ex_wb_l0_valid_o      (ex_wb_l0_valid),
+    .ex_wb_l0_hold_o       (ex_wb_l0_hold),
     .ex_wb_l0_pc_o         (ex_wb_l0_pc),
     .ex_wb_l0_pc_plus4_o   (ex_wb_l0_pc_plus4),
     .ex_wb_l0_rd_o         (ex_wb_l0_rd),
@@ -722,6 +723,7 @@ module sukuna_thread_pipe #(
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
     .l0_valid_i         (ex_wb_l0_valid),
+    .l0_hold_i          (ex_wb_l0_hold),
     .l0_pc_i            (ex_wb_l0_pc),
     .l0_rd_i            (ex_wb_l0_rd),
     .l0_data_i          (ex_wb_l0_data),

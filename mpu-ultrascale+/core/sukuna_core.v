@@ -483,4 +483,31 @@ module sukuna_core #(
     .fence_i_flush_i      (fence_i_flush)
   );
 
+`ifndef SYNTHESIS
+`ifdef VERILATOR
+  genvar eq_h;
+  generate
+    for (eq_h = 0; eq_h < NUM_HARTS; eq_h = eq_h + 1) begin : gen_eq_kill
+      always @(posedge clk_i) begin
+        if (rst_ni) begin
+          if (gen_threads[eq_h].u_thread.u_stage_ex.u_agu_eu.s1_has_exc &&
+              (u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q ||
+               u_l1_subsys.gen_l1_caches[eq_h].u_l1d.rep_valid_q ||
+               u_l1_subsys.gen_l1_caches[eq_h].u_l1d.mem_req_valid_i ||
+               u_l1_subsys.gen_l1_caches[eq_h].u_l1d.resp_valid_q)) begin
+            $display("ERROR [sukuna_core] hart=%0d s1_has_exc with L1D active: req=%0b rep=%0b mem_v=%0b resp=%0b",
+                     eq_h,
+                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q,
+                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.rep_valid_q,
+                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.mem_req_valid_i,
+                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.resp_valid_q);
+            $fatal(1, "sukuna_core s1_has_exc L1D equivalence failed");
+          end
+        end
+      end
+    end
+  endgenerate
+`endif
+`endif
+
 endmodule

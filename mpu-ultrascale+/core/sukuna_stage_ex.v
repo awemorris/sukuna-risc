@@ -171,6 +171,7 @@ module sukuna_stage_ex #(
 
   // Output to WB Stage: Lane 0
   output wire                   ex_wb_l0_valid_o,
+  output wire                   ex_wb_l0_hold_o,
   output wire [XLEN-1:0]        ex_wb_l0_pc_o,
   output wire [XLEN-1:0]        ex_wb_l0_pc_plus4_o,
   output wire [4:0]             ex_wb_l0_rd_o,
@@ -997,10 +998,13 @@ module sukuna_stage_ex #(
   // Single unified Lane-0 WB data register (selects held WB buffer when captured)
   assign int_wb_data = wb_hold_cap_q ? wb_hold_data_q : int_out_result;
 
-  wire int_wb_valid = (!wb_hold) && (wb_hold_cap_q || sys_valid_q || br_misal_q || int_out_valid);
+  // Decouple wb_hold from ex_wb_l0_valid_o so wb_hold never enters WB irq_ready -> trap_flush -> flush_ex!
+  // (When !ma_busy_i, wb_hold is guaranteed 0; u_wb gates l0_can_commit with !l0_hold_i.)
+  wire int_wb_valid = wb_hold_cap_q || sys_valid_q || br_misal_q || int_out_valid;
 
   // Pure FF-driven WB lane outputs (decouples ma_out_writes_fpr from Lane 0 & u_wb/u_csr!)
   assign ex_wb_l0_valid_o           = int_wb_valid;
+  assign ex_wb_l0_hold_o            = wb_hold;
   assign ex_wb_l0_pc_o              = wb_hold_cap_q ? wb_hold_pc_q : int_pc_q;
   assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
   assign ex_wb_l0_rd_o              = wb_hold_cap_q ? wb_hold_rd_q :

@@ -360,9 +360,12 @@ module sukuna_agu_eu #(
   wire [XLEN-1:0] s1_vaddr_full = {s1_vaddr_w_q, s1_addr_lsb_q[1:0]};
 
   // Dedicated younger-than-fault kill (Condition 1: active from fault cycle until trap_flush_i!)
+  // Note: agu_kill_younger_o feeds only L1D; when s1_has_exc=1, s2_empty=1 so L1D has no in-flight req/rep
+  // and l1d_req_valid_o=0, while agu_kill_hold_q asserts on the next cycle.
   wire agu_kill_now     = s2b_err_kill || s1_has_exc;
   wire agu_kill_active  = agu_kill_now || agu_kill_hold_q;
-  assign agu_kill_younger_o = agu_kill_active;
+  wire agu_s2_kill      = s2b_err_kill || agu_kill_hold_q;
+  assign agu_kill_younger_o = agu_s2_kill;
 
   // DTLB lookup (suppressed on misaligned, latched fault, or active kill)
   assign dtlb_lookup_valid_o = s1_valid_q && !s1_misaligned_q && !s1_dtlb_fault_q && !agu_kill_hold_q && !s2b_err_kill;
@@ -440,7 +443,8 @@ module sukuna_agu_eu #(
   wire [1:0] s1_h1_hi_sel  = (s1_h1_keep && s1_addr_lsb_q[2])  ? s1_addr_lsb_q[1:0] : 2'd3;
 
   // Dedicated Uncached Request Driving (Condition 1: suppressed on active kill!)
-  assign uncached_req_valid_o   = s2b_valid_q && s2b_is_uncached_q && !s2b_uncached_req_sent_q && !agu_kill_active;
+  // When s2b_valid_q=1, s2_empty=0 so s1_has_exc=0; when !s2b_uncached_req_sent_q, s2b_err_kill=0.
+  assign uncached_req_valid_o   = s2b_valid_q && s2b_is_uncached_q && !s2b_uncached_req_sent_q && !agu_kill_hold_q;
   assign uncached_req_write_o   = s2b_op_q[3] && !s2b_is_alu_amo_q;
   assign uncached_req_op_o      = s2b_op_q[3:0];
   assign uncached_req_byte_en_o = s2b_byte_en_q;
@@ -683,8 +687,9 @@ module sukuna_agu_eu #(
   assign s2b_rd_o         = s2b_rd_q;
   assign s2b_is_fp_o      = s2b_valid_q && s2b_writes_fpr_q;
   assign s2b_has_gpr_rd_o = (s2b_valid_q || (agu_state_q != S_AGU_IDLE)) && s2b_rd_gpr_nz_q;
-  assign s2b_resp_ok_o    = (agu_state_q == S_AGU_IDLE) && s2b_valid_q &&
-                            !s2b_is_alu_amo_q && s2b_resp_valid && !s2b_resp_err;
+  // Cached-only S2B forward ready (1 LUT6 from FFs; cuts u_uncached_ctrl off ID/IF2!)
+  assign s2b_resp_ok_o    = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && !s2b_is_alu_amo_q &&
+                            !s2b_is_uncached_q && l1d_resp_valid_i && !l1d_resp_err_i;
 
   assign s2_valid_o       = s2a_valid_q || s2b_valid_q;
   assign s2_rd_o          = s2b_valid_q ? s2b_rd_q : s2a_rd_q;
@@ -881,9 +886,9 @@ module sukuna_agu_eu #(
       buf_exc_q        <= buf_next_exc;
       buf_writes_fpr_q <= buf_from_s2b && !s2b_resp_err && s2b_writes_fpr_q;
 
-      // S1 exception 1-cycle register
+      // S1 exception 1-cycle register (decouple 134-bit payload CE from s1_has_exc)
       s2a_exc_q <= s1_has_exc;
-      if (s1_has_exc) begin
+      if (s1_valid_q) begin
         s2a_exc_pc_q    <= s1_pc_q;
         s2a_exc_cause_q <= s1_exc_cause;
         s2a_exc_tval_q  <= s1_vaddr_full;
@@ -944,8 +949,8 @@ module sukuna_agu_eu #(
         s2b_snoop_hit_q <= snoop_s1_hit;
       end
 
-      // Uncached request sent tracking
-      if (agu_kill_active || (agu_state_q != S_AGU_IDLE)) begin
+      // Uncached request sent tracking (s1_has_exc implies s2_empty=1 so agu_s2_kill suffices)
+      if (agu_s2_kill || (agu_state_q != S_AGU_IDLE)) begin
         s2b_uncached_req_sent_q <= 1'b0;
       end else if (s2b_valid_q && !s2b_fin_now) begin
         s2b_uncached_req_sent_q <= s2b_uncached_req_sent_q || (s2b_is_uncached_q && uncached_req_ready_i);
@@ -953,120 +958,38 @@ module sukuna_agu_eu #(
         s2b_uncached_req_sent_q <= 1'b0;
       end
 
-      // S2A / S2B 2-entry FIFO update
-      if (agu_kill_active) begin
+      // S2A / S2B 2-entry FIFO valid/control update (s1_has_exc implies s2_empty=1 && !s1_launch_s2 && !s1_sc_go)
+      if (agu_s2_kill) begin
         s2a_valid_q     <= 1'b0;
         s2b_valid_q     <= 1'b0;
         s2b_is_serial_q <= 1'b0;
       end else if (agu_state_q == S_AGU_IDLE) begin
         if (s1_sc_go) begin
-          // Capture SC metadata into S2B/store_paddr/amo_wdata
-          store_paddr_w_q    <= dtlb_paddr_w_i;
-          amo_wdata_q        <= s1_wdata_q;
-          s2b_pc_q           <= s1_pc_q;
           s2b_is_uncached_q  <= 1'b0;
           s2b_is_lr_q        <= 1'b0;
           s2b_is_alu_amo_q   <= 1'b0;
           s2b_is_serial_q    <= 1'b1;
-          s2b_is_word_amo_q  <= (s1_op_q[1:0] == 2'b10);
-          s2b_rd_gpr_nz_q    <= s1_rd_gpr_nz_q;
           s2b_writes_fpr_q   <= 1'b0;
-          s2b_op_q           <= s1_op_q;
-          s2b_byte_en_q      <= s1_byte_en_q;
-          s2b_rd_q           <= s1_rd_q;
-          s2b_addr_lsb_q     <= s1_addr_lsb_q;
-          s2b_sign_byte_idx_q<= s1_sign_byte_idx;
-          s2b_b0_sel_q       <= 2'b00;
-          s2b_b1_sel_q       <= 2'b00;
-          s2b_h1_sel_q       <= 2'b00;
-          s2b_w1_sel_q       <= 2'b00;
-          s2b_b1_hi_sel_q    <= 2'd3;
-          s2b_h1_hi_sel_q    <= 2'd3;
-          s2b_w1_one_q       <= 1'b0;
-          s2b_paddr_w_q      <= dtlb_paddr_w_i;
-          s2b_vaddr_q        <= s1_vaddr_full;
-          s2b_is_store_amo_q <= s1_is_store_amo_q;
-          s2b_wdata_q        <= s1_wdata_q;
-          s2b_orig_wdata_q   <= s1_orig_wdata_q;
           s2a_valid_q        <= 1'b0;
           s2b_valid_q        <= 1'b0;
         end else if (s2b_free && s2a_valid_q) begin
           // Shift S2A -> S2B (always normal cached load/store)
           s2b_valid_q        <= 1'b1;
-          s2b_pc_q           <= s2a_pc_q;
           s2b_is_uncached_q  <= 1'b0;
           s2b_is_lr_q        <= 1'b0;
           s2b_is_alu_amo_q   <= 1'b0;
           s2b_is_serial_q    <= 1'b0;
-          s2b_is_word_amo_q  <= 1'b0;
-          s2b_rd_gpr_nz_q    <= s2a_rd_gpr_nz_q;
           s2b_writes_fpr_q   <= s2a_writes_fpr_q;
-          s2b_op_q           <= s2a_op_q;
-          s2b_rd_q           <= s2a_rd_q;
-          s2b_addr_lsb_q     <= s2a_addr_lsb_q;
-          s2b_sign_byte_idx_q<= s2a_sign_byte_idx_q;
-          s2b_b0_sel_q       <= s2a_b0_sel_q;
-          s2b_b1_sel_q       <= s2a_b1_sel_q;
-          s2b_h1_sel_q       <= s2a_h1_sel_q;
-          s2b_w1_sel_q       <= s2a_w1_sel_q;
-          s2b_b1_hi_sel_q    <= s2a_b1_hi_sel_q;
-          s2b_h1_hi_sel_q    <= s2a_h1_hi_sel_q;
-          s2b_w1_one_q       <= s2a_w1_one_q;
-          s2b_vaddr_q        <= s2a_vaddr_q;
-          s2b_is_store_amo_q <= s2a_is_store_amo_q;
-
-          if (s1_launch_s2) begin
-            s2a_valid_q         <= 1'b1;
-            s2a_pc_q            <= s1_pc_q;
-            s2a_rd_gpr_nz_q     <= s1_rd_gpr_nz_q;
-            s2a_writes_fpr_q    <= s1_writes_fpr;
-            s2a_op_q            <= s1_op_q;
-            s2a_rd_q            <= s1_rd_q;
-            s2a_addr_lsb_q      <= s1_addr_lsb_q;
-            s2a_sign_byte_idx_q <= s1_sign_byte_idx;
-            s2a_b0_sel_q        <= s1_b0_sel;
-            s2a_b1_sel_q        <= s1_b1_sel;
-            s2a_h1_sel_q        <= s1_h1_sel;
-            s2a_w1_sel_q        <= s1_w1_sel;
-            s2a_b1_hi_sel_q     <= s1_b1_hi_sel;
-            s2a_h1_hi_sel_q     <= s1_h1_hi_sel;
-            s2a_w1_one_q        <= s1_w1_one;
-            s2a_vaddr_q         <= s1_vaddr_full;
-            s2a_is_store_amo_q  <= s1_is_store_amo_q;
-          end else begin
-            s2a_valid_q <= 1'b0;
-          end
+          s2a_valid_q        <= s1_launch_s2;
         end else if (s2b_free && !s2a_valid_q) begin
           s2a_valid_q <= 1'b0;
           if (s1_launch_s2) begin
             s2b_valid_q        <= 1'b1;
-            store_paddr_w_q    <= dtlb_paddr_w_i;
-            amo_wdata_q        <= s1_wdata_q;
-            s2b_pc_q           <= s1_pc_q;
             s2b_is_uncached_q  <= is_uncached;
             s2b_is_lr_q        <= s1_is_lr;
             s2b_is_alu_amo_q   <= s1_is_alu_amo;
             s2b_is_serial_q    <= is_uncached || s1_is_serial_q;
-            s2b_is_word_amo_q  <= (s1_op_q[1:0] == 2'b10);
-            s2b_rd_gpr_nz_q    <= s1_rd_gpr_nz_q;
             s2b_writes_fpr_q   <= s1_writes_fpr;
-            s2b_op_q           <= s1_op_q;
-            s2b_byte_en_q      <= s1_byte_en_q;
-            s2b_rd_q           <= s1_rd_q;
-            s2b_addr_lsb_q     <= s1_addr_lsb_q;
-            s2b_sign_byte_idx_q<= s1_sign_byte_idx;
-            s2b_b0_sel_q       <= s1_b0_sel;
-            s2b_b1_sel_q       <= s1_b1_sel;
-            s2b_h1_sel_q       <= s1_h1_sel;
-            s2b_w1_sel_q       <= s1_w1_sel;
-            s2b_b1_hi_sel_q    <= s1_b1_hi_sel;
-            s2b_h1_hi_sel_q    <= s1_h1_hi_sel;
-            s2b_w1_one_q       <= s1_w1_one;
-            s2b_paddr_w_q      <= dtlb_paddr_w_i;
-            s2b_vaddr_q        <= s1_vaddr_full;
-            s2b_is_store_amo_q <= s1_is_store_amo_q;
-            s2b_wdata_q        <= s1_wdata_q;
-            s2b_orig_wdata_q   <= s1_orig_wdata_q;
           end else begin
             s2b_valid_q     <= 1'b0;
             s2b_is_serial_q <= 1'b0;
@@ -1075,25 +998,74 @@ module sukuna_agu_eu #(
           // !s2b_free: S2B stays occupied, S1 can still launch into S2A
           s2b_valid_q <= 1'b1;
           if (s1_launch_s2) begin
-            s2a_valid_q         <= 1'b1;
-            s2a_pc_q            <= s1_pc_q;
-            s2a_rd_gpr_nz_q     <= s1_rd_gpr_nz_q;
-            s2a_writes_fpr_q    <= s1_writes_fpr;
-            s2a_op_q            <= s1_op_q;
-            s2a_rd_q            <= s1_rd_q;
-            s2a_addr_lsb_q      <= s1_addr_lsb_q;
-            s2a_sign_byte_idx_q <= s1_sign_byte_idx;
-            s2a_b0_sel_q        <= s1_b0_sel;
-            s2a_b1_sel_q        <= s1_b1_sel;
-            s2a_h1_sel_q        <= s1_h1_sel;
-            s2a_w1_sel_q        <= s1_w1_sel;
-            s2a_b1_hi_sel_q     <= s1_b1_hi_sel;
-            s2a_h1_hi_sel_q     <= s1_h1_hi_sel;
-            s2a_w1_one_q        <= s1_w1_one;
-            s2a_vaddr_q         <= s1_vaddr_full;
-            s2a_is_store_amo_q  <= s1_is_store_amo_q;
+            s2a_valid_q <= 1'b1;
           end
         end
+      end
+
+      // Decoupled S2B datapath capture (free of DTLB hit/fault & s1_launch_s2/s1_sc_go)
+      if ((agu_state_q == S_AGU_IDLE) && s2b_free && !(s2b_valid_q && s2b_is_serial_q)) begin
+        if (s2a_valid_q) begin
+          s2b_pc_q            <= s2a_pc_q;
+          s2b_is_word_amo_q   <= 1'b0;
+          s2b_rd_gpr_nz_q     <= s2a_rd_gpr_nz_q;
+          s2b_op_q            <= s2a_op_q;
+          s2b_rd_q            <= s2a_rd_q;
+          s2b_addr_lsb_q      <= s2a_addr_lsb_q;
+          s2b_sign_byte_idx_q <= s2a_sign_byte_idx_q;
+          s2b_b0_sel_q        <= s2a_b0_sel_q;
+          s2b_b1_sel_q        <= s2a_b1_sel_q;
+          s2b_h1_sel_q        <= s2a_h1_sel_q;
+          s2b_w1_sel_q        <= s2a_w1_sel_q;
+          s2b_b1_hi_sel_q     <= s2a_b1_hi_sel_q;
+          s2b_h1_hi_sel_q     <= s2a_h1_hi_sel_q;
+          s2b_w1_one_q        <= s2a_w1_one_q;
+          s2b_vaddr_q         <= s2a_vaddr_q;
+          s2b_is_store_amo_q  <= s2a_is_store_amo_q;
+        end else begin
+          store_paddr_w_q     <= dtlb_paddr_w_i;
+          amo_wdata_q         <= s1_wdata_q;
+          s2b_pc_q            <= s1_pc_q;
+          s2b_is_word_amo_q   <= (s1_op_q[1:0] == 2'b10);
+          s2b_rd_gpr_nz_q     <= s1_rd_gpr_nz_q;
+          s2b_op_q            <= s1_op_q;
+          s2b_byte_en_q       <= s1_byte_en_q;
+          s2b_rd_q            <= s1_rd_q;
+          s2b_addr_lsb_q      <= s1_addr_lsb_q;
+          s2b_sign_byte_idx_q <= s1_sign_byte_idx;
+          s2b_b0_sel_q        <= s1_b0_sel;
+          s2b_b1_sel_q        <= s1_b1_sel;
+          s2b_h1_sel_q        <= s1_h1_sel;
+          s2b_w1_sel_q        <= s1_w1_sel;
+          s2b_b1_hi_sel_q     <= s1_b1_hi_sel;
+          s2b_h1_hi_sel_q     <= s1_h1_hi_sel;
+          s2b_w1_one_q        <= s1_w1_one;
+          s2b_paddr_w_q       <= dtlb_paddr_w_i;
+          s2b_vaddr_q         <= s1_vaddr_full;
+          s2b_is_store_amo_q  <= s1_is_store_amo_q;
+          s2b_wdata_q         <= s1_wdata_q;
+          s2b_orig_wdata_q    <= s1_orig_wdata_q;
+        end
+      end
+
+      // Decoupled S2A datapath capture (free of DTLB hit/fault & s1_launch_s2)
+      if ((agu_state_q == S_AGU_IDLE) && (!s2a_valid_q || s2b_free)) begin
+        s2a_pc_q            <= s1_pc_q;
+        s2a_rd_gpr_nz_q     <= s1_rd_gpr_nz_q;
+        s2a_writes_fpr_q    <= s1_writes_fpr;
+        s2a_op_q            <= s1_op_q;
+        s2a_rd_q            <= s1_rd_q;
+        s2a_addr_lsb_q      <= s1_addr_lsb_q;
+        s2a_sign_byte_idx_q <= s1_sign_byte_idx;
+        s2a_b0_sel_q        <= s1_b0_sel;
+        s2a_b1_sel_q        <= s1_b1_sel;
+        s2a_h1_sel_q        <= s1_h1_sel;
+        s2a_w1_sel_q        <= s1_w1_sel;
+        s2a_b1_hi_sel_q     <= s1_b1_hi_sel;
+        s2a_h1_hi_sel_q     <= s1_h1_hi_sel;
+        s2a_w1_one_q        <= s1_w1_one;
+        s2a_vaddr_q         <= s1_vaddr_full;
+        s2a_is_store_amo_q  <= s1_is_store_amo_q;
       end
 
       // S0_SKID & S1 Valid/Fault Control Update (Condition 1: kill beats accept!)
@@ -1261,6 +1233,17 @@ module sukuna_agu_eu #(
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
         $display("ERROR [agu_eu] S2 FIFO overflow: s2a=1 s2b=1 s2b_fin=0 s1_launch_s2=1");
         $fatal(1, "agu_eu S2 FIFO overflow");
+      end
+      if (uncached_req_valid_o && (s1_has_exc || s2b_err_kill)) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] uncached_req_valid_o active with s1_has_exc=%0b s2b_err_kill=%0b",
+                 s1_has_exc, s2b_err_kill);
+        $fatal(1, "agu_eu uncached_req_valid_o kill equivalence failed");
+      end
+      if (s1_has_exc && l1d_req_valid_o) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] s1_has_exc active with l1d_req_valid_o=1");
+        $fatal(1, "agu_eu s1_has_exc l1d_req_valid_o equivalence failed");
       end
     end
   end

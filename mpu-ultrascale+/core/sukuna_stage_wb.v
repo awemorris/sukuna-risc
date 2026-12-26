@@ -15,6 +15,7 @@ module sukuna_stage_wb #(
 
   // Lane 0 Result from EX (older)
   input  wire             l0_valid_i,
+  input  wire             l0_hold_i,
   input  wire [XLEN-1:0]  l0_pc_i,
   input  wire [4:0]       l0_rd_i,
   input  wire [XLEN-1:0]  l0_data_i,
@@ -112,14 +113,14 @@ module sukuna_stage_wb #(
   wire irq_taken = l0_force_irq_i || (interrupt_pending_i && irq_ready);
   wire [XLEN-1:0] inst_pc = l0_pc_i;
 
-  wire l0_commit_pre = l0_valid_i && !l0_exc_i && !l0_force_irq_i && (!older_is_l1 || !lane1_has_trap);
+  wire l0_commit_pre = l0_valid_i && !l0_hold_i && !l0_exc_i && !l0_force_irq_i && (!older_is_l1 || !lane1_has_trap);
   wire l0_irq_block  = interrupt_pending_i && irq_cond0;
   wire l0_can_commit = l0_commit_pre && (!l0_irq_block || ma_busy_i);
   wire l1_can_commit = l1_valid_i && !l1_exc_i && !l0_force_irq_i && (older_is_l1 || !lane0_has_trap);
 
-  wire eq_l0_commit_ref = l0_valid_i && !l0_exc_i && !irq_taken && (!older_is_l1 || !lane1_has_trap);
+  wire eq_l0_commit_ref = l0_valid_i && !l0_hold_i && !l0_exc_i && !irq_taken && (!older_is_l1 || !lane1_has_trap);
   wire eq_l1_commit_ref = l1_valid_i && !l1_exc_i && !irq_taken && (older_is_l1  || !lane0_has_trap);
-  wire eq_wb_commit_ok  = (l0_can_commit == eq_l0_commit_ref) && (l1_can_commit == eq_l1_commit_ref);
+  wire eq_wb_commit_ok  = (l0_can_commit == eq_l0_commit_ref) && (l1_can_commit == eq_l1_commit_ref) && !(l0_hold_i && !ma_busy_i);
 
   assign retired_cnt_o = {1'b0, l0_can_commit} + {1'b0, l1_can_commit};
 
