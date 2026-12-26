@@ -49,7 +49,9 @@ hart1_entry:
 
 	.balign 256
 trap_vector:
-	/* Save t0, t1 to mscratch/sscratch or stack? Use dedicated globals on Hart 0 */
+	csrw	mscratch, t0
+	csrw	sscratch, t1
+
 	la	t0, g_trap_taken
 	li	t1, 1
 	sd	t1, 0(t0)
@@ -74,7 +76,93 @@ trap_vector:
 	la	t0, g_trap_resume
 	ld	t1, 0(t0)
 	csrw	mepc, t1
+
+	csrr	t1, sscratch
+	csrr	t0, mscratch
 	mret
+
+/* ============================================================================
+ * Trap-safe probing helpers (immune to C compiler label reordering)
+ * ============================================================================ */
+.macro ARM_RESUME lbl
+	la	t0, g_trap_taken
+	sd	zero, 0(t0)
+	li	t1, -1
+	la	t0, g_trap_mcause
+	sd	t1, 0(t0)
+	la	t0, g_trap_mepc
+	sd	t1, 0(t0)
+	la	t0, g_trap_mtval
+	sd	t1, 0(t0)
+	la	t0, g_trap_resume
+	la	t1, \lbl
+	sd	t1, 0(t0)
+	fence	iorw, iorw
+.endm
+
+	.globl try_ld
+try_ld:
+	ARM_RESUME 1f
+	ld	a0, 0(a0)
+1:	ret
+
+	.globl try_sd
+try_sd:
+	ARM_RESUME 1f
+	sd	a1, 0(a0)
+1:	ret
+
+	.globl try_amoadd_w
+try_amoadd_w:
+	ARM_RESUME 1f
+	amoadd.w a0, a1, 0(a0)
+1:	ret
+
+	.globl try_amoadd_d
+try_amoadd_d:
+	ARM_RESUME 1f
+	amoadd.d a0, a1, 0(a0)
+1:	ret
+
+	.globl try_lr_d
+try_lr_d:
+	ARM_RESUME 1f
+	lr.d	a0, 0(a0)
+1:	ret
+
+	.globl try_sc_d
+try_sc_d:
+	ARM_RESUME 1f
+	sc.d	a0, a1, 0(a0)
+1:	ret
+
+	.globl try_ifetch
+try_ifetch:
+	ARM_RESUME 1f
+	jr	a0
+1:	ret
+
+	.globl try_ptw_ld
+try_ptw_ld:
+	/* a0 = mstatus_mprv, a1 = addr, a2 = mstatus_orig */
+	ARM_RESUME 1f
+	csrw	mstatus, a0
+	ld	t2, 0(a1)
+1:	csrw	mstatus, a2
+	ret
+
+	.globl try_ptw_smode_ifetch
+try_ptw_smode_ifetch:
+	ARM_RESUME 2f
+	li	t0, 0x1800
+	csrc	mstatus, t0
+	li	t0, 0x0800
+	csrs	mstatus, t0
+	la	t0, 1f
+	csrw	mepc, t0
+	mret
+1:	nop
+2:	ret
 
 	.section .data
 	.balign 64

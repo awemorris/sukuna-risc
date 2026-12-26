@@ -49,16 +49,42 @@
 #define CMD_T5_START_SEED   9  /* arg0=seed -> zero DDR T5 regions, enable random DDR stalls */
 #define CMD_T5_VERIFY_SEED  10 /* arg0=seed -> replay PRNG & verify all DDR T5 bytes */
 #define CMD_T5_STOP_STALLS  11 /* disable random DDR stalls */
+#define CMD_READ_DDR_U64    12 /* arg0=ddr_off -> direct DDR 64b read in RES0/RES1 */
+#define CMD_S0_READ_WIN     13 /* arg0=ddr_off -> S0 512b read at win_base+ddr_off, expect DECERR */
+#define CMD_S0_WRITE_WIN    14 /* arg0=ddr_off, arg1=lo, arg2=hi -> S0 512b write at win_base+ddr_off */
+#define CMD_S2_READ_WIN     15 /* arg0=ddr_off -> S2 64b read at win_base+ddr_off */
+#define CMD_S2_WRITE_WIN    16 /* arg0=ddr_off, arg1=lo, arg2=hi -> S2 64b write at win_base+ddr_off */
+#define CMD_SET_DDR_SLVERR  17 /* arg0=enable, arg1=ddr_off_match -> inject SLVERR on DDR slave */
 
-/* DDR offsets for Tests 1-5 (well above code/data/stacks) */
-#define OFF_T1   0x00100000U
-#define OFF_T2A  0x00101000U
-#define OFF_T2B  0x00102000U
-#define OFF_T3   0x00103000U
-#define OFF_T4A  0x00104000U
-#define OFF_T4B  0x00105000U
-#define OFF_T5_H0 0x00200000U /* 4 KiB window region for Hart 0 */
-#define OFF_T5_H1 0x00300000U /* 16 KiB normal DDR region for Hart 1 */
+/* DDR offsets for Tests 1-9 (well above code/data/stacks) */
+#define OFF_T1     0x00100000U
+#define OFF_T2A    0x00101000U
+#define OFF_T2B    0x00102000U
+#define OFF_T3     0x00103000U
+#define OFF_T4A    0x00104000U
+#define OFF_T4B    0x00105000U
+#define OFF_T6     0x00106000U
+#define OFF_T7     0x00107000U
+#define OFF_T7_PT  0x00108000U
+#define OFF_T8     0x00109000U
+#define OFF_T5_H0  0x00200000U /* 4 KiB window region for Hart 0 */
+#define OFF_T5_H1  0x00300000U /* 16 KiB normal DDR region for Hart 1 */
+
+extern volatile uint64_t g_trap_taken;
+extern volatile uint64_t g_trap_mcause;
+extern volatile uint64_t g_trap_mepc;
+extern volatile uint64_t g_trap_mtval;
+extern volatile uint64_t g_trap_resume;
+
+extern uint64_t try_ld(uint64_t addr);
+extern void     try_sd(uint64_t addr, uint64_t val);
+extern uint64_t try_amoadd_w(uint64_t addr, uint32_t val);
+extern uint64_t try_amoadd_d(uint64_t addr, uint64_t val);
+extern uint64_t try_lr_d(uint64_t addr);
+extern uint64_t try_sc_d(uint64_t addr, uint64_t val);
+extern void     try_ifetch(uint64_t addr);
+extern void     try_ptw_ld(uint64_t mstatus_mprv, uint64_t addr, uint64_t mstatus_orig);
+extern void     try_ptw_smode_ifetch(void);
 
 #define T5_H0_SIZE 4096U
 #define T5_H1_SIZE 16384U
@@ -495,6 +521,185 @@ void hart1_main(void) {
 	}
 }
 
+/* ============================================================================
+ * Test 6: AMO/LR/SC to window -> access faults (7, 7, 5, 7) & DDR unchanged;
+ *         normal DDR AMO/LR/SC works as before
+ * ============================================================================ */
+static void run_test6(uint64_t win_base) {
+	const uint64_t orig = 0x123456789ABCDEF0ULL;
+	uint64_t waddr = win_base + OFF_T6;
+	uint64_t naddr = DDR_BASE + OFF_T6;
+
+	mb_cmd(CMD_WRITE_DDR_U64, OFF_T6, (uint32_t)orig, (uint32_t)(orig >> 32));
+
+	/* amoadd.w to window -> cause 7 */
+	(void)try_amoadd_w(waddr, 1U);
+	if (!g_trap_taken || g_trap_mcause != 7 || g_trap_mtval != waddr) fail(6, 0x10);
+	mb_cmd(CMD_READ_DDR_U64, OFF_T6, 0, 0);
+	if (mb_res64() != orig) fail(6, 0x11);
+
+	/* amoadd.d to window -> cause 7 */
+	(void)try_amoadd_d(waddr, 1ULL);
+	if (!g_trap_taken || g_trap_mcause != 7 || g_trap_mtval != waddr) fail(6, 0x20);
+	mb_cmd(CMD_READ_DDR_U64, OFF_T6, 0, 0);
+	if (mb_res64() != orig) fail(6, 0x21);
+
+	/* lr.d to window -> cause 5 */
+	(void)try_lr_d(waddr);
+	if (!g_trap_taken || g_trap_mcause != 5 || g_trap_mtval != waddr) fail(6, 0x30);
+	mb_cmd(CMD_READ_DDR_U64, OFF_T6, 0, 0);
+	if (mb_res64() != orig) fail(6, 0x31);
+
+	/* sc.d to window -> cause 7 */
+	(void)try_sc_d(waddr, 0x55AAULL);
+	if (!g_trap_taken || g_trap_mcause != 7 || g_trap_mtval != waddr) fail(6, 0x40);
+	mb_cmd(CMD_READ_DDR_U64, OFF_T6, 0, 0);
+	if (mb_res64() != orig) fail(6, 0x41);
+
+	/* Normal DDR AMO/LR/SC works as before */
+	uint32_t old32 = 0;
+	__asm__ volatile ("amoadd.w %0, %1, 0(%2)" : "=r"(old32) : "r"(0x10U), "r"(naddr) : "memory");
+	if (old32 != (uint32_t)orig) fail(6, 0x50);
+
+	uint64_t old64 = 0;
+	__asm__ volatile ("amoadd.d %0, %1, 0(%2)" : "=r"(old64) : "r"(0x100ULL), "r"(naddr) : "memory");
+	if (old64 != (orig + 0x10ULL)) fail(6, 0x51);
+	if (*(volatile uint64_t *)naddr != (orig + 0x110ULL)) fail(6, 0x52);
+
+	uint64_t lr_val = 0, sc_res = 1;
+	__asm__ volatile ("lr.d %0, 0(%1)" : "=r"(lr_val) : "r"(naddr) : "memory");
+	__asm__ volatile ("sc.d %0, %1, 0(%2)" : "=r"(sc_res) : "r"(0xCAFEBABE00001234ULL), "r"(naddr) : "memory");
+	if (lr_val != (orig + 0x110ULL) || sc_res != 0) fail(6, 0x53);
+	if (*(volatile uint64_t *)naddr != 0xCAFEBABE00001234ULL) fail(6, 0x54);
+
+	MB_TEST_PASS = 6;
+}
+
+/* ============================================================================
+ * Test 7: Window instruction fetch -> cause 1; satp PTW in window -> access fault;
+ *         S0 & S2 accesses to window -> DECERR
+ * ============================================================================ */
+static void run_test7(uint64_t win_base) {
+	uint64_t waddr = win_base + OFF_T7;
+	uint64_t orig7 = 0x0000806700008067ULL; /* two 'ret' instructions */
+
+	/* Write valid instructions into DDR at OFF_T7 */
+	*(volatile uint64_t *)waddr = orig7;
+	fence_rw();
+	__asm__ volatile ("fence.i" ::: "memory");
+
+	/* (a) Instruction fetch from window -> cause 1 */
+	try_ifetch(waddr);
+	if (!g_trap_taken || g_trap_mcause != 1 || g_trap_mtval != waddr) fail(7, 0x10);
+
+	/* (b) Window address as satp page table root -> access fault */
+	/* Populate a valid Sv39 root PTE in DDR at OFF_T7_PT (identity 1 GiB leaf at idx 2) */
+	for (uint32_t i = 0; i < 512; i++) {
+		*(volatile uint64_t *)(win_base + OFF_T7_PT + i * 8U) = 0;
+	}
+	/* VPN[2] = 2 -> VA 0x8000_0000..0xBFFF_FFFF, PPN = 0x80000 (PA 0x8000_0000), DAGUXWRV = 0xCF */
+	*(volatile uint64_t *)(win_base + OFF_T7_PT + 2U * 8U) = ((0x80000ULL << 10) | 0xCFULL);
+	fence_rw();
+
+	uint64_t satp_win = (8ULL << 60) | ((win_base + OFF_T7_PT) >> 12);
+	__asm__ volatile ("csrw satp, %0; sfence.vma" :: "r"(satp_win) : "memory");
+
+	/* Use MPRV=1, MPP=S (1) to trigger Sv39 data PTW through satp_win -> Load Access Fault (cause 5) */
+	uint64_t mstatus_orig;
+	__asm__ volatile ("csrr %0, mstatus" : "=r"(mstatus_orig));
+	uint64_t mstatus_mprv = (mstatus_orig & ~(3ULL << 11)) | (1ULL << 11) | (1ULL << 17);
+	try_ptw_ld(mstatus_mprv, DDR_BASE + OFF_T7, mstatus_orig);
+	__asm__ volatile ("csrw satp, zero; sfence.vma" ::: "memory");
+	if (!g_trap_taken || g_trap_mcause != 5) fail(7, 0x20);
+
+	/* Also test S-mode instruction fetch with satp_win -> Instruction Access Fault (cause 1) */
+	__asm__ volatile ("csrw satp, %0; sfence.vma" :: "r"(satp_win) : "memory");
+	try_ptw_smode_ifetch();
+	__asm__ volatile ("csrw satp, zero; sfence.vma" ::: "memory");
+	if (!g_trap_taken || g_trap_mcause != 1) fail(7, 0x21);
+
+	/* (c) S0 (GPU 512-bit) and S2 (ETH 64-bit) accesses to window -> DECERR (3) */
+	if (mb_cmd(CMD_S0_READ_WIN, OFF_T7, 0, 0) != 3) fail(7, 0x30);
+	if (mb_cmd(CMD_S0_WRITE_WIN, OFF_T7, 0xBAD0BAD0U, 0xDEADDEADU) != 3) fail(7, 0x31);
+	if (mb_cmd(CMD_S2_READ_WIN, OFF_T7, 0, 0) != 3) fail(7, 0x32);
+	if (mb_cmd(CMD_S2_WRITE_WIN, OFF_T7, 0xBAD0BAD0U, 0xDEADDEADU) != 3) fail(7, 0x33);
+	mb_cmd(CMD_READ_DDR_U64, OFF_T7, 0, 0);
+	if (mb_res64() != orig7) fail(7, 0x34);
+
+	MB_TEST_PASS = 7;
+}
+
+/* ============================================================================
+ * Test 8: DDR SLVERR on window -> load cause 5, store cause 7
+ * ============================================================================ */
+static void run_test8(uint64_t win_base) {
+	uint64_t waddr = win_base + OFF_T8;
+
+	mb_cmd(CMD_SET_DDR_SLVERR, 1, OFF_T8, 0);
+
+	/* Window load -> cause 5, mtval == waddr */
+	(void)try_ld(waddr);
+	if (!g_trap_taken || g_trap_mcause != 5 || g_trap_mtval != waddr) fail(8, 0x10);
+
+	/* Window store -> cause 7, mtval == waddr */
+	try_sd(waddr, 0x12345678ULL);
+	if (!g_trap_taken || g_trap_mcause != 7 || g_trap_mtval != waddr) fail(8, 0x20);
+
+	mb_cmd(CMD_SET_DDR_SLVERR, 0, 0, 0);
+	MB_TEST_PASS = 8;
+}
+
+/* ============================================================================
+ * Test 9: Boundaries & CAPS == 0x13
+ * ============================================================================ */
+static void check_access_fault(uint64_t addr, uint32_t code) {
+	(void)try_ld(addr);
+	if (!g_trap_taken || g_trap_mcause != 5 || g_trap_mtval != addr) fail(9, code);
+
+	try_sd(addr, 0x55AA55AA55AA55AAULL);
+	if (!g_trap_taken || g_trap_mcause != 7 || g_trap_mtval != addr) fail(9, code + 1U);
+}
+
+static void run_test9(uint64_t win_base) {
+	/* Verify SysRegs CAPS == 0x13 */
+	if (SYS_CAPS != 0x00000013U) fail(9, 0x01);
+
+	/* Out-of-bounds edges & 1-bit-flipped neighbors of [35:30]==6'b10_0001 */
+	check_access_fault(0x000000083FFFFFF8ULL, 0x10);
+	check_access_fault(0x0000000880000000ULL, 0x12);
+	check_access_fault(0x0000001080000000ULL, 0x14);
+	/* 1-bit-flipped neighbors of 6'b10_0001 */
+	check_access_fault(0x0000000040000000ULL, 0x20); /* 6'b00_0001 (PCIe disabled -> DECERR) */
+	check_access_fault(0x0000000C40000000ULL, 0x22); /* 6'b11_0001 */
+	check_access_fault(0x0000000A40000000ULL, 0x24); /* 6'b10_1001 */
+	check_access_fault(0x0000000940000000ULL, 0x26); /* 6'b10_0101 */
+	check_access_fault(0x00000008C0000000ULL, 0x28); /* 6'b10_0011 */
+	check_access_fault(0x0000000800000000ULL, 0x2A); /* 6'b10_0000 */
+
+	/* Window start (0x8_4000_0000) == DDR offset 0x0000_0000 */
+	mb_cmd(CMD_READ_DDR_U64, 0x00000000U, 0, 0);
+	uint64_t ddr0_orig = mb_res64();
+	if (*(volatile uint64_t *)(win_base + 0x00000000ULL) != ddr0_orig) fail(9, 0x30);
+	const uint64_t pat_start = 0xA1B2C3D4E5F60718ULL;
+	*(volatile uint64_t *)(win_base + 0x00000000ULL) = pat_start;
+	fence_rw();
+	mb_cmd(CMD_READ_DDR_U64, 0x00000000U, 0, 0);
+	if (mb_res64() != pat_start) fail(9, 0x31);
+	if (*(volatile uint64_t *)(win_base + 0x00000000ULL) != pat_start) fail(9, 0x32);
+	*(volatile uint64_t *)(win_base + 0x00000000ULL) = ddr0_orig;
+	fence_rw();
+
+	/* Window end (0x8_7FFF_FFF8) == DDR offset 0x3FFF_FFF8 */
+	const uint64_t pat_end = 0x9988776655443322ULL;
+	*(volatile uint64_t *)(win_base + 0x3FFFFFF8ULL) = pat_end;
+	fence_rw();
+	mb_cmd(CMD_READ_DDR_U64, 0x3FFFFFF8U, 0, 0);
+	if (mb_res64() != pat_end) fail(9, 0x40);
+	if (*(volatile uint64_t *)(win_base + 0x3FFFFFF8ULL) != pat_end) fail(9, 0x41);
+
+	MB_TEST_PASS = 9;
+}
+
 void hart0_main(void) {
 	uint64_t win_base = ((uint64_t)MB_WIN_BASE_HI << 32) | (uint64_t)MB_WIN_BASE_LO;
 	uint32_t mask = MB_TEST_MASK;
@@ -504,6 +709,10 @@ void hart0_main(void) {
 	if (mask & (1U << 3)) run_test3(win_base);
 	if (mask & (1U << 4)) run_test4(win_base);
 	if (mask & (1U << 5)) run_test5_hart0(win_base);
+	if (mask & (1U << 6)) run_test6(win_base);
+	if (mask & (1U << 7)) run_test7(win_base);
+	if (mask & (1U << 8)) run_test8(win_base);
+	if (mask & (1U << 9)) run_test9(win_base);
 
 	MB_TEST_DONE = 1;
 	for (;;) {}
