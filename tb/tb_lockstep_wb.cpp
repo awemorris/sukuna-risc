@@ -1,7 +1,7 @@
 /*
  * Module-level before/after lockstep verification for sukuna_stage_wb.
  * Exhaustively randomizes all control/exception/interrupt/ma_busy/force_irq
- * combinations and compares every output of Vwb_gold (5bcc0e2e) vs Vwb_dut.
+ * combinations and compares every output of Vwb_gold (baseline) vs Vwb_dut.
  */
 #include <cstdint>
 #include <cstdio>

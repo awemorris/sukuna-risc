@@ -1,6 +1,6 @@
 /*
  * Module-level before/after lockstep verification for sukuna_mmu.
- * Compares baseline (5bcc0e2e) Vmmu_gold against current Vmmu_dut on both
+ * Compares baseline Vmmu_gold against current Vmmu_dut on both
  * clock phases for all outputs, and verifies dtlb_cached_ok_o against
  * (hit && !page_fault && !is_uncached) whenever dtlb_lookup_valid_i is 1.
  */
@@ -111,6 +111,8 @@ int main(int argc, char **argv) {
   uint64_t cnt_sfence_in_refill  = 0; // sfence while PTW is active
   uint64_t cnt_non_canonical     = 0; // non-canonical vaddr in Sv39
   uint64_t cnt_page_boundary     = 0; // page boundary vaddr (0xffc / 0x000)
+  uint64_t cnt_asid_hi_only      = 0; // fault_hold with ASID differing only in upper 8 bits
+  uint64_t cnt_other_asid_flt    = 0; // faulting entry from another ASID at same VPN
   uint64_t cnt_lkp_checks        = 0;
 
   // Simple PTW responder with configurable behavior
@@ -299,6 +301,40 @@ int main(int argc, char **argv) {
     cnt_fault_hold_other++;
   }
 
+  // Phase 2D: Directed scenarios (a) ASID upper-8-bit-only switch on fault_hold,
+  //           and (b) another ASID's faulting entry remaining at the same VPN.
+  for (int rep = 0; rep < 10; rep++) {
+    // (a) Trigger fault_hold with ASID=0x0105, then lookup same VPN with ASID=0x0205
+    //     (identical lower 8 bits 0x05, differing upper 8 bits 0x01 vs 0x02).
+    uint64_t va_hi  = 0x0000000072000000ull + ((uint64_t)rep << 12);
+    uint64_t s_hi1  = (8ull << 60) | (0x0105ull << 44) | 0x80010ull;
+    uint64_t s_hi2  = (8ull << 60) | (0x0205ull << 44) | 0x80010ull;
+    step_directed(0, 0, 0, s_hi1, 0x5, 1, 0, false);
+    step_directed(0, 0, 0, s_hi1, 0x5, 0, 0, false);
+    for (int k = 0; k < 10; k++) step_directed(k == 0 ? 1 : 0, 0, va_hi, s_hi1, 0x5, 0, 0, false);
+    step_directed(1, 0, va_hi, s_hi2, 0x5, 0, 0, false);
+    cnt_asid_hi_only++;
+
+    // (b) Install faulting entry (RO, D=0: perm=0x21) at va_f for ASID=1 (G=0),
+    //     then install non-faulting DDR entry (RW, D=1: perm=0x67) at same va_f for ASID=2 (G=0),
+    //     then perform a store lookup at va_f in ASID=2.
+    uint64_t va_f   = 0x0000000074000000ull + ((uint64_t)rep << 12);
+    uint64_t s_a1   = (8ull << 60) | (1ull << 44) | 0x80010ull;
+    uint64_t s_a2   = (8ull << 60) | (2ull << 44) | 0x80010ull;
+    uint64_t pte_ro = make_pte(0x80000ull, 0x21, true); // A=1, R=1, W=0, D=0, G=0 -> store fault
+    uint64_t pte_rw = make_pte(0x80000ull, 0x67, true); // D=1, A=1, X=1, W=1, R=1, G=0 -> store OK
+    step_directed(0, 0, 0, s_a1, 0x5, 1, 0, false);
+    step_directed(0, 0, 0, s_a1, 0x5, 0, 0, false);
+    for (int k = 0; k < 12; k++) step_directed(1, 0, va_f, s_a1, 0x5, 0, pte_ro, false);
+    // Switch to ASID=2 and wait 2 idle cycles so entry_asid_match_q[0] clears to 0
+    step_directed(0, 0, 0, s_a2, 0x5, 0, 0, false);
+    step_directed(0, 0, 0, s_a2, 0x5, 0, 0, false);
+    for (int k = 0; k < 12; k++) step_directed(1, 0, va_f, s_a2, 0x5, 0, pte_rw, false);
+    // Store lookup in ASID=2: Entry 0 (ASID=1, store-fault) must NOT mix with Entry 1 (ASID=2, store-OK)
+    step_directed(1, 1, va_f, s_a2, 0x5, 0, 0, false);
+    cnt_other_asid_flt++;
+  }
+
   // Phase 3: Heavy randomized stress for total_cycles
   const uint64_t va_pool[12] = {
     0x0000000080000000ull, // DDR base (page boundary 0x000)
@@ -436,5 +472,12 @@ int main(int argc, char **argv) {
   printf("  SCEN sfence_in_refill  = %lu\n", (unsigned long)cnt_sfence_in_refill);
   printf("  SCEN non_canonical     = %lu\n", (unsigned long)cnt_non_canonical);
   printf("  SCEN page_boundary     = %lu\n", (unsigned long)cnt_page_boundary);
+  printf("  SCEN asid_hi_only      = %lu\n", (unsigned long)cnt_asid_hi_only);
+  printf("  SCEN other_asid_flt    = %lu\n", (unsigned long)cnt_other_asid_flt);
+  if (cnt_asid_hi_only == 0 || cnt_other_asid_flt == 0) {
+    fprintf(stderr, "LOCKSTEP MMU ACTIVITY FAIL: asid_hi_only=%lu other_asid_flt=%lu\n",
+            (unsigned long)cnt_asid_hi_only, (unsigned long)cnt_other_asid_flt);
+    return 1;
+  }
   return 0;
 }

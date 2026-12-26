@@ -1,6 +1,6 @@
 /*
  * Parallel before/after lockstep verification for sukuna_top.
- * Drives identical inputs into Vtop_gold (5bcc0e2e) and Vtop_dut (HEAD) from
+ * Drives identical inputs into Vtop_gold (baseline) and Vtop_dut (current) from
  * a single AXI4 memory model controlled by Vtop_gold, and compares ALL 26
  * sukuna_top outputs on BOTH clock phases (even when valid == 0).
  */
@@ -113,35 +113,37 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
     return;
   }
 
-  // Setup Sv39 1GB gigapage root table at 0x8001_0000:
-  //   VPN[2]=0 (0x0000_0000..0x3fff_ffff): PA=0x0000_0000 (CLINT/PLIC/MMIO uncached), D|A|U|W|R|V
-  //   VPN[2]=2 (0x8000_0000..0xbfff_ffff): PA=0x8000_0000 (DDR cached), D|A|U|X|W|R|V
-  //   VPN[2]=16 (0x4_0000_0000..): PA=0x4_0000_0000 (>4GiB uncached), D|A|U|W|R|V
+  // Setup Sv39 1GB gigapage root table at 0x8001_0000 (U=1 with mstatus.SUM=1 so both S-mode and U-mode MPRV succeed):
+  //   VPN[2]=0 (0x0000_0000..0x3fff_ffff): PA=0x0000_0000 (CLINT/PLIC/MMIO uncached), D|A|U|W|R|V (0xd7)
+  //   VPN[2]=1 (0x4000_0000..0x7fff_ffff): PA=0x0000_0000 (Sv39-only alias: VA 0x5000_0400 -> PA 0x1000_0400)
+  //   VPN[2]=2 (0x8000_0000..0xbfff_ffff): PA=0x8000_0000 (DDR cached), D|A|U|X|W|R|V (0xdf)
+  //   VPN[2]=16 (0x4_0000_0000..): PA=0x4_0000_0000 (>4GiB uncached), D|A|U|W|R|V (0xd7)
   //   VPN[2]=3 (0xc000_0000..): invalid (causes page fault)
   uint64_t pt_off = 0x10000;
-  wr64(ram, pt_off + 0 * 8,  (0x00000ull << 10) | 0xdfull);
-  wr64(ram, pt_off + 2 * 8,  (0x80000ull << 10) | 0xefull);
-  wr64(ram, pt_off + 16 * 8, (0x400000ull << 10) | 0xdfull);
+  wr64(ram, pt_off + 0 * 8,  (0x00000ull << 10) | 0xd7ull);
+  wr64(ram, pt_off + 1 * 8,  (0x00000ull << 10) | 0xd7ull);
+  wr64(ram, pt_off + 2 * 8,  (0x80000ull << 10) | 0xdfull);
+  wr64(ram, pt_off + 16 * 8, (0x400000ull << 10) | 0xd7ull);
   wr64(ram, pt_off + 3 * 8,  0x0ull);
 
   // Trap handler at 0x8000_0200:
-  // If mcause[63]==1 (interrupt), bump mtimecmp by +400 and clear ext_irq;
-  // otherwise advance mepc by 4, then mret.
+  // Record every trap via uncached store to 0x1000_0408 (0x108(x3)).
+  // If mcause[63]==1 (interrupt), bump mtimecmp by +400; otherwise advance mepc by 4, then mret.
   uint64_t th = 0x200;
   wr32(ram, th + 0,  enc_csr(2, 31, 0, 0x342));        // csrr x31, mcause
-  wr32(ram, th + 4,  enc_b(5, 31, 0, 20));             // bge x31, x0, +20 (exception -> th+24)
+  wr32(ram, th + 4,  enc_s(0x23, 2, 3, 31, 0x108));    // sw x31, 0x108(x3) -> PA 0x1000_0408
+  wr32(ram, th + 8,  enc_b(5, 31, 0, 24));             // bge x31, x0, +24 (exception -> th+32)
   // Interrupt path: bump mtimecmp0 & mtimecmp1 by +400 using x30/x31
-  wr32(ram, th + 8,  enc_i(0x03, 30, 3, 4, 0));        // ld x30, 0(x4) (mtime)
-  wr32(ram, th + 12, enc_i(0x13, 30, 0, 30, 400));     // addi x30, x30, 400
-  wr32(ram, th + 16, enc_s(0x23, 3, 12, 30, 0));       // sd x30, 0(x12) (mtimecmp0)
-  wr32(ram, th + 20, enc_s(0x23, 3, 12, 30, 8));       // sd x30, 8(x12) (mtimecmp1)
-  wr32(ram, th + 24, 0x30200073u);                     // mret
-  // Exception path (th+24? wait: bge +20 from th+4 lands at th+24 -> shift mret to th+24 and exc to th+28!)
-  wr32(ram, th + 4,  enc_b(5, 31, 0, 24));             // bge x31, x0, +24 (exception -> th+28)
-  wr32(ram, th + 28, enc_csr(2, 31, 0, 0x341));        // csrr x31, mepc
-  wr32(ram, th + 32, enc_i(0x13, 31, 0, 31, 4));       // addi x31, x31, 4
-  wr32(ram, th + 36, enc_csr(1, 0, 31, 0x341));        // csrw mepc, x31
-  wr32(ram, th + 40, 0x30200073u);                     // mret
+  wr32(ram, th + 12, enc_i(0x03, 30, 3, 4, 0));        // ld x30, 0(x4) (mtime)
+  wr32(ram, th + 16, enc_i(0x13, 30, 0, 30, 400));     // addi x30, x30, 400
+  wr32(ram, th + 20, enc_s(0x23, 3, 12, 30, 0));       // sd x30, 0(x12) (mtimecmp0)
+  wr32(ram, th + 24, enc_s(0x23, 3, 12, 30, 8));       // sd x30, 8(x12) (mtimecmp1)
+  wr32(ram, th + 28, 0x30200073u);                     // mret
+  // Exception path at th+32
+  wr32(ram, th + 32, enc_csr(2, 31, 0, 0x341));        // csrr x31, mepc
+  wr32(ram, th + 36, enc_i(0x13, 31, 0, 31, 4));       // addi x31, x31, 4
+  wr32(ram, th + 40, enc_csr(1, 0, 31, 0x341));        // csrw mepc, x31
+  wr32(ram, th + 44, 0x30200073u);                     // mret
 
   // Boot code at 0x8000_0000:
   // Set mtvec = 0x8000_0200, enable MIE/MEIE/MTIE, initialize base regs:
@@ -216,8 +218,8 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
   }
   emit(enc_u(0x37, 14, 0x00001));                  // x14 = 0x1000 (MPP[1])
   emit(enc_csr(3, 0, 14, 0x300));                  // csrc mstatus, x14 -> MPP=01 (S-mode)
-  emit(enc_u(0x37, 14, 0x00020));                  // x14 = 0x20000 (MPRV=1)
-  emit(enc_csr(2, 0, 14, 0x300));                  // csrs mstatus, x14 -> MPRV=1, MPP=01
+  emit(enc_u(0x37, 14, 0x00060));                  // x14 = 0x60000 (MPRV=1 | SUM=1)
+  emit(enc_csr(2, 0, 14, 0x300));                  // csrs mstatus, x14 -> MPRV=1, SUM=1, MPP=01
   // x14 = unsupported satp MODE=9 (WARL test: must be ignored on csrw satp, x14)
   emit(enc_i(0x13, 14, 0, 0, 9));
   emit(enc_i(0x13, 14, 1, 14, 60));
@@ -225,16 +227,23 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
     emit(enc_csr(1, 0, 14, 0x180));                // csrw satp, x14 (illegal MODE=9 from Bare)
     emit(enc_i(0x03, 15, 3, 1, 0));                // ld x15, 0(x1) (must stay Bare!)
   }
-  // Jump to main random body at 0x400
-  while (pc < 0x400) emit(0x00000013u);            // nop
+  // x29 = 0x5000_0400 (translates to PA 0x1000_0400 only on Sv39 data translation hit)
+  emit(enc_u(0x37, 29, 0x50000));
+  emit(enc_i(0x13, 29, 0, 29, 0x400));
+  // x13 = MPP[0], used by the body to return to S-mode data accesses after a trap
+  emit(enc_i(0x13, 13, 0, 0, 1));
+  emit(enc_i(0x13, 13, 1, 13, 11));
+  // Jump to the random body at 0x400; the trap handler lies between
+  uint32_t jd = 0x400u - (uint32_t)pc;
+  emit((((jd >> 1) & 0x3ffu) << 21) | 0x6fu);      // jal x0, 0x400
 
   // Main random body at 0x400..0x2000 (loops back at end)
   for (uint64_t off = 0x400; off < 0x1fc0; off += 4) {
     uint64_t r = xrand();
     uint32_t kind = r % 20;
-    uint32_t rd  = 15 + ((r >> 5) % 15);
-    uint32_t rs1 = 1 + ((r >> 10) % 7); // base regs x1..x7
-    uint32_t rs2 = 15 + ((r >> 14) % 15);
+    uint32_t rd  = 15 + ((r >> 5) % 14); // x15..x28 (preserve x29)
+    uint32_t rs1 = 1 + ((r >> 10) % 7);  // base regs x1..x7
+    uint32_t rs2 = 15 + ((r >> 14) % 14);
     uint32_t insn = 0x00000013u;
     switch (kind) {
       case 0: case 1: // Load from x1..x7 (DDR, page-boundary, MMIO, CLINT, >4GiB, non-canon, shared)
@@ -266,8 +275,8 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
           insn = enc_csr(1, 0, sreg, 0x180);
         }
         break;
-      case 9: // sfence.vma
-        insn = 0x12000073u;
+      case 9: // sfence.vma, or MPP=S again (mret leaves MPP=U)
+        insn = ((r >> 19) & 1) ? 0x12000073u : enc_csr(2, 0, 13, 0x300);
         break;
       case 10: case 11: // Conditional branch (short forward/backward)
         {
@@ -278,8 +287,10 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
       case 12: // Uncached >4GiB load/store explicitly via x5
         insn = ((r >> 19) & 1) ? enc_i(0x03, rd, 2, 5, 0) : enc_s(0x23, 2, 5, rs2, 0);
         break;
-      case 13: // Uncached MMIO write via x3 or CLINT read via x4
-        insn = ((r >> 19) & 3) == 0 ? enc_i(0x03, rd, 3, 4, 0) : enc_s(0x23, 2, 3, rs2, 0);
+      case 13: // Uncached MMIO write via x3, CLINT read via x4, or Sv39-alias access via x29
+        insn = ((r >> 19) & 3) == 0 ? enc_i(0x03, rd, 3, 4, 0) :
+               ((r >> 19) & 3) == 1 ? enc_i(0x03, rd, 2, 29, 0) :
+                                      enc_s(0x23, 2, 3, rs2, 0);
         break;
       case 14: // PMP CSR (illegal instruction check)
         insn = enc_csr(2, rd, 0, 0x3a0);
@@ -325,6 +336,8 @@ int main(int argc, char **argv) {
   uint64_t cnt_ext_irq = 0;
   uint64_t cnt_unc_req = 0;
   uint64_t cnt_burst_req = 0;
+  uint64_t cnt_sv39_hit = 0;
+  uint64_t cnt_traps = 0;
 
   for (uint64_t si = 0; si < num_seeds; si++) {
     uint64_t seed = start_seed + si;
@@ -440,6 +453,7 @@ int main(int argc, char **argv) {
         rstate = 1;
         n_arready = false;
         if (raddr >= 0x100000000ull) cnt_over4g_unc++;
+        if (raddr == 0x10000400ull) cnt_sv39_hit++;
         if (rlen == 0) cnt_unc_req++; else cnt_burst_req++;
         // On non-program seeds, randomly inject single-beat SLVERR/DECERR on beat 0..3
         if (!is_prog && rlen == 3 && ((rv >> 20) % 16) == 0) {
@@ -489,6 +503,7 @@ int main(int argc, char **argv) {
         n_wready = true;
         wstate = 1;
         if (waddr >= 0x100000000ull) cnt_over4g_unc++;
+        if (waddr == 0x10000408ull) cnt_traps++;
         if (g->m_axi_awlen == 0) cnt_unc_req++; else cnt_burst_req++;
       }
       if (w_hs) {
@@ -505,7 +520,7 @@ int main(int argc, char **argv) {
           n_wready = false;
           wwait = (int)((rv >> 30) % 3);
           wstate = 2;
-          if (!is_prog && ((rv >> 32) & 3) == 0) {
+          if (!is_prog && waddr != 0x10000408ull && ((rv >> 32) & 3) == 0) {
             n_bresp = ((rv >> 36) & 1) ? 2 : 3;
             cnt_berr++;
           } else {
@@ -582,5 +597,19 @@ int main(int argc, char **argv) {
   printf("  SCEN ext_irq      = %lu\n", (unsigned long)cnt_ext_irq);
   printf("  SCEN unc_req      = %lu\n", (unsigned long)cnt_unc_req);
   printf("  SCEN burst_req    = %lu\n", (unsigned long)cnt_burst_req);
+  printf("  SCEN sv39_hit     = %lu\n", (unsigned long)cnt_sv39_hit);
+  printf("  SCEN traps        = %lu\n", (unsigned long)cnt_traps);
+
+  // Enforce minimum Sv39 hit & trap activity floors when structured random seeds ran
+  if (num_seeds > progs.size() && (num_seeds - progs.size()) >= 4) {
+    uint64_t min_sv39  = 10;
+    uint64_t min_traps = 50;
+    if (cnt_sv39_hit < min_sv39 || cnt_traps < min_traps) {
+      fprintf(stderr, "LOCKSTEP TOP ACTIVITY FAIL: sv39_hit=%lu (min %lu) traps=%lu (min %lu)\n",
+              (unsigned long)cnt_sv39_hit, (unsigned long)min_sv39,
+              (unsigned long)cnt_traps, (unsigned long)min_traps);
+      return 1;
+    }
+  }
   return 0;
 }

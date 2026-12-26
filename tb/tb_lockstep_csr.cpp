@@ -1,6 +1,6 @@
 /*
  * Module-level before/after lockstep verification for sukuna_csr_unit.
- * Compares baseline (5bcc0e2e) Vcsr_gold against Vcsr_dut on BOTH clock phases
+ * Compares baseline Vcsr_gold against Vcsr_dut on BOTH clock phases
  * for all CSR outputs, and checks satp_itlb_ma_o and satp_dtlb_ma_o against
  * gold satp_o[63:44] on every cycle.
  */
