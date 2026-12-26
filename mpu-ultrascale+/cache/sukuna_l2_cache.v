@@ -5,9 +5,9 @@
 //   - Strictly Inclusive of L1D/L1I (eviction back-invalidation)
 //   - Sub-line write-back for L1D Write-Through Store Buffer drains
 //   - Single shared 512-bit write-data & 64-bit byte-strobe bus across all ways
-//   - Data BRAM uses am_bram_sdp_be(PIPE=2) -> DOB_REG enabled for 400 MHz!
+//   - Data BRAM uses am_bram_sdp_be(PIPE=2) with DOB_REG enabled
 //   - Clean dirty eviction handshake (waits for AXI write B-resp before refill)
-//   - Zero dont_touch / manual replica bloat
+//   - Per-way replicated index and read-enable FFs drive tag and data BRAMs
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -155,10 +155,39 @@ module sukuna_l2_cache #(
   wire [WAYS-1:0]            way_dirty_raw;
 
   wire ram_ren = (state_q == S_READ);
+  wire [WAYS-1:0] eq_way_idx_ok;
+  wire [WAYS-1:0] eq_way_ren_ok;
 
   genvar w, gb;
   generate
     for (w = 0; w < WAYS; w = w + 1) begin : gen_l2way
+      // Per-way replicas of req_idx_q and (state_q == S_READ) with identical
+      // reset and next-state equations so each way's BRAMs have local address
+      // and read-enable drivers.
+      (* dont_touch = "true" *) reg [INDEX_BITS-1:0] req_idx_way_q;
+      (* dont_touch = "true" *) reg                  ram_ren_way_q;
+
+      always @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          req_idx_way_q <= {INDEX_BITS{1'b0}};
+          ram_ren_way_q <= 1'b0;
+        end else begin
+          ram_ren_way_q <= (state_q == S_IDLE) && req_valid_i;
+          if (state_q == S_INIT) begin
+            if (req_idx_way_q == LAST_SET_IDX[INDEX_BITS-1:0]) begin
+              req_idx_way_q <= {INDEX_BITS{1'b0}};
+            end else begin
+              req_idx_way_q <= req_idx_way_q + {{(INDEX_BITS-1){1'b0}}, 1'b1};
+            end
+          end else if ((state_q == S_IDLE) && req_valid_i) begin
+            req_idx_way_q <= req_paddr_w_i[5+INDEX_BITS:6];
+          end
+        end
+      end
+
+      assign eq_way_idx_ok[w] = (req_idx_way_q == req_idx_q);
+      assign eq_way_ren_ok[w] = (ram_ren_way_q == ram_ren);
+
       wire way_refill_wen = is_refill_wr && (victim_ptr_q == w[WAY_BITS-1:0]);
       wire way_hit_wen    = is_hit_wr    && way_hit_q[w];
       wire way_cbo_wen    = is_cbo_tag_wr && way_hit_q[w];
@@ -174,15 +203,14 @@ module sukuna_l2_cache #(
       ) u_l2_tag_ram (
         .clk  (clk_i),
         .we   (way_tag_wen),
-        .waddr(req_idx_q),
+        .waddr(req_idx_way_q),
         .wdata({tag_new_dirty, tag_new_valid, req_tag_q}),
-        .re   (ram_ren),
-        .raddr(req_idx_q),
+        .re   (ram_ren_way_q),
+        .raddr(req_idx_way_q),
         .rdata(tag_rdata[w])
       );
 
-      // 4 x 128-bit Data BRAMs with PIPE=2 (maps into UltraScale+ DOB_REG!)
-      // S_READ (re=1) -> S_COMPARE (rdata_s1) -> S_ACTION (rdata_s2 = DOB_REG, ~0.4ns CLK->Q!)
+      // 4 x 128-bit Data BRAMs with PIPE=2 (DOB_REG enabled)
       for (gb = 0; gb < 4; gb = gb + 1) begin : gen_dbank
         am_bram_sdp_be #(
           .W        (128),
@@ -195,10 +223,10 @@ module sukuna_l2_cache #(
           .clk  (clk_i),
           .we   (way_data_wen),
           .wstrb(shared_wstrb[gb*16 +: 16]),
-          .waddr(req_idx_q),
+          .waddr(req_idx_way_q),
           .wdata(shared_wdata[gb*128 +: 128]),
-          .re   (ram_ren),
-          .raddr(req_idx_q),
+          .re   (ram_ren_way_q),
+          .raddr(req_idx_way_q),
           .rdata(data_rdata[w][gb*128 +: 128])
         );
       end
@@ -426,7 +454,37 @@ module sukuna_l2_cache #(
     end
   end
 
-  wire _unused_l2 = &{1'b0, req_paddr_w_i[2], req_wdata_i[CACHE_LINE_BITS-1:72], 1'b0};
+  wire _unused_l2 = &{1'b0, req_paddr_w_i[2], req_wdata_i[CACHE_LINE_BITS-1:72], eq_way_idx_ok, eq_way_ren_ok, 1'b0};
+
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  reg [63:0] eq_l2_rep_checks_q;
+  reg [63:0] eq_l2_rep_mismatches_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_l2_rep_checks_q     <= 64'd0;
+      eq_l2_rep_mismatches_q <= 64'd0;
+    end else begin
+      eq_l2_rep_checks_q <= eq_l2_rep_checks_q + 64'd1;
+      if (!(&eq_way_idx_ok)) begin
+        eq_l2_rep_mismatches_q <= eq_l2_rep_mismatches_q + 64'd1;
+        $display("ERROR [l2_cache] req_idx_way_q mismatch: ok=%b req_idx_q=%0x", eq_way_idx_ok, req_idx_q);
+        $fatal(1, "l2_cache req_idx_way_q equivalence monitor failed");
+      end
+      if (!(&eq_way_ren_ok)) begin
+        eq_l2_rep_mismatches_q <= eq_l2_rep_mismatches_q + 64'd1;
+        $display("ERROR [l2_cache] ram_ren_way_q mismatch: ok=%b state_q=%0d", eq_way_ren_ok, state_q);
+        $fatal(1, "l2_cache ram_ren_way_q equivalence monitor failed");
+      end
+    end
+  end
+  final begin
+    if (eq_l2_rep_checks_q != 64'd0 || eq_l2_rep_mismatches_q != 64'd0) begin
+      $display("EQ_MON [l2_cache]: checks=%0d mismatches=%0d", eq_l2_rep_checks_q, eq_l2_rep_mismatches_q);
+    end
+  end
+`endif
+`endif
 
 endmodule
 
