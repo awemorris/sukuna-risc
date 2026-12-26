@@ -102,6 +102,13 @@ static void wr64(std::vector<uint8_t> &ram, uint64_t off, uint64_t v) {
   if (off + 8 <= ram.size()) memcpy(&ram[off], &v, 8);
 }
 
+static uint64_t g_gen_fence = 0;
+static uint64_t g_gen_fence_i = 0;
+static uint64_t g_gen_sfence = 0;
+static uint64_t g_gen_cbo = 0;
+static uint64_t g_gen_csr = 0;
+static uint64_t g_gen_ill_opcode = 0;
+
 // Build a randomized RV64G + Sv39 + AMO/LR/SC + MMIO + CBO + IRQ program in RAM
 static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode) {
   std::fill(ram.begin(), ram.end(), 0);
@@ -240,7 +247,7 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
   // Main random body at 0x400..0x2000 (loops back at end)
   for (uint64_t off = 0x400; off < 0x1fc0; off += 4) {
     uint64_t r = xrand();
-    uint32_t kind = r % 20;
+    uint32_t kind = r % 26;
     uint32_t rd  = 15 + ((r >> 5) % 14); // x15..x28 (preserve x29)
     uint32_t rs1 = 1 + ((r >> 10) % 7);  // base regs x1..x7
     uint32_t rs2 = 15 + ((r >> 14) % 14);
@@ -261,11 +268,13 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
       case 6: // AMOADD / AMOSWAP (to DDR or uncached!)
         insn = enc_r(0x2f, rd, ((r >> 19) & 1) ? 3 : 2, rs1, rs2, ((r >> 20) & 1) ? 0x00 : 0x04);
         break;
-      case 7: // Zicbom cbo.inval / cbo.clean / cbo.flush (rs1=x1 or x7)
+      case 7: // Zicbom/Zicboz cbo.inval (0), cbo.clean (1), cbo.flush (2), cbo.zero (4)
         {
-          uint32_t cbo_imm = ((r >> 19) % 3); // 0=inval, 1=clean, 2=flush
+          static const int32_t cbo_imms[4] = {0, 1, 2, 4};
+          int32_t cbo_imm = cbo_imms[(r >> 19) & 3];
           uint32_t base = ((r >> 21) & 1) ? 7 : 1;
-          insn = enc_i(0x0f, 0, 2, base, (int32_t)cbo_imm);
+          insn = enc_i(0x0f, 0, 2, base, cbo_imm);
+          g_gen_cbo++;
         }
         break;
       case 8: // satp write (toggle ASID 1/2, Bare=0, or unsupported MODE=9 for WARL test)
@@ -273,10 +282,22 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
           uint32_t m = (r >> 19) & 3;
           uint32_t sreg = (m == 0) ? 0 : (m == 1) ? 8 : (m == 2) ? 9 : 14;
           insn = enc_csr(1, 0, sreg, 0x180);
+          g_gen_csr++;
         }
         break;
-      case 9: // sfence.vma, or MPP=S again (mret leaves MPP=U)
-        insn = ((r >> 19) & 1) ? 0x12000073u : enc_csr(2, 0, 13, 0x300);
+      case 9: // sfence.vma (all 4 rs1/rs2 forms) or MPP=S restore (mret leaves MPP=U)
+        {
+          uint32_t sub = (r >> 19) % 5;
+          if (sub == 4) {
+            insn = enc_csr(2, 0, 13, 0x300);
+            g_gen_csr++;
+          } else {
+            uint32_t sf_rs1 = (sub & 1) ? rs1 : 0;
+            uint32_t sf_rs2 = (sub & 2) ? rs2 : 0;
+            insn = enc_r(0x73, 0, 0, sf_rs1, sf_rs2, 0x09); // sfence.vma
+            g_gen_sfence++;
+          }
+        }
         break;
       case 10: case 11: // Conditional branch (short forward/backward)
         {
@@ -292,8 +313,66 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
                ((r >> 19) & 3) == 1 ? enc_i(0x03, rd, 2, 29, 0) :
                                       enc_s(0x23, 2, 3, rs2, 0);
         break;
-      case 14: // PMP CSR (illegal instruction check)
-        insn = enc_csr(2, rd, 0, 0x3a0);
+      case 14: case 15: // CSR ops: csrrw/rs/rc + imm variants across writable, RO, and illegal CSRs
+        {
+          static const uint32_t csr_f3[6] = {1, 2, 3, 5, 6, 7};
+          static const uint32_t csr_list[10] = {
+            0x340, // mscratch (RW)
+            0x140, // sscratch (RW)
+            0x003, // fcsr (RW)
+            0x306, // mcounteren (RW)
+            0xF11, // mvendorid (RO -> write illegal)
+            0xF14, // mhartid (RO -> write illegal)
+            0xC00, // cycle (RO -> write illegal)
+            0x3A0, // pmpcfg0 (unimplemented -> illegal)
+            0x3FF, // unimplemented M-CSR -> illegal
+            0x7FF  // unimplemented -> illegal
+          };
+          uint32_t f3 = csr_f3[(r >> 19) % 6];
+          uint32_t addr = csr_list[(r >> 22) % 10];
+          uint32_t src = (f3 >= 5) ? ((r >> 26) & 0x1f) : (((r >> 26) & 1) ? rs2 : 0);
+          insn = enc_csr(f3, rd, src, addr);
+          g_gen_csr++;
+        }
+        break;
+      case 16: case 17: // fence (varied pred/succ/tso) & fence.i
+        {
+          static const int32_t fence_imms[5] = {0x033, 0x0ff, 0x021, 0x012, 0x833}; // rw,rw / iorw,iorw / r,w / w,r / tso
+          if ((r >> 19) & 1) {
+            insn = enc_i(0x0f, 0, 1, 0, 0); // fence.i
+            g_gen_fence_i++;
+          } else {
+            insn = enc_i(0x0f, 0, 0, 0, fence_imms[(r >> 20) % 5]); // fence
+            g_gen_fence++;
+          }
+        }
+        break;
+      case 18: case 19: // Illegal funct3/funct7 sweep across every RV64G + Zicbom opcode
+        {
+          uint32_t sub = (r >> 19) & 15;
+          switch (sub) {
+            case 0:  insn = enc_i(0x03, rd, 7, rs1, 0); break;                    // LOAD illegal funct3=7
+            case 1:  insn = enc_s(0x23, 4 + ((r >> 23) & 3), rs1, rs2, 0); break; // STORE illegal funct3=4..7
+            case 2:  insn = enc_b(2 + ((r >> 23) & 1), rd, rs2, 8); break;        // BRANCH illegal funct3=2,3
+            case 3:  insn = enc_i(0x67, rd, 1 + ((r >> 23) % 7), rs1, 0); break;  // JALR illegal funct3=1..7
+            case 4:  insn = enc_i(0x13, rd, 1, rs1, 0x400); break;                // OP-IMM illegal slli upper bits
+            case 5:  insn = enc_i(0x1b, rd, 2, rs1, 0); break;                    // OP-IMM-32 illegal funct3=2
+            case 6:  insn = enc_r(0x33, rd, 1, rd, rs2, 0x20); break;             // OP illegal funct7=0x20 on sll
+            case 7:  insn = enc_r(0x3b, rd, 2, rd, rs2, 0x00); break;             // OP-32 illegal funct3=2
+            case 8:  insn = ((r >> 23) & 1) ? enc_i(0x0f, 0, 3 + ((r >> 24) % 5), rs1, 0)
+                                            : enc_i(0x0f, 0, 2, rs1, 3); break;   // MISC-MEM illegal funct3=3..7 or CBO imm=3
+            case 9:  insn = ((r >> 23) & 1) ? enc_r(0x2f, rd, 1, rs1, rs2, 0x00)
+                                            : enc_r(0x2f, rd, 3, rs1, rs2, 0x7c); break; // AMO illegal funct3=1 or funct5=0x1f
+            case 10: insn = ((r >> 23) & 1) ? enc_csr(4, rd, rs2, 0x340)
+                                            : enc_i(0x73, 0, 0, 0, 0x123); break; // SYSTEM illegal funct3=4 or priv funct12
+            case 11: insn = enc_i(0x07, rd, 4, rs1, 0); break;                    // LOAD-FP illegal funct3=4
+            case 12: insn = enc_s(0x27, 4, rs1, rs2, 0); break;                   // STORE-FP illegal funct3=4
+            case 13: insn = enc_r(0x53, rd, 5, rd, rs2, 0x00); break;             // OP-FP illegal rm=5
+            case 14: insn = enc_r(0x43, rd, 6, rd, rs2, 0x02); break;             // FMA illegal fmt=2/rm=6
+            default: insn = ((r >> 23) & 1) ? 0x00000000u : 0x0000007fu; break;   // Unknown opcodes 0x00 / 0x7f
+          }
+          g_gen_ill_opcode++;
+        }
         break;
       default: // ALU op
         insn = enc_r(0x33, rd, (r >> 19) & 7, rd, rs2, ((r >> 22) & 1) ? 0x20 : 0x00);
@@ -599,6 +678,10 @@ int main(int argc, char **argv) {
   printf("  SCEN burst_req    = %lu\n", (unsigned long)cnt_burst_req);
   printf("  SCEN sv39_hit     = %lu\n", (unsigned long)cnt_sv39_hit);
   printf("  SCEN traps        = %lu\n", (unsigned long)cnt_traps);
+  printf("  GEN  fence=%lu fence.i=%lu sfence=%lu cbo=%lu csr=%lu ill_op=%lu\n",
+         (unsigned long)g_gen_fence, (unsigned long)g_gen_fence_i,
+         (unsigned long)g_gen_sfence, (unsigned long)g_gen_cbo,
+         (unsigned long)g_gen_csr, (unsigned long)g_gen_ill_opcode);
 
   // Enforce minimum Sv39 hit & trap activity floors when structured random seeds ran
   if (num_seeds > progs.size() && (num_seeds - progs.size()) >= 4) {

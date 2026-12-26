@@ -125,7 +125,9 @@ $(WORK)/obj_top_gold/Vtop_gold__ALL.a: $(BASE_DIR)/.extracted
 	  --top-module sukuna_top --Mdir $(WORK)/obj_top_gold \
 	  $(BASE_MPU)/../sukuna_top.v
 
-$(WORK)/obj_top_dut/Vtop_dut__ALL.a: $(MPU)/../sukuna_top.v $(MPU)/mmu/sukuna_l1_tlb.v $(MPU)/mmu/sukuna_mmu.v $(MPU)/core/sukuna_agu_eu.v $(MPU)/core/sukuna_csr_unit.v $(MPU)/core/sukuna_stage_wb.v $(MPU)/core/sukuna_regfile.v $(MPU)/cache/sukuna_l2_cache.v $(MPU)/bus/sukuna_uncached_ctrl.v $(MPU)/bus/sukuna_biu_axi4.v
+MPU_SRCS := $(MPU)/../sukuna_top.v $(shell find $(MPU) -name '*.v' -o -name '*.vh')
+
+$(WORK)/obj_top_dut/Vtop_dut__ALL.a: $(MPU_SRCS)
 	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
 	  --x-assign 0 --x-initial 0 --prefix Vtop_dut $(VERILATOR_EXTRA) \
 	  -I$(MPU)/include -y $(MPU)/core -y $(MPU)/mmu -y $(MPU)/cache -y $(MPU)/bus -y $(MPU)/interrupt $(LIBY) \
