@@ -104,17 +104,22 @@ module sukuna_stage_wb #(
   wire lane1_has_trap = l1_exc_i;
   wire older_has_trap = older_is_l1 ? lane1_has_trap : lane0_has_trap;
 
-  // Precise asynchronous interrupts (Blocker A + Item C):
-  //   - NEVER interrupt an in-flight/completing MA-EU op (!l1_valid_i && !ma_busy_i)
-  //   - Allow preempting a CSR write (e.g. csrc sstatus,SIE right after csrs) by gating csr_commit_wen_o on !irq_taken
-  //   - Allow EX-preempted memory ops (l0_force_irq_i) to trap BEFORE entering MA-EU!
-  wire irq_ready = l0_valid_i && !l1_valid_i && !ma_busy_i && !lane0_has_trap && !lane1_has_trap &&
+  // Separate !ma_busy_i from irq_cond0 so ma_busy_i combines late in l0_can_commit.
+  // Because irq_cond0 includes !l1_valid_i, l1_can_commit does not depend on ma_busy_i.
+  wire irq_cond0 = l0_valid_i && !l1_valid_i && !lane0_has_trap && !lane1_has_trap &&
                    !l0_mret_i && !l0_sret_i && !l0_sfence_i && !l0_fence_i_i;
+  wire irq_ready = irq_cond0 && !ma_busy_i;
   wire irq_taken = l0_force_irq_i || (interrupt_pending_i && irq_ready);
   wire [XLEN-1:0] inst_pc = l0_pc_i;
 
-  wire l0_can_commit = l0_valid_i && !l0_exc_i && !irq_taken && (!older_is_l1 || !lane1_has_trap);
-  wire l1_can_commit = l1_valid_i && !l1_exc_i && !irq_taken && (older_is_l1  || !lane0_has_trap);
+  wire l0_commit_pre = l0_valid_i && !l0_exc_i && !l0_force_irq_i && (!older_is_l1 || !lane1_has_trap);
+  wire l0_irq_block  = interrupt_pending_i && irq_cond0;
+  wire l0_can_commit = l0_commit_pre && (!l0_irq_block || ma_busy_i);
+  wire l1_can_commit = l1_valid_i && !l1_exc_i && !l0_force_irq_i && (older_is_l1 || !lane0_has_trap);
+
+  wire eq_l0_commit_ref = l0_valid_i && !l0_exc_i && !irq_taken && (!older_is_l1 || !lane1_has_trap);
+  wire eq_l1_commit_ref = l1_valid_i && !l1_exc_i && !irq_taken && (older_is_l1  || !lane0_has_trap);
+  wire eq_wb_commit_ok  = (l0_can_commit == eq_l0_commit_ref) && (l1_can_commit == eq_l1_commit_ref);
 
   assign retired_cnt_o = {1'b0, l0_can_commit} + {1'b0, l1_can_commit};
 
@@ -165,5 +170,33 @@ module sukuna_stage_wb #(
   assign trap_tval_o  = irq_taken ? {XLEN{1'b0}} :
                         (older_has_trap ? (older_is_l1 ? l1_tval_i : l0_tval_i) :
                                           (older_is_l1 ? l0_tval_i : l1_tval_i));
+
+  wire _unused_wb_eq = &{1'b0, eq_wb_commit_ok, 1'b0};
+
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  reg [63:0] eq_wb_checks_q;
+  reg [63:0] eq_wb_mismatches_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_wb_checks_q     <= 64'd0;
+      eq_wb_mismatches_q <= 64'd0;
+    end else begin
+      eq_wb_checks_q <= eq_wb_checks_q + 64'd1;
+      if (l0_can_commit !== eq_l0_commit_ref || l1_can_commit !== eq_l1_commit_ref) begin
+        eq_wb_mismatches_q <= eq_wb_mismatches_q + 64'd1;
+        $display("ERROR [stage_wb] commit mismatch: l0=%b/%b l1=%b/%b",
+                 l0_can_commit, eq_l0_commit_ref, l1_can_commit, eq_l1_commit_ref);
+        $fatal(1, "stage_wb commit equivalence monitor failed");
+      end
+    end
+  end
+  final begin
+    if (eq_wb_checks_q != 64'd0 || eq_wb_mismatches_q != 64'd0) begin
+      $display("EQ_MON [stage_wb]: checks=%0d mismatches=%0d", eq_wb_checks_q, eq_wb_mismatches_q);
+    end
+  end
+`endif
+`endif
 
 endmodule

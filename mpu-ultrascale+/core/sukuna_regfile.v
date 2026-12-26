@@ -62,6 +62,9 @@ module sukuna_regfile #(
   genvar rp;
   generate
     for (rp = 0; rp < 4; rp = rp + 1) begin : gen_rport
+      // Per-read-port replicated write-enables bound LUTRAM WE fan-out.
+      (* keep = "true" *) wire we0_rp = wen_p0_i && (waddr_p0_i != 5'd0);
+      (* keep = "true" *) wire we1_rp = wen_p1_i && (waddr_p1_i != 5'd0);
       wire [XLEN-1:0] b0_rdata;
       wire [XLEN-1:0] b1_rdata;
 
@@ -75,7 +78,7 @@ module sukuna_regfile #(
       ) u_bank0 (
         .clk  (clk_i),
         .rst_n(rst_ni),
-        .we   (we0_eff),
+        .we   (we0_rp),
         .waddr(waddr_p0_i),
         .wdata(wdata_p0_i),
         .re   (1'b1),
@@ -93,7 +96,7 @@ module sukuna_regfile #(
       ) u_bank1 (
         .clk  (clk_i),
         .rst_n(rst_ni),
-        .we   (we1_eff),
+        .we   (we1_rp),
         .waddr(waddr_p1_i),
         .wdata(wdata_p1_i),
         .re   (1'b1),
