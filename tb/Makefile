@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run retire-test lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
 
 all: run
 
@@ -261,3 +261,39 @@ lockstep-csr: $(WORK)/lockstep_csr_$(BASE_SHA)
 	$(WORK)/lockstep_csr_$(BASE_SHA) +cycles=150000
 
 lockstep-all: lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top
+
+# Cycle-independent retire-stream comparison & live pipeline assertions
+$(WORK)/obj_retire/Vretire_top: tb_retire_trace.cpp tb_retire_trace.vlt $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --cc --exe --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign 0 --x-initial 0 --prefix Vretire_top $(VERILATOR_EXTRA) \
+	  -I$(MPU)/include -y $(MPU)/core -y $(MPU)/mmu -y $(MPU)/cache -y $(MPU)/bus -y $(MPU)/interrupt $(LIBY) \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_retire -CFLAGS "-std=c++17 -O2 -Wall -Wextra -Werror" \
+	  tb_retire_trace.vlt $(MPU)/../sukuna_top.v tb_retire_trace.cpp
+
+$(WORK)/retire_stress.bin: sw/retire_stress.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/retire_stress.elf sw/retire_stress.S
+	$(OBJC) -O binary $(WORK)/retire_stress.elf $(WORK)/retire_stress.bin
+
+$(WORK)/retire_2hart.bin: sw/retire_2hart.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/retire_2hart.elf sw/retire_2hart.S
+	$(OBJC) -O binary $(WORK)/retire_2hart.elf $(WORK)/retire_2hart.bin
+
+retire-test: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_stress.bin $(WORK)/retire_2hart.bin
+	@echo "=== [retire-test 1/6] Record golden retire stream (+rdelay=1) ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +record=$(WORK)/retire_stress.gold
+	@echo "=== [retire-test 2/6] Compare cycle-independently (+rdelay=9 +wdelay=5) ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rdelay=9 +wdelay=5 +check=$(WORK)/retire_stress.gold
+	@echo "=== [retire-test 3/6] Compare cycle-independently (+rand_axi=42) ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rand_axi=42 +check=$(WORK)/retire_stress.gold
+	@echo "=== [retire-test 4/6] Compare cycle-independently (+rand_axi=99) ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rand_axi=99 +check=$(WORK)/retire_stress.gold
+	@echo "=== [retire-test 5/6] 2-Hart coherence/litmus/AMO/LR-SC (+rdelay=1) ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rdelay=1 +wdelay=1 +check_harts=3
+	@echo "=== [retire-test 6/6] 2-Hart coherence/litmus/AMO/LR-SC (+rand_axi=7, +rand_axi=13) ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=7 +check_harts=3
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=13 +check_harts=3
