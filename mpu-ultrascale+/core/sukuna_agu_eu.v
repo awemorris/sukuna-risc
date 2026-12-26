@@ -1236,9 +1236,10 @@ module sukuna_agu_eu #(
 
 `ifndef SYNTHESIS
 `ifndef DISABLE_EQ_MON
-  // Condition 4 assertion: in-flight MAs in AGU <= 5, plus S1/S2 invariants
+  // Condition 4 assertion: in-flight MAs in AGU <= 5, plus 3-bit age diff & S1/S2 invariants
   wire [2:0] ma_inflight_cnt = {2'd0, s0_valid_q} + {2'd0, s1_valid_q} + {2'd0, s2a_valid_q} +
                                {2'd0, s2b_valid_q} + {2'd0, s2a_exc_q} + {2'd0, buf_valid_q};
+  wire [2:0] ma_seq_diff     = ma_issue_seq_q - ma_safe_seq_q;
   reg [63:0] eq_agu_checks_q;
   reg [63:0] eq_agu_mismatches_q;
   always @(posedge clk_i or negedge rst_ni) begin
@@ -1252,6 +1253,12 @@ module sukuna_agu_eu #(
         $display("ERROR [agu_eu] Condition 4 violated: ma_inflight_cnt=%0d > 5 (s0=%b s1=%b s2a=%b s2b=%b exc=%b buf=%b)",
                  ma_inflight_cnt, s0_valid_q, s1_valid_q, s2a_valid_q, s2b_valid_q, s2a_exc_q, buf_valid_q);
         $fatal(1, "agu_eu ma_inflight_cnt > 5");
+      end
+      if (!agu_kill_hold_q && (ma_seq_diff > 3'd5)) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $display("ERROR [agu_eu] Condition 4 violated: ma_seq_diff=%0d > 5 (issue=%0d safe=%0d)",
+                 ma_seq_diff, ma_issue_seq_q, ma_safe_seq_q);
+        $fatal(1, "agu_eu ma_seq_diff > 5");
       end
       if (s1_l1d_elig_q && !s1_valid_q) begin
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;

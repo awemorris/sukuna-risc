@@ -683,7 +683,6 @@ module sukuna_stage_ex #(
   wire            ma_s2_valid, ma_s2_is_fp, ma_s2_has_gpr_rd;
   wire [4:0]      ma_s2_rd;
   wire            ma_miss_or_amo_stall;
-  wire [2:0]      ma_issue_seq, ma_safe_seq;
 
   wire            ma_out_valid, ma_out_writes_fpr, ma_out_exc;
   wire [XLEN-1:0] ma_out_pc, ma_out_rdata, ma_out_tval;
@@ -799,22 +798,37 @@ module sukuna_stage_ex #(
   assign ma_wb_data          = ma_out_rdata;
   assign ma_busy_o           = ma_busy;
 
-  // Stage B Stall Control:
+  // Single-cycle INT/Branch/Jump overlap with in-flight MA (1-entry WB Hold Buffer)
+  reg            wb_l0_pending_q;
+  reg [2:0]      wb_l0_wait_seq_q;
+  reg            wb_hold_cap_q;
+  reg [XLEN-1:0] wb_hold_pc_q;
+  reg [4:0]      wb_hold_rd_q;
+  reg [XLEN-1:0] wb_hold_data_q;
+  wire [2:0]     ma_issue_seq, ma_safe_seq;
+  wire           wb_hold = wb_l0_pending_q && (ma_safe_seq != wb_l0_wait_seq_q);
+
+  wire is_slow_int   = (l0_alu_op_i >= `ALU_MUL && l0_alu_op_i <= `ALU_REMU) ||
+                       (l0_alu_op_i == `ALU_SLL) || (l0_alu_op_i == `ALU_SRL) || (l0_alu_op_i == `ALU_SRA);
+  wire l0_overlap_ok = l0_valid_i && int_en_l0_i && !l0_op_is_fp && !l0_op_is_sys &&
+                       !priv_has_exc && !br_misal_pre && !is_slow_int && !interrupt_pending_i;
+  wire l0_overlap_fire = !ex_freeze && !flush_i && l0_overlap_ok && ma_busy;
+
+  // Stage C Stall Control:
   //   - Normal cached/uncached MA-only ops stream into AGU at 1/cycle (gated by FF-only ma_accept_rdy)
-  //   - LR/SC/AMO/CBO serialize after full drain (ma_serial_stall)
-  //   - Non-MA ops (INT/FP/BR/JUMP/dual-issue) wait for older MA to reach BUF (ex_non_ma_wait)
-  //   - SYS/CSR/priv_has_exc/br_misal_pre wait for full drain (sys_ma_stall)
+  //   - Single-cycle INT/Branch/Jump overlap in-flight MA via 1-entry WB Hold Buffer (stalls only on wb_hold)
+  //   - Multi-cycle INT (mul/div/shift), FP, LR/SC/AMO/CBO, SYS/CSR/exc/br_misal wait for MA drain
   reg            is_fp_op_q;
   reg            sys_csr_wen_q;
   wire ma_is_amo_cbo     = (ma_op[7:4] != `AMO_NONE) && (ma_op[7:4] != `AMO_FP);
   wire ex_ma_only        = l0_valid_i && ma_en_l0_i && !l1_valid_i && !priv_has_exc && !l0_op_is_sys && !l0_op_is_fp;
-  wire ex_non_ma_wait    = l0_valid_i && !ex_ma_only && ma_busy;
+  wire ex_non_ma_wait    = l0_valid_i && !ex_ma_only && !l0_overlap_ok && ma_busy;
   wire ma_pipe_stall     = ma_valid && !ma_accept_rdy;
   wire ma_serial_stall   = ma_valid && ma_is_amo_cbo && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
   wire sys_ma_stall      = l0_valid_i && (l0_op_is_sys || priv_has_exc || br_misal_pre) &&
                            (ma_busy || ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q);
   wire cbo_drain_stall   = is_cbo_any && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
-  assign non_eu_stall    = ex_non_ma_wait || ma_pipe_stall || ma_serial_stall || irq_ma_drain_stall ||
+  assign non_eu_stall    = wb_hold || ex_non_ma_wait || ma_pipe_stall || ma_serial_stall || irq_ma_drain_stall ||
                            sys_ma_stall || cbo_drain_stall || csr_stall;
   wire other_ex_stall    = fp_busy || non_eu_stall;
 
@@ -848,6 +862,12 @@ module sukuna_stage_ex #(
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
+      wb_l0_pending_q      <= 1'b0;
+      wb_l0_wait_seq_q     <= 3'd0;
+      wb_hold_cap_q        <= 1'b0;
+      wb_hold_pc_q         <= {XLEN{1'b0}};
+      wb_hold_rd_q         <= 5'd0;
+      wb_hold_data_q       <= {XLEN{1'b0}};
       ma_wb_cap_vld_q      <= 1'b0;
       ma_wb_cap_data_q     <= {XLEN{1'b0}};
       csr_done_q           <= 1'b0;
@@ -877,6 +897,26 @@ module sukuna_stage_ex #(
       int_pc_plus4_q       <= 64'd4;
       l0_tval_q            <= {XLEN{1'b0}};
     end else begin
+      // 1-Entry WB Hold Buffer (cleared ONLY on trap_flush_i or commit; never on branch flush_pipe_q!)
+      if (trap_flush_i) begin
+        wb_l0_pending_q <= 1'b0;
+        wb_hold_cap_q   <= 1'b0;
+      end else if (wb_hold) begin
+        wb_l0_pending_q <= 1'b1;
+        if (!wb_hold_cap_q) begin
+          wb_hold_cap_q  <= 1'b1;
+          wb_hold_pc_q   <= int_pc_q;
+          wb_hold_rd_q   <= int_out_rd;
+          wb_hold_data_q <= int_out_result;
+        end
+      end else begin
+        wb_hold_cap_q   <= 1'b0;
+        wb_l0_pending_q <= l0_overlap_fire;
+        if (l0_overlap_fire) begin
+          wb_l0_wait_seq_q <= ma_issue_seq;
+        end
+      end
+
       // EX MA-WB Operand Capture (capture ma_wb_data on first cycle of ex_freeze)
       if (flush_i || !ex_freeze) begin
         ma_wb_cap_vld_q <= 1'b0;
@@ -907,7 +947,7 @@ module sukuna_stage_ex #(
       sys_csr_wdata_q      <= csr_calc_wdata;
       l0_force_irq_cause_q <= interrupt_cause_i;
       l0_force_irq_deleg_q <= interrupt_deleg_i;
-      if (!int_busy) begin
+      if (!int_busy && !wb_hold) begin
         int_pc_q           <= l0_pc_i;
         int_pc_plus4_q     <= jump_link_pc;
       end
@@ -954,19 +994,20 @@ module sukuna_stage_ex #(
     end
   end
 
-  // Single unified Lane-0 WB data register (int_out_result holds INT/JAL/CSR/FP -> 0 MUX!)
-  assign int_wb_data = int_out_result;
+  // Single unified Lane-0 WB data register (selects held WB buffer when captured)
+  assign int_wb_data = wb_hold_cap_q ? wb_hold_data_q : int_out_result;
 
-  wire int_wb_valid = sys_valid_q || br_misal_q || int_out_valid;
+  wire int_wb_valid = (!wb_hold) && (wb_hold_cap_q || sys_valid_q || br_misal_q || int_out_valid);
 
   // Pure FF-driven WB lane outputs (decouples ma_out_writes_fpr from Lane 0 & u_wb/u_csr!)
   assign ex_wb_l0_valid_o           = int_wb_valid;
-  assign ex_wb_l0_pc_o              = int_pc_q;
+  assign ex_wb_l0_pc_o              = wb_hold_cap_q ? wb_hold_pc_q : int_pc_q;
   assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
-  assign ex_wb_l0_rd_o              = sys_was_l0_q ? sys_rd_q    :
-                                      is_fp_op_q   ? fp_out_rd_q :
-                                                     int_out_rd;
-  assign ex_wb_l0_data_o            = int_out_result;
+  assign ex_wb_l0_rd_o              = wb_hold_cap_q ? wb_hold_rd_q :
+                                      sys_was_l0_q  ? sys_rd_q     :
+                                      is_fp_op_q    ? fp_out_rd_q  :
+                                                      int_out_rd;
+  assign ex_wb_l0_data_o            = int_wb_data;
   assign ex_wb_l0_exc_o             = sys_exc_q || br_misal_q;
   assign ex_wb_l0_cause_o           = sys_cause_q;
   assign ex_wb_l0_tval_o            = l0_tval_q;
@@ -1000,7 +1041,6 @@ module sukuna_stage_ex #(
   wire _unused = &{1'b0, stall_i, fp_resp_wgpr_i, l0_use_imm_i, l0_use_pc_i, fp_out_valid_q,
                    cmp_lt, fp_commit_rd, fp_commit_data,
                    l0_rs2_i, l1_rs1_i, l1_rs2_i, l0_uses_gpr_rs2_i, l0_writes_gpr_i,
-                   ma_s2_valid, ma_s2_rd, ma_s2_is_fp, ma_s2_has_gpr_rd, ma_miss_or_amo_stall,
-                   ma_issue_seq, ma_safe_seq, 1'b0};
+                   ma_s2_valid, ma_s2_rd, ma_s2_is_fp, ma_s2_has_gpr_rd, ma_miss_or_amo_stall, 1'b0};
 
 endmodule
