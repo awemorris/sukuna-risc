@@ -77,21 +77,61 @@ int main(int argc, char **argv) {
   bool ractive = false; int rbeat = 0; int rerr_beat = -1; uint64_t raddr = 0;
   bool wactive = false; int wbeat = 0; bool bpend = false; uint64_t waddr = 0;
   uint64_t cnt_rerr[4] = {0, 0, 0, 0}, cnt_berr = 0, cnt_reqs = 0;
+  uint64_t cnt_s_init_start = 1, cnt_s_init_end = 0;
+  uint64_t cnt_mid_scrub_reset = 0, cnt_mid_req_reset = 0, cnt_b2b_reqs = 0;
+  int rst_hold = 0;
+  uint64_t since_rst = 0;
+  bool in_scrub = true;
+  bool prev_req_done = false;
+  uint64_t next_rst_cyc = 500; // first reset hits mid-S_INIT scrub (< 1024)
 
   for (uint64_t cyc = 0; cyc < cycles; cyc++) {
     uint64_t rv = xrand();
 
-    // Drive L2 request when ready (focus on 2 sets x 8 tags so evictions & refills happen constantly!)
-    uint8_t req_v = (g->req_ready_o && ((rv & 3) != 0)) ? 1 : 0;
-    uint8_t req_w = (rv >> 2) & 1;
-    uint8_t req_cbo = ((rv >> 3) & 15) == 0 ? (uint8_t)(1 + ((rv >> 7) % 3)) : 0;
-    if (req_cbo) req_w = 0;
-    uint32_t tag = (uint32_t)((rv >> 9) & 7);
-    uint32_t set = (uint32_t)((rv >> 12) & 3);
-    uint32_t dw  = (uint32_t)((rv >> 14) & 7);
-    uint64_t pa  = 0x80000000ull | ((uint64_t)tag << 16) | ((uint64_t)set << 6) | ((uint64_t)dw << 3);
-    if (req_v) cnt_reqs++;
+    // Inject periodic mid-scrub (< 1024) and mid-request/refill/evict rst_ni=0 pulses
+    if (cyc == next_rst_cyc) {
+      rst_hold = 2 + (int)(rv & 3);
+      if (in_scrub) cnt_mid_scrub_reset++;
+      else if (!g->req_ready_o || ractive || wactive || bpend) cnt_mid_req_reset++;
+      else cnt_mid_req_reset++;
+      cnt_s_init_start++;
+      // Alternate next reset between mid-scrub (300..900 after release) and mid-traffic (2500..6000)
+      bool want_scrub = ((cnt_s_init_start & 1) == 0);
+      next_rst_cyc = cyc + rst_hold + (want_scrub ? (300 + (rv % 600)) : (2500 + (rv % 3500)));
+    }
 
+    uint8_t cur_rst = 1;
+    if (rst_hold > 0) {
+      cur_rst = 0;
+      rst_hold--;
+      ractive = false; wactive = false; bpend = false;
+      since_rst = 0;
+      in_scrub = true;
+      prev_req_done = false;
+    } else {
+      since_rst++;
+      if (in_scrub && g->req_ready_o) {
+        in_scrub = false;
+        cnt_s_init_end++;
+      }
+    }
+
+    // Drive L2 request when ready (back-to-back on most cycles!)
+    uint8_t req_v = (cur_rst && g->req_ready_o && ((rv & 7) != 0)) ? 1 : 0;
+    uint8_t req_w = (rv >> 3) & 1;
+    uint8_t req_cbo = ((rv >> 4) & 15) == 0 ? (uint8_t)(1 + ((rv >> 8) % 3)) : 0;
+    if (req_cbo) req_w = 0;
+    uint32_t tag = (uint32_t)((rv >> 10) & 7);
+    uint32_t set = (uint32_t)((rv >> 13) & 3);
+    uint32_t dw  = (uint32_t)((rv >> 15) & 7);
+    uint64_t pa  = 0x80000000ull | ((uint64_t)tag << 16) | ((uint64_t)set << 6) | ((uint64_t)dw << 3);
+    if (req_v) {
+      cnt_reqs++;
+      if (prev_req_done) cnt_b2b_reqs++;
+    }
+    prev_req_done = (cur_rst && g->resp_valid_o);
+
+    g->rst_ni = d->rst_ni = cur_rst;
     g->req_valid_i = d->req_valid_i = req_v;
     g->req_write_i = d->req_write_i = req_w;
     g->req_cbo_op_i = d->req_cbo_op_i = req_cbo;
@@ -142,23 +182,25 @@ int main(int argc, char **argv) {
     g->clk_i = d->clk_i = 0; g->eval(); d->eval(); check_eq(g, d, cyc, 0);
     g->clk_i = d->clk_i = 1; g->eval(); d->eval(); check_eq(g, d, cyc, 1);
 
-    if (ar_hs) {
-      ractive = true; rbeat = 0; raddr = g->m_axi_araddr;
-      // Inject single-beat error on 25% of refills across beats 0,1,2,3 individually!
-      rerr_beat = (((rv >> 32) & 3) == 0) ? (int)((rv >> 34) & 3) : -1;
+    if (cur_rst) {
+      if (ar_hs) {
+        ractive = true; rbeat = 0; raddr = g->m_axi_araddr;
+        // Inject single-beat error on 25% of refills across beats 0,1,2,3 individually!
+        rerr_beat = (((rv >> 32) & 3) == 0) ? (int)((rv >> 34) & 3) : -1;
+      }
+      if (r_hs) {
+        if (rbeat == 3) ractive = false;
+        else rbeat++;
+      }
+      if (aw_hs) { wactive = true; wbeat = 0; waddr = g->m_axi_awaddr; }
+      if (w_hs) {
+        uint32_t lidx = (uint32_t)((((waddr >> 16) & 7) << 2) | ((waddr >> 6) & 3));
+        for (int k = 0; k < 4; k++) mem[lidx][wbeat * 4 + k] = g->m_axi_wdata[k];
+        if (g->m_axi_wlast) { wactive = false; bpend = true; }
+        else wbeat++;
+      }
+      if (b_hs) bpend = false;
     }
-    if (r_hs) {
-      if (rbeat == 3) ractive = false;
-      else rbeat++;
-    }
-    if (aw_hs) { wactive = true; wbeat = 0; waddr = g->m_axi_awaddr; }
-    if (w_hs) {
-      uint32_t lidx = (uint32_t)((((waddr >> 16) & 7) << 2) | ((waddr >> 6) & 3));
-      for (int k = 0; k < 4; k++) mem[lidx][wbeat * 4 + k] = g->m_axi_wdata[k];
-      if (g->m_axi_wlast) { wactive = false; bpend = true; }
-      else wbeat++;
-    }
-    if (b_hs) bpend = false;
   }
 
   g->final(); d->final(); delete g; delete d;
@@ -167,5 +209,10 @@ int main(int argc, char **argv) {
          (unsigned long)cnt_rerr[0], (unsigned long)cnt_rerr[1],
          (unsigned long)cnt_rerr[2], (unsigned long)cnt_rerr[3],
          (unsigned long)cnt_berr);
+  printf("  SCEN s_init_start    = %lu\n", (unsigned long)cnt_s_init_start);
+  printf("  SCEN s_init_end      = %lu\n", (unsigned long)cnt_s_init_end);
+  printf("  SCEN mid_scrub_reset = %lu\n", (unsigned long)cnt_mid_scrub_reset);
+  printf("  SCEN mid_req_reset   = %lu\n", (unsigned long)cnt_mid_req_reset);
+  printf("  SCEN b2b_reqs        = %lu\n", (unsigned long)cnt_b2b_reqs);
   return 0;
 }

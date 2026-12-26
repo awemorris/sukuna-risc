@@ -319,7 +319,9 @@ int main(int argc, char **argv) {
   uint64_t cnt_over4g_unc = 0;
   uint64_t cnt_rerr_beat[4] = {0, 0, 0, 0};
   uint64_t cnt_berr = 0;
-  uint64_t cnt_mid_reset = 0;
+  uint64_t cnt_mid_rst_ni = 0;
+  uint64_t cnt_mid_enable_i = 0;
+  uint64_t cnt_mid_scrub_rst = 0;
   uint64_t cnt_ext_irq = 0;
   uint64_t cnt_unc_req = 0;
   uint64_t cnt_burst_req = 0;
@@ -380,9 +382,19 @@ int main(int argc, char **argv) {
     g->rst_ni = d->rst_ni = 1;
 
     uint64_t seed_cyc = is_prog ? (cycles_per_seed * 4) : cycles_per_seed;
-    // Pick a mid-run reset/enable cycle on non-program seeds (including during L2 scrub!)
-    uint64_t mid_rst_cyc = (!is_prog && (si % 4 == 0)) ? (200 + (xrand() % (seed_cyc - 400))) : ~0ull;
+    // Pick a mid-run reset/enable cycle on non-program seeds:
+    // alternate between L2 S_INIT scrub (< 1024) and normal execution (>= 1200),
+    // and alternate between rst_ni=0 and enable_i=0 via ((si / 4) & 1).
+    uint64_t mid_rst_cyc = ~0ull;
+    if (!is_prog && (si % 4 == 0)) {
+      if ((si / 4) % 2 == 0) {
+        mid_rst_cyc = 100 + (xrand() % 800); // mid L2 S_INIT scrub (< 1024)
+      } else {
+        mid_rst_cyc = 1200 + (xrand() % (seed_cyc - 1400)); // mid execution
+      }
+    }
     int mid_rst_len = 0;
+    bool mid_is_rst_ni = (((si / 4) & 1) != 0);
 
     for (uint64_t cyc = 0; cyc < seed_cyc; cyc++) {
       uint64_t rv = xrand();
@@ -391,10 +403,11 @@ int main(int argc, char **argv) {
       uint8_t cur_rst = 1, cur_en = 1;
       if (cyc == mid_rst_cyc) {
         mid_rst_len = 3 + (rv & 3);
-        cnt_mid_reset++;
+        if (mid_is_rst_ni) cnt_mid_rst_ni++; else cnt_mid_enable_i++;
+        if (cyc < 1024) cnt_mid_scrub_rst++;
       }
       if (mid_rst_len > 0) {
-        if (si & 1) cur_rst = 0; else cur_en = 0;
+        if (mid_is_rst_ni) cur_rst = 0; else cur_en = 0;
         mid_rst_len--;
         // Reset AXI slave state on core reset
         rstate = 0; rvalid = false; rlast = false; arready = true;
@@ -563,7 +576,9 @@ int main(int argc, char **argv) {
          (unsigned long)cnt_rerr_beat[0], (unsigned long)cnt_rerr_beat[1],
          (unsigned long)cnt_rerr_beat[2], (unsigned long)cnt_rerr_beat[3]);
   printf("  SCEN berr         = %lu\n", (unsigned long)cnt_berr);
-  printf("  SCEN mid_reset    = %lu\n", (unsigned long)cnt_mid_reset);
+  printf("  SCEN mid_rst_ni   = %lu\n", (unsigned long)cnt_mid_rst_ni);
+  printf("  SCEN mid_enable_i = %lu\n", (unsigned long)cnt_mid_enable_i);
+  printf("  SCEN mid_scrub_rst= %lu\n", (unsigned long)cnt_mid_scrub_rst);
   printf("  SCEN ext_irq      = %lu\n", (unsigned long)cnt_ext_irq);
   printf("  SCEN unc_req      = %lu\n", (unsigned long)cnt_unc_req);
   printf("  SCEN burst_req    = %lu\n", (unsigned long)cnt_burst_req);
