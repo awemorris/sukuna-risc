@@ -79,6 +79,8 @@ module tb_l2_reset_scrub;
     .mem_req_wdata_o   (u_mem_req_wdata),
     .mem_req_ready_i   (u_mem_req_ready),
     .mem_resp_valid_i  (u_mem_resp_valid),
+    .mem_resp_good_i   (u_mem_resp_valid && !u_mem_resp_err),
+    .mem_resp_good_way_i({4{u_mem_resp_valid && !u_mem_resp_err}}),
     .mem_resp_rdata_i  (u_mem_resp_rdata),
     .mem_resp_err_i    (u_mem_resp_err)
   );

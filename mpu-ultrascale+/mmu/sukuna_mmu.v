@@ -30,11 +30,14 @@ module sukuna_mmu #(
   output wire [NUM_HARTS-1:0]                 dtlb_hit_o,
   output wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] dtlb_paddr_w_o,
   output wire [NUM_HARTS-1:0]                 dtlb_is_uncached_o,
+  output wire [NUM_HARTS-1:0]                 dtlb_cached_ok_o,
   output wire [NUM_HARTS-1:0]                 dtlb_page_fault_o,
   output wire [NUM_HARTS-1:0]                 dtlb_acc_fault_o,
 
   // Flattened CSR satp & privilege/status registers for all Harts
   input  wire [NUM_HARTS*XLEN-1:0]            satp_i,
+  input  wire [NUM_HARTS*20-1:0]              satp_itlb_ma_i,
+  input  wire [NUM_HARTS*20-1:0]              satp_dtlb_ma_i,
   input  wire [NUM_HARTS*2-1:0]               itlb_priv_i,
   input  wire [NUM_HARTS*2-1:0]               dtlb_priv_i,
   input  wire [NUM_HARTS-1:0]                 mstatus_sum_i,
@@ -54,14 +57,18 @@ module sukuna_mmu #(
 
   localparam integer NUM_CLIENTS = NUM_HARTS * 2; // 0..NUM_HARTS-1: ITLB, NUM_HARTS..2*NUM_HARTS-1: DTLB
 
-  wire [3:0]  satp_mode [0:NUM_HARTS-1];
-  wire [15:0] satp_asid [0:NUM_HARTS-1];
+  wire [3:0]  itlb_satp_mode [0:NUM_HARTS-1];
+  wire [15:0] itlb_satp_asid [0:NUM_HARTS-1];
+  wire [3:0]  dtlb_satp_mode [0:NUM_HARTS-1];
+  wire [15:0] dtlb_satp_asid [0:NUM_HARTS-1];
 
   genvar h;
   generate
     for (h = 0; h < NUM_HARTS; h = h + 1) begin : gen_satp_unpack
-      assign satp_mode[h] = satp_i[h*XLEN + 60 +: 4];
-      assign satp_asid[h] = satp_i[h*XLEN + 44 +: 16];
+      assign itlb_satp_mode[h] = satp_itlb_ma_i[h*20 + 16 +: 4];
+      assign itlb_satp_asid[h] = satp_itlb_ma_i[h*20 +: 16];
+      assign dtlb_satp_mode[h] = satp_dtlb_ma_i[h*20 + 16 +: 4];
+      assign dtlb_satp_asid[h] = satp_dtlb_ma_i[h*20 +: 16];
     end
   endgenerate
 
@@ -90,6 +97,8 @@ module sukuna_mmu #(
     end
   end
 
+  wire [NUM_HARTS-1:0]                      itlb_cached_ok_unused;
+
   generate
     for (h = 0; h < NUM_HARTS; h = h + 1) begin : gen_tlb_instances
       sukuna_l1_tlb #(
@@ -100,8 +109,8 @@ module sukuna_mmu #(
       ) u_itlb (
         .clk_i              (clk_i),
         .rst_ni             (rst_ni),
-        .satp_mode_i        (satp_mode[h]),
-        .satp_asid_i        (satp_asid[h]),
+        .satp_mode_i        (itlb_satp_mode[h]),
+        .satp_asid_i        (itlb_satp_asid[h]),
         .priv_mode_i        (itlb_priv_i[h*2 +: 2]),
         .mstatus_sum_i      (1'b0),
         .mstatus_mxr_i      (1'b0),
@@ -111,6 +120,7 @@ module sukuna_mmu #(
         .hit_o              (itlb_hit_o[h]),
         .paddr_w_o          (itlb_paddr_w_o[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .is_uncached_o      (),
+        .cached_ok_o        (itlb_cached_ok_unused[h]),
         .page_fault_o       (itlb_page_fault_o[h]),
         .acc_fault_o        (itlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[h]),
@@ -135,8 +145,8 @@ module sukuna_mmu #(
       ) u_dtlb (
         .clk_i              (clk_i),
         .rst_ni             (rst_ni),
-        .satp_mode_i        (satp_mode[h]),
-        .satp_asid_i        (satp_asid[h]),
+        .satp_mode_i        (dtlb_satp_mode[h]),
+        .satp_asid_i        (dtlb_satp_asid[h]),
         .priv_mode_i        (dtlb_priv_i[h*2 +: 2]),
         .mstatus_sum_i      (mstatus_sum_i[h]),
         .mstatus_mxr_i      (mstatus_mxr_i[h]),
@@ -146,6 +156,7 @@ module sukuna_mmu #(
         .hit_o              (dtlb_hit_o[h]),
         .paddr_w_o          (dtlb_paddr_w_o[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .is_uncached_o      (dtlb_is_uncached_o[h]),
+        .cached_ok_o        (dtlb_cached_ok_o[h]),
         .page_fault_o       (dtlb_page_fault_o[h]),
         .acc_fault_o        (dtlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[NUM_HARTS + h]),
@@ -397,6 +408,6 @@ module sukuna_mmu #(
     end
   end
 
-  wire _unused_mmu = &{1'b0, l2_tlb_req_ready, l2_resp_hart_id, 1'b0};
+  wire _unused_mmu = &{1'b0, l2_tlb_req_ready, l2_resp_hart_id, itlb_cached_ok_unused, 1'b0};
 
 endmodule

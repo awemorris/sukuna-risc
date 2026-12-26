@@ -33,6 +33,7 @@ module sukuna_l1_tlb #(
   output wire                   hit_o,
   output wire [PADDR_WIDTH-1:2] paddr_w_o,
   output wire                   is_uncached_o,
+  output wire                   cached_ok_o,
   output wire                   page_fault_o,
   output wire                   acc_fault_o,
 
@@ -125,24 +126,30 @@ module sukuna_l1_tlb #(
   wire        canonical_ok = (vaddr_full[63:38] == {26{vaddr_full[38]}});
   (* max_fanout = 16 *) wire is_bare = (satp_mode_i == 4'd0) || (priv_mode_i == 2'b11); // Bare or M-mode bypass
 
-  // Uncached PTW fault delivery (consumed on matching VPN, MODE, and ASID; never lingers in CAM!)
-  wire fault_hold_match = refill_fault_hold_q &&
-                          (vaddr_w_i[38:12] == pending_vaddr_w_q[38:12]) &&
-                          (satp_mode_i      == refill_fault_mode_q) &&
-                          (satp_asid_i      == refill_fault_asid_q);
+  // Uncached PTW fault delivery (consumed on matching VPN, MODE, and ASID)
+  wire fh_vpn_lo_eq  = (vaddr_w_i[25:12] == pending_vaddr_w_q[25:12]);
+  wire fh_vpn_hi_eq  = (vaddr_w_i[38:26] == pending_vaddr_w_q[38:26]);
+  wire fh_asid_lo_eq = (satp_asid_i[7:0]  == refill_fault_asid_q[7:0]);
+  wire fh_asid_hi_eq = (satp_asid_i[15:8] == refill_fault_asid_q[15:8]);
+  wire fh_satp_eq    = (satp_mode_i == refill_fault_mode_q) && fh_asid_lo_eq && fh_asid_hi_eq;
+  wire fault_hold_match = refill_fault_hold_q && fh_vpn_lo_eq && fh_vpn_hi_eq && fh_satp_eq;
 
   // --------------------------------------------------------------------------
-  // Parallel Matching (CAM): 1-CARRY8 (24-bit) + parallel 3-bit VPN compare
-  // Per-entry Sv39 permission check runs IN PARALLEL with VPN compare (cuts 8 LUTs -> 3 LUTs!)
+  // Parallel Matching (CAM): 24-bit lower VPN compare + parallel 3-bit upper VPN
+  // Per-entry Sv39 permission check runs in parallel with VPN compare.
   // --------------------------------------------------------------------------
   (* max_fanout = 8 *) wire [NUM_ENTRIES-1:0] match_vec;
   wire [NUM_ENTRIES-1:0]  match_fault_vec;
+  wire [NUM_ENTRIES-1:0]  vpn_lo_eq_vec;
+  wire [NUM_ENTRIES-1:0]  entry_ddr_pre;
+  wire [NUM_ENTRIES-1:0]  entry_flt_pre;
   wire [PADDR_WIDTH-13:0] entry_paddr_hi [0:NUM_ENTRIES-1];
   genvar i;
   generate
     for (i = 0; i < NUM_ENTRIES; i = i + 1) begin : gen_cam
-      wire vpn_lo_eq  = (entry_vpn_q[i][23:0]  == vaddr_full[35:12]);
-      wire vpn_hi_eq  = (entry_vpn_q[i][26:24] == vaddr_full[38:36]);
+      wire vpn_lo_eq     = (entry_vpn_q[i][23:0]  == vaddr_full[35:12]);
+      wire vpn_hi_eq     = (entry_vpn_q[i][26:24] == vaddr_full[38:36]);
+      wire entry_base_ok = entry_valid_q[i] && entry_asid_match_q[i] && vpn_hi_eq;
 
       // Parallel per-entry permission check: entry_perm_q[i] = {D(6), A(5), G(4), U(3), X(2), W(1), R(0)}
       wire e_perm_fault;
@@ -156,7 +163,10 @@ module sukuna_l1_tlb #(
         assign e_perm_fault = !entry_perm_q[i][5] || e_priv_bad || e_acc_bad;
       end
 
-      assign match_vec[i]       = entry_valid_q[i] && entry_asid_match_q[i] && vpn_hi_eq && vpn_lo_eq;
+      assign vpn_lo_eq_vec[i]   = vpn_lo_eq;
+      assign entry_ddr_pre[i]   = entry_base_ok && entry_is_ddr_q[i];
+      assign entry_flt_pre[i]   = entry_base_ok && e_perm_fault;
+      assign match_vec[i]       = entry_base_ok && vpn_lo_eq;
       assign match_fault_vec[i] = match_vec[i] && e_perm_fault;
       assign entry_paddr_hi[i]  = entry_ppn_q[i];
     end
@@ -198,11 +208,31 @@ module sukuna_l1_tlb #(
   // PADDR: Page offset [11:2] is always vaddr_w_i[11:2]
   assign paddr_w_o = {final_paddr_hi, vaddr_w_i[11:2]};
 
-  // Fast pre-computed PMA is_uncached (1 LUT6 after match_vec instead of 4 LUT6s after paddr_w_o!)
+  // Pre-computed PMA is_uncached
   wire [PADDR_WIDTH-1:0] bare_pa_full = {vaddr_w_i[PADDR_WIDTH-1:2], 2'b00};
   wire bare_is_ddr  = (bare_pa_full >= DDR_BASE) && (bare_pa_full < DDR_END);
   wire cam_is_ddr   = |(match_vec & entry_is_ddr_q);
   assign is_uncached_o = !(is_bare ? bare_is_ddr : cam_is_ddr);
+
+  // Combined cacheable-hit indicator (independent of lookup_valid_i).
+  // Equivalent to (hit_o && !page_fault_o && !is_uncached_o) when lookup_valid_i is 1:
+  // bare mode always hits without fault; in Sv39 mode, c_ddr implies a CAM hit and
+  // c_ddr/c_flt are reduced separately to preserve behavior if multiple entries match.
+  wire bare_ok = is_bare && bare_is_ddr;
+  wire sv39_en = !is_bare && canonical_ok && !fault_hold_match;
+  generate
+    if (NUM_ENTRIES == 4) begin : gen_cached_ok_4e
+      wire c_ddr_01 = (entry_ddr_pre[0] && vpn_lo_eq_vec[0]) || (entry_ddr_pre[1] && vpn_lo_eq_vec[1]);
+      wire c_ddr_23 = (entry_ddr_pre[2] && vpn_lo_eq_vec[2]) || (entry_ddr_pre[3] && vpn_lo_eq_vec[3]);
+      wire c_flt_01 = (entry_flt_pre[0] && vpn_lo_eq_vec[0]) || (entry_flt_pre[1] && vpn_lo_eq_vec[1]);
+      wire c_flt_23 = (entry_flt_pre[2] && vpn_lo_eq_vec[2]) || (entry_flt_pre[3] && vpn_lo_eq_vec[3]);
+      assign cached_ok_o = bare_ok || (sv39_en && (c_ddr_01 || c_ddr_23) && !(c_flt_01 || c_flt_23));
+    end else begin : gen_cached_ok_ne
+      wire c_ddr = |(entry_ddr_pre & vpn_lo_eq_vec);
+      wire c_flt = |(entry_flt_pre & vpn_lo_eq_vec);
+      assign cached_ok_o = bare_ok || (sv39_en && c_ddr && !c_flt);
+    end
+  endgenerate
 
   // Page Fault / PTW Access Fault (acc_fault_o is subset of page_fault_o when PTW bus error occurred)
   assign page_fault_o = lookup_valid_i && !is_bare &&
@@ -292,5 +322,46 @@ module sukuna_l1_tlb #(
   end
 
   wire _unused_tlb = &{1'b0, mstatus_sum_i, mstatus_mxr_i, is_store_i, 1'b0};
+
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  wire eq_cached_ok_ref = is_bare ? bare_is_ddr
+                                  : (canonical_ok && !fault_hold_match && cam_is_ddr && !(|match_fault_vec));
+  wire eq_cached_ok_lkp = hit_o && !page_fault_o && !is_uncached_o;
+  reg [63:0] eq_tlb_checks_q;
+  reg [63:0] eq_tlb_lkp_checks_q;
+  reg [63:0] eq_tlb_mismatches_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_tlb_checks_q     <= 64'd0;
+      eq_tlb_lkp_checks_q <= 64'd0;
+      eq_tlb_mismatches_q <= 64'd0;
+    end else begin
+      eq_tlb_checks_q <= eq_tlb_checks_q + 64'd1;
+      if (cached_ok_o !== eq_cached_ok_ref) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $display("ERROR [l1_tlb IS_ITLB=%0d] cached_ok_o mismatch: got=%b ref=%b",
+                 IS_ITLB, cached_ok_o, eq_cached_ok_ref);
+        $fatal(1, "l1_tlb cached_ok_o equivalence monitor failed");
+      end
+      if (lookup_valid_i) begin
+        eq_tlb_lkp_checks_q <= eq_tlb_lkp_checks_q + 64'd1;
+        if (cached_ok_o !== eq_cached_ok_lkp) begin
+          eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+          $display("ERROR [l1_tlb IS_ITLB=%0d] cached_ok_o lookup mismatch: got=%b ref=%b",
+                   IS_ITLB, cached_ok_o, eq_cached_ok_lkp);
+          $fatal(1, "l1_tlb cached_ok_o lookup equivalence monitor failed");
+        end
+      end
+    end
+  end
+  final begin
+    if (eq_tlb_checks_q != 64'd0 || eq_tlb_mismatches_q != 64'd0) begin
+      $display("EQ_MON [l1_tlb IS_ITLB=%0d]: checks=%0d lkp_checks=%0d mismatches=%0d",
+               IS_ITLB, eq_tlb_checks_q, eq_tlb_lkp_checks_q, eq_tlb_mismatches_q);
+    end
+  end
+`endif
+`endif
 
 endmodule
