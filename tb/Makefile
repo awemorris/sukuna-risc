@@ -308,3 +308,16 @@ retire-rnd: $(WORK)/obj_retire/Vretire_top
 LIVELOCK_MAX ?= 200000
 retire-livelock: $(WORK)/obj_retire/Vretire_top
 	bash livelock/run_livelock.sh $(WORK)/obj_retire/Vretire_top $(WORK) $(LIVELOCK_MAX)
+
+$(WORK)/retire_cnt.bin: livelock/cnt.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64gc_zicbom -Wa,-march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d \
+	  -nostdlib -nostartfiles -static -Wl,--build-id=none -Wl,-Ttext=0x80000000 \
+	  -o $(WORK)/retire_cnt.elf livelock/cnt.S
+	$(OBJC) -O binary $(WORK)/retire_cnt.elf $(WORK)/retire_cnt.bin
+
+LIVE_LIMIT ?= 1000
+retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=1 +wdelay=1 +max=1000000 +check_harts=3
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=9 +wdelay=5 +max=1000000 +check_harts=3
+	bash livelock/live.sh $(WORK)/obj_retire/Vretire_top $(WORK)/live $(LIVE_LIMIT)

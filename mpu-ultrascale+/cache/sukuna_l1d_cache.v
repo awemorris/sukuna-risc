@@ -261,7 +261,7 @@ module sukuna_l1d_cache #(
   // --------------------------------------------------------------------------
   wire refill_snoop_hit      = refill_snoop_inv_q  || (snoop_valid_q && (snoop_index_q == refill_index));
   wire refill_snoop_line_hit = refill_snoop_line_q || (snoop_valid_q && (snoop_line_q  == refill_line));
-  wire refill_retry_now      = refill_snoop_line_hit && req_is_atomic;
+  wire refill_retry_now      = refill_snoop_line_hit && req_is_amo_rw;
   wire refill_b0_fire        = (state_q == S_REFILL_WAIT) && l2_resp_valid_i && !refill_snoop_hit && !l2_resp_err_i;
   wire refill_bx_fire   = (state_q == S_REFILL_WR);
   wire refill_wr_fire   = refill_b0_fire || refill_bx_fire;
