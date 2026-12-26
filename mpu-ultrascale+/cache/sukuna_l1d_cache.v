@@ -81,20 +81,22 @@ module sukuna_l1d_cache #(
   // --------------------------------------------------------------------------
   // Registered Snoop & Atomic Lock Inputs
   // --------------------------------------------------------------------------
-  reg                  snoop_valid_q;
-  reg [INDEX_BITS-1:0] snoop_index_q;
-  reg                  amo_lock_grant_q;
-  reg                  is_sc_pipe_q;
+  reg                       snoop_valid_q;
+  reg [PADDR_WIDTH-1:6]     snoop_line_q;
+  reg                       amo_lock_grant_q;
+  reg                       is_sc_pipe_q;
+
+  wire [INDEX_BITS-1:0]     snoop_index_q = snoop_line_q[5+INDEX_BITS:6];
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       snoop_valid_q    <= 1'b0;
-      snoop_index_q    <= {INDEX_BITS{1'b0}};
+      snoop_line_q     <= {(PADDR_WIDTH-6){1'b0}};
       amo_lock_grant_q <= 1'b0;
       is_sc_pipe_q     <= 1'b0;
     end else begin
       snoop_valid_q    <= snoop_req_valid_i && snoop_invalidate_i;
-      snoop_index_q    <= snoop_paddr_w_i[5+INDEX_BITS:6];
+      snoop_line_q     <= snoop_paddr_w_i[PADDR_WIDTH-1:6];
       amo_lock_grant_q <= amo_lock_grant_i;
       is_sc_pipe_q     <= (mem_req_op_i == `AMO_SC);
     end
@@ -115,6 +117,7 @@ module sukuna_l1d_cache #(
   reg [2:0]             state_q;
   reg [WAY_BITS-1:0]    victim_ptr_q;
   reg                   refill_snoop_inv_q;
+  reg                   refill_snoop_line_q;
   reg [2:0]             ref_beat_q;
   reg [447:0]           refill_shift_q;
   reg                   refill_done_q;
@@ -167,6 +170,7 @@ module sukuna_l1d_cache #(
 
   wire [INDEX_BITS-1:0] refill_index = refill_paddr_w_q[5+INDEX_BITS:6];
   wire [TAG_WIDTH-1:0]  refill_tag   = refill_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
+  wire [PADDR_WIDTH-1:6] refill_line = refill_paddr_w_q[PADDR_WIDTH-1:6];
 
   wire req_is_sc_s1     = (mem_req_op_i == `AMO_SC);
   wire req_is_amo_rw_s1 = (mem_req_op_i >= `AMO_SWAP && mem_req_op_i <= `AMO_MAXU);
@@ -255,8 +259,10 @@ module sukuna_l1d_cache #(
   // --------------------------------------------------------------------------
   // Shared 64-bit Write Bus to Data & Tag Arrays (8-Beat Refill or Store Hit)
   // --------------------------------------------------------------------------
-  wire refill_snoop_hit = refill_snoop_inv_q || (snoop_valid_q && (snoop_index_q == refill_index));
-  wire refill_b0_fire   = (state_q == S_REFILL_WAIT) && l2_resp_valid_i && !refill_snoop_hit && !l2_resp_err_i;
+  wire refill_snoop_hit      = refill_snoop_inv_q  || (snoop_valid_q && (snoop_index_q == refill_index));
+  wire refill_snoop_line_hit = refill_snoop_line_q || (snoop_valid_q && (snoop_line_q  == refill_line));
+  wire refill_retry_now      = refill_snoop_line_hit && req_is_atomic;
+  wire refill_b0_fire        = (state_q == S_REFILL_WAIT) && l2_resp_valid_i && !refill_snoop_hit && !l2_resp_err_i;
   wire refill_bx_fire   = (state_q == S_REFILL_WR);
   wire refill_wr_fire   = refill_b0_fire || refill_bx_fire;
   wire refill_vld_fire  = (state_q == S_REFILL_WR) && (ref_beat_q == 3'd7) && !refill_snoop_hit;
@@ -402,10 +408,11 @@ module sukuna_l1d_cache #(
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      state_q            <= S_IDLE;
-      victim_ptr_q       <= {WAY_BITS{1'b0}};
-      refill_snoop_inv_q <= 1'b0;
-      ref_beat_q         <= 3'd0;
+      state_q             <= S_IDLE;
+      victim_ptr_q        <= {WAY_BITS{1'b0}};
+      refill_snoop_inv_q  <= 1'b0;
+      refill_snoop_line_q <= 1'b0;
+      ref_beat_q          <= 3'd0;
       refill_shift_q     <= 448'd0;
       refill_done_q      <= 1'b0;
       refill_rdata64_q   <= 64'd0;
@@ -503,16 +510,20 @@ module sukuna_l1d_cache #(
       refill_done_q <= 1'b0;
       refill_err_q  <= 1'b0;
 
-      // Track snoop invalidation arriving while a refill is in flight
+      // Track snoop invalidation arriving while a refill is in flight (index + full line)
       if ((state_q == S_REFILL_REQ || state_q == S_REFILL_WAIT || state_q == S_REFILL_WR) &&
           snoop_valid_q && (snoop_index_q == refill_index)) begin
         refill_snoop_inv_q <= 1'b1;
+        if (snoop_line_q == refill_line) begin
+          refill_snoop_line_q <= 1'b1;
+        end
       end
 
       // Main Refill / Atomic Drain FSM
       case (state_q)
         S_IDLE: begin
-          refill_snoop_inv_q <= 1'b0;
+          refill_snoop_inv_q  <= 1'b0;
+          refill_snoop_line_q <= 1'b0;
           if (sbuf_push && req_is_atomic) begin
             state_q <= S_AMO_DRAIN;
           end else if (demand_miss) begin
@@ -530,13 +541,22 @@ module sukuna_l1d_cache #(
         S_REFILL_WAIT: begin
           if (l2_resp_valid_i) begin
             if (l2_resp_err_i) begin
-              refill_snoop_inv_q <= 1'b0;
-              refill_done_q      <= 1'b1;
-              refill_err_q       <= 1'b1;
-              state_q            <= S_REFILL_DONE;
+              refill_snoop_inv_q  <= 1'b0;
+              refill_snoop_line_q <= 1'b0;
+              refill_done_q       <= 1'b1;
+              refill_err_q        <= 1'b1;
+              state_q             <= S_REFILL_DONE;
             end else if (refill_snoop_hit) begin
-              refill_snoop_inv_q <= 1'b0;
-              state_q            <= S_REFILL_REQ;
+              refill_snoop_inv_q  <= 1'b0;
+              refill_snoop_line_q <= 1'b0;
+              if (refill_retry_now) begin
+                state_q          <= S_REFILL_REQ;
+              end else begin
+                // Return L2 data without installing line (avoids refill livelock)
+                refill_rdata64_q <= l2_rline_data_i[req_dw_s2*64 +: 64];
+                refill_done_q    <= 1'b1;
+                state_q          <= S_REFILL_DONE;
+              end
             end else begin
               // Beat 0 written on this edge; capture if req_dw_s2==0 (refill_shift_q updated unconditionally above)
               if (req_dw_s2 == 3'd0) begin
@@ -554,8 +574,15 @@ module sukuna_l1d_cache #(
           end
           if (ref_beat_q == 3'd7) begin
             if (refill_snoop_hit) begin
-              refill_snoop_inv_q <= 1'b0;
-              state_q            <= S_REFILL_REQ;
+              refill_snoop_inv_q  <= 1'b0;
+              refill_snoop_line_q <= 1'b0;
+              if (refill_retry_now) begin
+                state_q       <= S_REFILL_REQ;
+              end else begin
+                // Complete with captured L2 data without setting valid
+                refill_done_q <= 1'b1;
+                state_q       <= S_REFILL_DONE;
+              end
             end else begin
               refill_done_q <= 1'b1;
               state_q       <= S_REFILL_DONE;
@@ -582,7 +609,7 @@ module sukuna_l1d_cache #(
   end
 
   wire [31:0] _unused_hid = HART_ID;
-  wire _unused_l1d = &{1'b0, _unused_hid, snoop_paddr_w_i[5:2], snoop_paddr_w_i[PADDR_WIDTH-1:6+INDEX_BITS], mem_paddr_w_i[2], 1'b0};
+  wire _unused_l1d = &{1'b0, _unused_hid, snoop_paddr_w_i[5:2], mem_paddr_w_i[2], 1'b0};
 
 endmodule
 

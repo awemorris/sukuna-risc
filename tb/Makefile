@@ -304,3 +304,7 @@ RND_LAST  ?= 20
 RND_COUNT ?= 400
 retire-rnd: $(WORK)/obj_retire/Vretire_top
 	bash rnd/run_rnd.sh $(RND_FIRST) $(RND_LAST) $(RND_COUNT) $(WORK)/obj_retire/Vretire_top $(WORK)
+
+LIVELOCK_MAX ?= 200000
+retire-livelock: $(WORK)/obj_retire/Vretire_top
+	bash livelock/run_livelock.sh $(WORK)/obj_retire/Vretire_top $(WORK) $(LIVELOCK_MAX)
