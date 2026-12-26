@@ -407,6 +407,9 @@ module sukuna_agu_eu #(
   wire s1_launch_s2     = s1_launch_cached || s1_launch_unc;
   wire s1_sc_go         = s1_can_exit_base && s2_empty && s1_valid_q && s1_is_sc_q && !s1_misaligned_q && !s1_dtlb_fault_q && dtlb_cached_ok_i;
   wire s1_clear_now     = s1_has_exc || s1_launch_s2 || s1_cbo_ready || s1_sc_go;
+  // Decoupled S1 datapath load enable: excludes s1_has_exc / agu_kill_active / ex_accept_now
+  // (when agu_kill_active or !ex_accept_now, s1_valid_q becomes 0 so S1 payload is don't-care!)
+  (* max_fanout = 16 *) wire s1_data_load_en = !s1_valid_q || s1_launch_s2 || s1_cbo_ready || s1_sc_go;
 
   // Stage 1 -> Stage 2 Pre-decoded Alignment Controls
   wire [2:0] s1_sign_byte_idx = (s1_op_q[1:0] == 2'b00) ? s1_addr_lsb_q :
@@ -1093,7 +1096,7 @@ module sukuna_agu_eu #(
         end
       end
 
-      // S0_SKID & S1 Pipeline Update (Condition 1: kill beats accept!)
+      // S0_SKID & S1 Valid/Fault Control Update (Condition 1: kill beats accept!)
       if (agu_kill_active) begin
         s0_valid_q      <= 1'b0;
         s1_valid_q      <= 1'b0;
@@ -1102,28 +1105,11 @@ module sukuna_agu_eu #(
       end else begin
         if (s0_valid_q) begin
           if (!s1_valid_q || s1_clear_now) begin
-            // Promote S0_SKID -> S1
             s0_valid_q          <= 1'b0;
             s1_valid_q          <= 1'b1;
-            s1_is_sc_q          <= s0_is_sc_q;
-            s1_is_amo_any_q     <= s0_is_amo_any_q;
-            s1_is_cbo_q         <= s0_is_cbo_q;
-            s1_is_serial_q      <= s0_is_serial_q;
             s1_l1d_elig_q       <= s0_l1d_elig_q;
-            s1_cbo_op_q         <= s0_cbo_op_q;
-            s1_is_store_amo_q   <= s0_is_store_amo_q;
-            s1_misaligned_q     <= s0_misaligned_q;
             s1_dtlb_fault_q     <= 1'b0;
             s1_dtlb_acc_fault_q <= 1'b0;
-            s1_pc_q             <= s0_pc_q;
-            s1_op_q             <= s0_op_q;
-            s1_rd_q             <= s0_rd_q;
-            s1_rd_gpr_nz_q      <= s0_rd_gpr_nz_q;
-            s1_vaddr_w_q        <= s0_vaddr_w_q;
-            s1_addr_lsb_q       <= s0_addr_lsb_q;
-            s1_byte_en_q        <= s0_byte_en_q;
-            s1_wdata_q          <= s0_wdata_q;
-            s1_orig_wdata_q     <= s0_orig_wdata_q;
           end else if (s1_dtlb_fault_now) begin
             s1_dtlb_fault_q     <= 1'b1;
             s1_dtlb_acc_fault_q <= dtlb_acc_fault_i;
@@ -1132,53 +1118,18 @@ module sukuna_agu_eu #(
         end else begin
           if (!s1_valid_q || s1_clear_now) begin
             if (ex_accept_now) begin
-              // Direct EX -> S1
               s1_valid_q          <= 1'b1;
-              s1_is_sc_q          <= (req_op_i[7:4] == `AMO_SC);
-              s1_is_amo_any_q     <= req_is_amo_any;
-              s1_is_cbo_q         <= req_is_cbo;
-              s1_is_serial_q      <= req_is_serial;
               s1_l1d_elig_q       <= req_l1d_elig;
-              s1_cbo_op_q         <= req_cbo_op_enc;
-              s1_is_store_amo_q   <= req_is_cbo ? 1'b0 : req_is_st_amo;
-              s1_misaligned_q     <= calc_misaligned;
               s1_dtlb_fault_q     <= 1'b0;
               s1_dtlb_acc_fault_q <= 1'b0;
-              s1_pc_q             <= req_pc_i;
-              s1_op_q             <= req_op_i;
-              s1_rd_q             <= req_rd_i;
-              s1_rd_gpr_nz_q      <= req_rd_gpr_nz;
-              s1_vaddr_w_q        <= calc_vaddr[VADDR_WIDTH-1:2];
-              s1_addr_lsb_q       <= calc_vaddr[2:0];
-              s1_byte_en_q        <= calc_byte_en;
-              s1_wdata_q          <= calc_aligned_wdata;
-              s1_orig_wdata_q     <= req_wdata_i;
             end else begin
               s1_valid_q          <= 1'b0;
               s1_l1d_elig_q       <= 1'b0;
               s1_dtlb_fault_q     <= 1'b0;
             end
           end else begin
-            // S1 stalled -> capture incoming EX request into S0_SKID
             if (ex_accept_now) begin
-              s0_valid_q        <= 1'b1;
-              s0_is_sc_q        <= (req_op_i[7:4] == `AMO_SC);
-              s0_is_amo_any_q   <= req_is_amo_any;
-              s0_is_cbo_q       <= req_is_cbo;
-              s0_is_serial_q    <= req_is_serial;
-              s0_l1d_elig_q     <= req_l1d_elig;
-              s0_cbo_op_q       <= req_cbo_op_enc;
-              s0_is_store_amo_q <= req_is_cbo ? 1'b0 : req_is_st_amo;
-              s0_misaligned_q   <= calc_misaligned;
-              s0_pc_q           <= req_pc_i;
-              s0_op_q           <= req_op_i;
-              s0_rd_q           <= req_rd_i;
-              s0_rd_gpr_nz_q    <= req_rd_gpr_nz;
-              s0_vaddr_w_q      <= calc_vaddr[VADDR_WIDTH-1:2];
-              s0_addr_lsb_q     <= calc_vaddr[2:0];
-              s0_byte_en_q      <= calc_byte_en;
-              s0_wdata_q        <= calc_aligned_wdata;
-              s0_orig_wdata_q   <= req_wdata_i;
+              s0_valid_q <= 1'b1;
             end
             if (s1_dtlb_fault_now) begin
               s1_dtlb_fault_q     <= 1'b1;
@@ -1187,6 +1138,47 @@ module sukuna_agu_eu #(
             end
           end
         end
+      end
+
+      // Decoupled S1 datapath capture (free of agu_kill_active, s1_has_exc, and ex_accept_now!)
+      if (s1_data_load_en) begin
+        s1_is_sc_q        <= s0_valid_q ? s0_is_sc_q        : (req_op_i[7:4] == `AMO_SC);
+        s1_is_amo_any_q   <= s0_valid_q ? s0_is_amo_any_q   : req_is_amo_any;
+        s1_is_cbo_q       <= s0_valid_q ? s0_is_cbo_q       : req_is_cbo;
+        s1_is_serial_q    <= s0_valid_q ? s0_is_serial_q    : req_is_serial;
+        s1_cbo_op_q       <= s0_valid_q ? s0_cbo_op_q       : req_cbo_op_enc;
+        s1_is_store_amo_q <= s0_valid_q ? s0_is_store_amo_q : (req_is_cbo ? 1'b0 : req_is_st_amo);
+        s1_misaligned_q   <= s0_valid_q ? s0_misaligned_q   : calc_misaligned;
+        s1_pc_q           <= s0_valid_q ? s0_pc_q           : req_pc_i;
+        s1_op_q           <= s0_valid_q ? s0_op_q           : req_op_i;
+        s1_rd_q           <= s0_valid_q ? s0_rd_q           : req_rd_i;
+        s1_rd_gpr_nz_q    <= s0_valid_q ? s0_rd_gpr_nz_q    : req_rd_gpr_nz;
+        s1_vaddr_w_q      <= s0_valid_q ? s0_vaddr_w_q      : calc_vaddr[VADDR_WIDTH-1:2];
+        s1_addr_lsb_q     <= s0_valid_q ? s0_addr_lsb_q     : calc_vaddr[2:0];
+        s1_byte_en_q      <= s0_valid_q ? s0_byte_en_q      : calc_byte_en;
+        s1_wdata_q        <= s0_valid_q ? s0_wdata_q        : calc_aligned_wdata;
+        s1_orig_wdata_q   <= s0_valid_q ? s0_orig_wdata_q   : req_wdata_i;
+      end
+
+      // Decoupled S0_SKID datapath capture (pure !s0_valid_q CE, zero agu_kill / s1_clear dependency!)
+      if (!s0_valid_q) begin
+        s0_is_sc_q        <= (req_op_i[7:4] == `AMO_SC);
+        s0_is_amo_any_q   <= req_is_amo_any;
+        s0_is_cbo_q       <= req_is_cbo;
+        s0_is_serial_q    <= req_is_serial;
+        s0_l1d_elig_q     <= req_l1d_elig;
+        s0_cbo_op_q       <= req_cbo_op_enc;
+        s0_is_store_amo_q <= req_is_cbo ? 1'b0 : req_is_st_amo;
+        s0_misaligned_q   <= calc_misaligned;
+        s0_pc_q           <= req_pc_i;
+        s0_op_q           <= req_op_i;
+        s0_rd_q           <= req_rd_i;
+        s0_rd_gpr_nz_q    <= req_rd_gpr_nz;
+        s0_vaddr_w_q      <= calc_vaddr[VADDR_WIDTH-1:2];
+        s0_addr_lsb_q     <= calc_vaddr[2:0];
+        s0_byte_en_q      <= calc_byte_en;
+        s0_wdata_q        <= calc_aligned_wdata;
+        s0_orig_wdata_q   <= req_wdata_i;
       end
 
       // AMO / SC FSM

@@ -243,10 +243,15 @@ module sukuna_l1d_cache #(
 
   wire rep_promote  = (state_q == S_IDLE) && !req_valid_q && rep_valid_q && !l1d_kill_now && !wr_haz_rep;
 
+  // Break AGU->L1D->AGU combinational round-trip: agu_kill_younger_i already suppresses
+  // mem_req_valid_i in AGU, so gate accept_req only (keep mem_req_ready_o free of agu_kill_younger_i).
   assign mem_req_ready_o = (state_q == S_IDLE) && !rep_valid_q && !(req_valid_q && req_is_atomic) &&
                            !wr_haz_stall && (sbuf_inflight < 3'd4) &&
-                           (!is_sc_pipe_q || (sbuf_empty && amo_lock_grant_q)) && !l1d_kill_now;
-  wire accept_req = mem_req_valid_i && mem_req_ready_o;
+                           (!is_sc_pipe_q || (sbuf_empty && amo_lock_grant_q)) && !l1d_err_kill_now;
+  wire accept_req = mem_req_valid_i && mem_req_ready_o && !agu_kill_younger_i;
+  // Pure FF-only datapath capture enables (decouple 114-bit req/rep data FFs from DTLB hit & agu_kill)
+  (* max_fanout = 16 *) wire req_data_cap_en = rep_promote || !req_valid_q || req_complete_now;
+  (* max_fanout = 16 *) wire rep_data_cap_en = !rep_valid_q;
 
   // Condition 3: use rep on rep promotion, otherwise mem on accept (FF-only select; atomic keeps req_idx_s2 while waiting)
   wire [INDEX_BITS-1:0] look_idx = rep_valid_q ? rep_idx :
@@ -466,37 +471,36 @@ module sukuna_l1d_cache #(
       // Single final LUT3 on mem_req_valid_i -> amo_lock_q/D (cuts DTLB -> amo_lock_q by 2 LUT5 levels!)
       amo_lock_q <= mem_req_valid_i ? amo_lock_if_v1 : amo_lock_if_v0;
 
-      // Stage 1 -> Stage 2 / Replay request capture (kill beats accept!)
+      // Stage 1 -> Stage 2 / Replay valid control (kill beats accept!)
       if (l1d_kill_now) begin
         req_valid_q <= 1'b0;
         rep_valid_q <= 1'b0;
       end else if (rep_promote) begin
-        req_valid_q   <= 1'b1;
-        req_write_q   <= rep_write_q;
-        req_op_q      <= rep_op_q;
-        req_byte_en_q <= rep_byte_en_q;
-        req_paddr_w_q <= rep_paddr_w_q;
-        req_wdata_q   <= rep_wdata_q;
-        rep_valid_q   <= 1'b0;
+        req_valid_q <= 1'b1;
+        rep_valid_q <= 1'b0;
       end else if (req_valid_q && !req_complete_now) begin
         req_valid_q <= 1'b1;
         if (accept_req) begin
-          rep_valid_q   <= 1'b1;
-          rep_write_q   <= mem_req_write_i;
-          rep_op_q      <= mem_req_op_i;
-          rep_byte_en_q <= mem_byte_en_i;
-          rep_paddr_w_q <= mem_paddr_w_i;
-          rep_wdata_q   <= mem_wdata_i;
+          rep_valid_q <= 1'b1;
         end
       end else begin
         req_valid_q <= accept_req;
-        if (accept_req) begin
-          req_write_q   <= mem_req_write_i;
-          req_op_q      <= mem_req_op_i;
-          req_byte_en_q <= mem_byte_en_i;
-          req_paddr_w_q <= mem_paddr_w_i;
-          req_wdata_q   <= mem_wdata_i;
-        end
+      end
+
+      // Decoupled datapath capture (zero DTLB / agu_kill_younger_i on 114-bit CEs)
+      if (req_data_cap_en) begin
+        req_write_q   <= rep_promote ? rep_write_q   : mem_req_write_i;
+        req_op_q      <= rep_promote ? rep_op_q      : mem_req_op_i;
+        req_byte_en_q <= rep_promote ? rep_byte_en_q : mem_byte_en_i;
+        req_paddr_w_q <= rep_promote ? rep_paddr_w_q : mem_paddr_w_i;
+        req_wdata_q   <= rep_promote ? rep_wdata_q   : mem_wdata_i;
+      end
+      if (rep_data_cap_en) begin
+        rep_write_q   <= mem_req_write_i;
+        rep_op_q      <= mem_req_op_i;
+        rep_byte_en_q <= mem_byte_en_i;
+        rep_paddr_w_q <= mem_paddr_w_i;
+        rep_wdata_q   <= mem_wdata_i;
       end
 
       // Decouple 448-bit refill_shift_q CE from l2_resp_valid_i / refill_snoop_hit / ref_beat_q!
