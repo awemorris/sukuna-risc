@@ -64,37 +64,55 @@ module sukuna_stage_if2 #(
   (* max_fanout = 16 *) reg [31:0] reg_inst1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   // 3-entry holding skid buffer to absorb 2-cycle registered L1I latency and downstream stalls
+  // 3-entry circular ring-buffer skid (eliminates stall_i from all 3x131-bit datapath CEs!)
   reg [63:0]       skid0_data_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]   skid0_pc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg              skid0_odd_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg              skid0_fault_q;
   reg              skid0_acc_fault_q;
-  reg              skid0_valid_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   reg [63:0]       skid1_data_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]   skid1_pc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg              skid1_odd_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg              skid1_fault_q;
   reg              skid1_acc_fault_q;
-  reg              skid1_valid_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   reg [63:0]       skid2_data_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]   skid2_pc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg              skid2_odd_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg              skid2_fault_q;
   reg              skid2_acc_fault_q;
-  reg              skid2_valid_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
-  assign if2_stall_req_o = skid0_valid_q;
+  reg [2:0]        skid_valid_q;
+  reg              skid_any_valid_q;
+  reg [1:0]        skid_rd_q;
+  reg [1:0]        skid_wr_q;
+
+  assign if2_stall_req_o = skid_any_valid_q;
 
   wire in_acc_fault   = if1_acc_fault_i || (l1i_resp_valid_i && l1i_err_i);
   wire resp_available = if1_valid_i && (l1i_resp_valid_i || if1_fault_i);
 
+  // Ring-buffer head read mux (driven only by 2-bit local skid_rd_q)
+  wire [63:0]     head_data      = (skid_rd_q == 2'd0) ? skid0_data_q      :
+                                   (skid_rd_q == 2'd1) ? skid1_data_q      : skid2_data_q;
+  wire [XLEN-1:0] head_pc        = (skid_rd_q == 2'd0) ? skid0_pc_q        :
+                                   (skid_rd_q == 2'd1) ? skid1_pc_q        : skid2_pc_q;
+  wire            head_odd       = (skid_rd_q == 2'd0) ? skid0_odd_q       :
+                                   (skid_rd_q == 2'd1) ? skid1_odd_q       : skid2_odd_q;
+  wire            head_fault     = (skid_rd_q == 2'd0) ? skid0_fault_q     :
+                                   (skid_rd_q == 2'd1) ? skid1_fault_q     : skid2_fault_q;
+  wire            head_acc_fault = (skid_rd_q == 2'd0) ? skid0_acc_fault_q :
+                                   (skid_rd_q == 2'd1) ? skid1_acc_fault_q : skid2_acc_fault_q;
+
+  // Fanout-capped slot-1 hold predicate
+  (* max_fanout = 16 *) wire hold_slot1 = (consume_step_i == 2'd1);
+
   // Pre-compute local instruction 0 source so l1i_inst_i goes through 1 LUT to reg_inst0_q/D
-  wire        use_local_inst0 = (consume_step_i == 2'd1) || skid0_valid_q;
+  wire        use_local_inst0 = hold_slot1 || skid_any_valid_q;
   wire [31:0] local_inst0     =
-    (consume_step_i == 2'd1) ? reg_inst1_q :
-    (skid0_odd_q             ? skid0_data_q[63:32] : skid0_data_q[31:0]);
+    hold_slot1 ? reg_inst1_q :
+    (head_odd  ? head_data[63:32] : head_data[31:0]);
   wire [31:0] next_inst0 =
     use_local_inst0 ? local_inst0 : (if1_odd_i ? l1i_inst_i[63:32] : l1i_inst_i[31:0]);
 
@@ -109,10 +127,19 @@ module sukuna_stage_if2 #(
   assign if2_pc1_o    = reg_pc1_q;
   assign if2_inst1_o  = reg_inst1_q;
 
-  // Fanout-capped skid clock enables (skid2 never pops+pushes simultaneously -> pure !skid2_valid_q!)
-  (* max_fanout = 16 *) wire skid_pop_en = !stall_i && (consume_step_i != 2'd1);
-  (* max_fanout = 16 *) wire skid0_en    = !skid0_valid_q || skid_pop_en;
-  (* max_fanout = 16 *) wire skid1_en    = !skid1_valid_q || skid_pop_en;
+  // Pure local ring-buffer write enables: ZERO dependency on stall_i / consume_step_i / resp_available!
+  (* max_fanout = 16 *) wire skid0_wr_en = !skid_valid_q[0] && (skid_wr_q == 2'd0);
+  (* max_fanout = 16 *) wire skid1_wr_en = !skid_valid_q[1] && (skid_wr_q == 2'd1);
+  (* max_fanout = 16 *) wire skid2_wr_en = !skid_valid_q[2] && (skid_wr_q == 2'd2);
+
+  wire skid_pop  = !stall_i && !hold_slot1 && skid_any_valid_q;
+  wire skid_push = resp_available && (stall_i || hold_slot1 || skid_any_valid_q);
+  wire [1:0] skid_rd_next = (skid_rd_q == 2'd2) ? 2'd0 : (skid_rd_q + 2'd1);
+  wire [1:0] skid_wr_next = (skid_wr_q == 2'd2) ? 2'd0 : (skid_wr_q + 2'd1);
+  wire [2:0] skid_rd_oh   = (skid_rd_q == 2'd0) ? 3'b001 : (skid_rd_q == 2'd1) ? 3'b010 : 3'b100;
+  wire [2:0] skid_wr_oh   = (skid_wr_q == 2'd0) ? 3'b001 : (skid_wr_q == 2'd1) ? 3'b010 : 3'b100;
+  wire [2:0] skid_valid_next = (skid_valid_q & ~(skid_pop ? skid_rd_oh : 3'b000)) |
+                               (skid_push ? skid_wr_oh : 3'b000);
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -130,56 +157,42 @@ module sukuna_stage_if2 #(
       skid0_odd_q       <= 1'b0;
       skid0_fault_q     <= 1'b0;
       skid0_acc_fault_q <= 1'b0;
-      skid0_valid_q     <= 1'b0;
 
       skid1_data_q      <= 64'd0;
       skid1_pc_q        <= {XLEN{1'b0}};
       skid1_odd_q       <= 1'b0;
       skid1_fault_q     <= 1'b0;
       skid1_acc_fault_q <= 1'b0;
-      skid1_valid_q     <= 1'b0;
 
       skid2_data_q      <= 64'd0;
       skid2_pc_q        <= {XLEN{1'b0}};
       skid2_odd_q       <= 1'b0;
       skid2_fault_q     <= 1'b0;
       skid2_acc_fault_q <= 1'b0;
-      skid2_valid_q     <= 1'b0;
+
+      skid_valid_q      <= 3'b000;
+      skid_any_valid_q  <= 1'b0;
+      skid_rd_q         <= 2'd0;
+      skid_wr_q         <= 2'd0;
     end else begin
-      // Skid datapath updates: decoupled from l1i_resp_valid_i (and skid2 decoupled from stall/consume!)
-      if (skid0_en) begin
-        if (skid0_valid_q && skid1_valid_q) begin
-          skid0_data_q      <= skid1_data_q;
-          skid0_pc_q        <= skid1_pc_q;
-          skid0_odd_q       <= skid1_odd_q;
-          skid0_fault_q     <= skid1_fault_q;
-          skid0_acc_fault_q <= skid1_acc_fault_q;
-        end else begin
-          skid0_data_q      <= l1i_inst_i;
-          skid0_pc_q        <= if1_pc_i;
-          skid0_odd_q       <= if1_odd_i;
-          skid0_fault_q     <= if1_fault_i;
-          skid0_acc_fault_q <= in_acc_fault;
-        end
+      // Ring-buffer skid datapath updates: never shift on pop, zero stall_i on CE
+      if (skid0_wr_en) begin
+        skid0_data_q      <= l1i_inst_i;
+        skid0_pc_q        <= if1_pc_i;
+        skid0_odd_q       <= if1_odd_i;
+        skid0_fault_q     <= if1_fault_i;
+        skid0_acc_fault_q <= in_acc_fault;
       end
 
-      if (skid1_en) begin
-        if (skid0_valid_q && skid1_valid_q && skid2_valid_q) begin
-          skid1_data_q      <= skid2_data_q;
-          skid1_pc_q        <= skid2_pc_q;
-          skid1_odd_q       <= skid2_odd_q;
-          skid1_fault_q     <= skid2_fault_q;
-          skid1_acc_fault_q <= skid2_acc_fault_q;
-        end else begin
-          skid1_data_q      <= l1i_inst_i;
-          skid1_pc_q        <= if1_pc_i;
-          skid1_odd_q       <= if1_odd_i;
-          skid1_fault_q     <= if1_fault_i;
-          skid1_acc_fault_q <= in_acc_fault;
-        end
+      if (skid1_wr_en) begin
+        skid1_data_q      <= l1i_inst_i;
+        skid1_pc_q        <= if1_pc_i;
+        skid1_odd_q       <= if1_odd_i;
+        skid1_fault_q     <= if1_fault_i;
+        skid1_acc_fault_q <= in_acc_fault;
       end
 
-      if (!skid2_valid_q) begin
+      if (skid2_wr_en) begin
         skid2_data_q      <= l1i_inst_i;
         skid2_pc_q        <= if1_pc_i;
         skid2_odd_q       <= if1_odd_i;
@@ -190,16 +203,16 @@ module sukuna_stage_if2 #(
       // Main stage datapath updates: decoupled from l1i_resp_valid_i
       if (!stall_i) begin
         reg_inst0_q <= next_inst0;
-        if (consume_step_i == 2'd1) begin
+        if (hold_slot1) begin
           reg_pc0_q        <= reg_pc1_q;
           reg_fault0_q     <= 1'b0;
           reg_acc_fault0_q <= 1'b0;
-        end else if (skid0_valid_q) begin
-          reg_pc0_q        <= skid0_odd_q ? {skid0_pc_q[XLEN-1:3], 3'b100} : skid0_pc_q;
-          reg_pc1_q        <= {skid0_pc_q[XLEN-1:3], 3'b100};
-          reg_inst1_q      <= skid0_data_q[63:32];
-          reg_fault0_q     <= skid0_fault_q;
-          reg_acc_fault0_q <= skid0_acc_fault_q;
+        end else if (skid_any_valid_q) begin
+          reg_pc0_q        <= head_odd ? {head_pc[XLEN-1:3], 3'b100} : head_pc;
+          reg_pc1_q        <= {head_pc[XLEN-1:3], 3'b100};
+          reg_inst1_q      <= head_data[63:32];
+          reg_fault0_q     <= head_fault;
+          reg_acc_fault0_q <= head_acc_fault;
         end else begin
           reg_pc0_q        <= if1_odd_i ? {if1_pc_i[XLEN-1:3], 3'b100} : if1_pc_i;
           reg_pc1_q        <= {if1_pc_i[XLEN-1:3], 3'b100};
@@ -209,53 +222,34 @@ module sukuna_stage_if2 #(
         end
       end
 
-      // Valid control bits (5 single-bit flip-flops)
+      // Valid & ring-buffer pointer control bits
       if (flush_i) begin
         reg_valid0_q     <= 1'b0;
         reg_fault0_q     <= 1'b0;
         reg_acc_fault0_q <= 1'b0;
         reg_valid1_q     <= 1'b0;
-        skid0_valid_q    <= 1'b0;
-        skid1_valid_q    <= 1'b0;
-        skid2_valid_q    <= 1'b0;
-      end else if (stall_i) begin
-        if (resp_available) begin
-          if (!skid0_valid_q) begin
-            skid0_valid_q <= 1'b1;
-          end else if (!skid1_valid_q) begin
-            skid1_valid_q <= 1'b1;
-          end else if (!skid2_valid_q) begin
-            skid2_valid_q <= 1'b1;
-          end
-        end
-      end else if (consume_step_i == 2'd1) begin
-        reg_valid0_q <= reg_valid1_q;
-        reg_valid1_q <= 1'b0;
-        if (resp_available) begin
-          if (!skid0_valid_q) begin
-            skid0_valid_q <= 1'b1;
-          end else if (!skid1_valid_q) begin
-            skid1_valid_q <= 1'b1;
-          end else if (!skid2_valid_q) begin
-            skid2_valid_q <= 1'b1;
-          end
-        end
-      end else if (skid0_valid_q) begin
-        reg_valid0_q <= 1'b1;
-        reg_valid1_q <= !skid0_odd_q && !skid0_fault_q && !skid0_acc_fault_q;
-        if (skid2_valid_q) begin
-          skid0_valid_q <= 1'b1;
-          skid1_valid_q <= 1'b1;
-          skid2_valid_q <= resp_available;
-        end else if (skid1_valid_q) begin
-          skid0_valid_q <= 1'b1;
-          skid1_valid_q <= resp_available;
-        end else begin
-          skid0_valid_q <= resp_available;
-        end
+        skid_valid_q     <= 3'b000;
+        skid_any_valid_q <= 1'b0;
+        skid_rd_q        <= 2'd0;
+        skid_wr_q        <= 2'd0;
       end else begin
-        reg_valid0_q <= resp_available;
-        reg_valid1_q <= resp_available && !if1_odd_i && !if1_fault_i && !in_acc_fault;
+        skid_valid_q     <= skid_valid_next;
+        skid_any_valid_q <= |skid_valid_next;
+        if (skid_pop)  skid_rd_q <= skid_rd_next;
+        if (skid_push) skid_wr_q <= skid_wr_next;
+
+        if (!stall_i) begin
+          if (hold_slot1) begin
+            reg_valid0_q <= reg_valid1_q;
+            reg_valid1_q <= 1'b0;
+          end else if (skid_any_valid_q) begin
+            reg_valid0_q <= 1'b1;
+            reg_valid1_q <= !head_odd && !head_fault && !head_acc_fault;
+          end else begin
+            reg_valid0_q <= resp_available;
+            reg_valid1_q <= resp_available && !if1_odd_i && !if1_fault_i && !in_acc_fault;
+          end
+        end
       end
     end
   end

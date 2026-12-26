@@ -388,7 +388,7 @@ module sukuna_stage_id #(
                   l0_dual_elig && l1_is_ma &&
                   !raw_hazard && !waw_hazard;
 
-  wire will_hold_slot1 = if2_valid0_i && if2_valid1_i && !can_dual;
+  (* max_fanout = 16 *) wire will_hold_slot1 = if2_valid0_i && if2_valid1_i && !can_dual;
   assign consume_step_o = (!if2_valid0_i && !if2_valid1_i) ? 2'd0 :
                           will_hold_slot1 ? 2'd1 : 2'd2;
 
@@ -609,7 +609,7 @@ module sukuna_stage_id #(
         ex_l0_fetch_fault_o  <= if2_fault0_i;
         ex_l0_acc_fault_o    <= if2_acc_fault0_i;
         ex_l0_illegal_o      <= l0_illegal_inst;
-        ex_l0_is_fp_mem_o    <= !l0_has_id_exc && (is_fp_load0 || is_fp_store0);
+        ex_l0_is_fp_mem_o    <= !if2_fault0_i && !if2_acc_fault0_i && (l0_fp_ld_ok || l0_fp_st_ok);
         ex_l0_rd_o           <= (!l0_has_id_exc && l0_writes_rd) ? if2_inst0_i[11:7] : 5'd0;
         ex_l0_rs1_o          <= eff_rs1_0;
         ex_l0_rs2_o          <= eff_rs2_0;
@@ -618,23 +618,23 @@ module sukuna_stage_id #(
         ex_l0_fpr_src1_o     <= l0_fpr_src1_mux;
         ex_l0_fpr_src2_o     <= l0_fpr_src2_mux;
         ex_l0_fpr_src3_o     <= l0_fpr_src3_mux;
-        ex_l0_fp_uses_rm_o   <= !l0_has_id_exc && l0_fp_uses_rm && (funct3_0 == 3'b111);
+        ex_l0_fp_uses_rm_o   <= !if2_fault0_i && !if2_acc_fault0_i && (l0_fp_op_ok || l0_fma_ok) && l0_fp_uses_rm && (funct3_0 == 3'b111);
         ex_l0_imm_o          <= imm_l0;
         ex_l0_alu_op_o       <= alu_op0_comb;
         ex_l0_mem_op_o       <= {amo_type0, (is_store0 || is_amo_write0), funct3_0};
-        ex_l0_sys_op_o       <= l0_has_id_exc ? `SYS_NONE : sys_op0;
-        ex_l0_priv_op_o      <= l0_has_id_exc ? `PRIV_NONE : priv_op0;
+        ex_l0_sys_op_o       <= (!if2_fault0_i && !if2_acc_fault0_i && l0_sys_ok) ? sys_op0 : `SYS_NONE;
+        ex_l0_priv_op_o      <= (!if2_fault0_i && !if2_acc_fault0_i && (l0_sys_ok || l0_fence_ok)) ? priv_op0 : `PRIV_NONE;
         // For R4-type FMA, synthesize internal funct7 = {3'b100, op0[3:2], fmt[1:0]} so rs3 never aliases OP-FP!
         ex_l0_csr_addr_o     <= is_fma0 ? {3'b100, op0[3:2], if2_inst0_i[26:25], 5'd0} : funct12_0;
         ex_l0_csr_is_imm_o   <= is_sys0 && funct3_0[2];
-        ex_l0_br_type_o      <= l0_has_id_exc ? `BR_NONE : br_type0;
-        ex_l0_jump_type_o    <= l0_has_id_exc ? `JUMP_NONE : jump_type0;
+        ex_l0_br_type_o      <= (!if2_fault0_i && !if2_acc_fault0_i && l0_br_ok) ? br_type0 : `BR_NONE;
+        ex_l0_jump_type_o    <= (!if2_fault0_i && !if2_acc_fault0_i && (is_jal0 || l0_jalr_ok)) ? jump_type0 : `JUMP_NONE;
         ex_l0_is_word_o      <= is_op32_0 || is_opi32_0;
         ex_l0_use_imm_o      <= is_op_imm0 || is_opi32_0 || is_lui0 || is_auipc0 ||
                                 is_load0 || is_store0 || is_amo0 || is_cbo0 || is_jal0 || is_jalr0;
         ex_l0_use_pc_o       <= is_auipc0 || is_jal0;
-        ex_l0_is_fp_o        <= !l0_has_id_exc && (is_fp_op0 || is_fma0);
-        ex_l0_is_sys_o       <= !l0_has_id_exc && (sys_op0 != `SYS_NONE);
+        ex_l0_is_fp_o        <= !if2_fault0_i && !if2_acc_fault0_i && (l0_fp_op_ok || l0_fma_ok);
+        ex_l0_is_sys_o       <= !if2_fault0_i && !if2_acc_fault0_i && l0_sys_ok && (sys_op0 != `SYS_NONE);
         ex_l0_uses_gpr_rs2_o <= next_l0_uses_rs2;
         ex_l0_writes_gpr_o   <= next_l0_writes_gpr;
 

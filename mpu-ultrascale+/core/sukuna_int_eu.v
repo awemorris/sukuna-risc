@@ -212,7 +212,13 @@ module sukuna_int_eu #(
         mul_hilo_q <= {p_hh[63:0], p_ll[63:0]};
       end
 
-      wire [95:0] mul_hi96 = mul_hilo_q[127:32] + {{29{mul_mid_q[66]}}, mul_mid_q};
+      // Split 96-bit sum into 48+48 carry-select to halve CARRY8 chain depth
+      wire [95:0] mul_a96     = mul_hilo_q[127:32];
+      wire [95:0] mul_b96     = {{29{mul_mid_q[66]}}, mul_mid_q};
+      wire [48:0] mul_lo49    = {1'b0, mul_a96[47:0]} + {1'b0, mul_b96[47:0]};
+      wire [47:0] mul_hi48_c0 = mul_a96[95:48] + mul_b96[95:48];
+      wire [47:0] mul_hi48_c1 = mul_a96[95:48] + mul_b96[95:48] + 48'd1;
+      wire [95:0] mul_hi96    = {mul_lo49[48] ? mul_hi48_c1 : mul_hi48_c0, mul_lo49[47:0]};
       assign mul_full_prod = {mul_hi96, mul_hilo_q[31:0]};
       wire _unused_p = &{1'b0, p_ll[65:64], p_hh[65:64], 1'b0};
     end else begin : gen_mul_mono
@@ -394,25 +400,22 @@ module sukuna_int_eu #(
   wire is_slt_op = (alu_op_i == `ALU_SLT) || (alu_op_i == `ALU_SLTU);
   wire slt_bit0  = (alu_op_i == `ALU_SLT) ? slt_val : sltu_val;
 
-  // Exclude late SLT/SLTU bit 0 from main ALU mux; inject at final 2:1 mux before result_o[0]/D
-  reg [XLEN-1:0] alu_raw_no_slt;
-  always @(*) begin
-    case (alu_op_i)
-      `ALU_ADD:  alu_raw_no_slt = addsub_res;
-      `ALU_SUB:  alu_raw_no_slt = addsub_res;
-      `ALU_SLT:  alu_raw_no_slt = {XLEN{1'b0}};
-      `ALU_SLTU: alu_raw_no_slt = {XLEN{1'b0}};
-      `ALU_XOR:  alu_raw_no_slt = logic_xor;
-      `ALU_OR:   alu_raw_no_slt = logic_or;
-      `ALU_AND:  alu_raw_no_slt = logic_and;
-      default:   alu_raw_no_slt = addsub_res;
-    endcase
-  end
+  // Pre-mux non-addsub results (slow_wb vs logic/slt-zero) in parallel with 64-bit CARRY8
+  // so addsub_res enters only a single final 2:1 mux before result_o/D.
+  wire [XLEN-1:0] logic_res =
+    (alu_op_i == `ALU_XOR) ? logic_xor :
+    (alu_op_i == `ALU_OR)  ? logic_or  :
+    (alu_op_i == `ALU_AND) ? logic_and :
+                             {XLEN{1'b0}};
+  wire is_logic_or_slt = (alu_op_i == `ALU_XOR) || (alu_op_i == `ALU_OR) ||
+                         (alu_op_i == `ALU_AND) || is_slt_op;
+  wire is_addsub_op    = !is_logic_or_slt;
 
   // RV64I 1-cycle word ops are strictly ADDW/ADDIW/SUBW -> sign bit is addsub_res[31] directly!
   (* max_fanout = 16 *) wire addw_sign = addsub_res[31];
   (* max_fanout = 16 *) wire sh_sign   = shift_res[31];
 
+  wire [XLEN-1:0] alu_raw_no_slt = is_addsub_op ? addsub_res : logic_res;
   wire [XLEN-1:0] final_alu_res = {is_word_i ? {32{addw_sign}} : alu_raw_no_slt[XLEN-1:32],
                                    alu_raw_no_slt[31:1],
                                    is_slt_op ? slt_bit0 : alu_raw_no_slt[0]};
@@ -438,6 +441,11 @@ module sukuna_int_eu #(
     mul_done_now ? mul_final_res :
                    ext_wb_data_i;
 
+  wire [XLEN-1:0] non_add_res = use_slow_wb ? slow_wb_res : logic_res;
+  (* max_fanout = 16 *) wire use_addsub_hi = !use_slow_wb && is_addsub_op && !is_word_i;
+  (* max_fanout = 16 *) wire use_addw_hi   = !use_slow_wb && is_addsub_op &&  is_word_i;
+  (* max_fanout = 16 *) wire use_addsub_lo = !use_slow_wb && is_addsub_op;
+
   wire [4:0] next_rd =
     sh_busy_q    ? sh_rd_q  :
     div_done_eff ? div_rd_q :
@@ -458,10 +466,14 @@ module sukuna_int_eu #(
       valid_o <= !flush_i && res_wb_en;
       if (res_data_en) begin
         rd_o                <= next_rd;
-        result_o[XLEN-1:32] <= use_slow_wb ? slow_wb_res[XLEN-1:32] :
-                               (is_word_i  ? {32{addw_sign}} : alu_raw_no_slt[XLEN-1:32]);
-        result_o[31:1]      <= use_slow_wb ? slow_wb_res[31:1] : alu_raw_no_slt[31:1];
-        result_o[0]         <= use_slow_wb ? slow_wb_res[0]    : (is_slt_op ? slt_bit0 : alu_raw_no_slt[0]);
+        result_o[XLEN-1:32] <= use_addsub_hi ? addsub_res[XLEN-1:32] :
+                               use_addw_hi   ? {32{addw_sign}}       :
+                                               non_add_res[XLEN-1:32];
+        result_o[31:1]      <= use_addsub_lo ? addsub_res[31:1]      :
+                                               non_add_res[31:1];
+        result_o[0]         <= use_addsub_lo ? addsub_res[0]         :
+                               (!use_slow_wb && is_slt_op) ? slt_bit0 :
+                                               non_add_res[0];
       end
     end
   end
