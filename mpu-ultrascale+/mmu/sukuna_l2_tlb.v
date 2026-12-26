@@ -26,6 +26,8 @@ module sukuna_l2_tlb #(
   // Response Interface to L1-TLBs
   output reg                    resp_valid_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [1:0]             resp_hart_id_o,    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg  [3:0]             resp_satp_mode_o,
+  output reg  [15:0]            resp_asid_o,
   output reg  [PADDR_WIDTH-1:0] resp_paddr_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [6:0]             resp_perm_o,       // {D, A, G, U, X, W, R}
   output reg                    resp_fault_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -211,6 +213,8 @@ module sukuna_l2_tlb #(
       vaddr_tag_q       <= {TAG_WIDTH{1'b0}};
       resp_valid_o      <= 1'b0;
       resp_hart_id_o    <= 2'd0;
+      resp_satp_mode_o  <= 4'd0;
+      resp_asid_o       <= 16'd0;
       resp_paddr_o      <= {PADDR_WIDTH{1'b0}};
       resp_perm_o       <= 7'd0;
       resp_fault_o      <= 1'b0;
@@ -249,9 +253,11 @@ module sukuna_l2_tlb #(
         S_TAG_EVAL: begin
           if (l2_hit && (satp_mode_q != 4'd0) && !flush_i && !flush_suppress_q) begin
             // L2-TLB Hit! Respond immediately with cached PPN + permissions
-            resp_valid_o   <= 1'b1;
-            resp_hart_id_o <= hart_id_q;
-            resp_paddr_o   <= {selected_hit_ppn, vaddr_q[11:0]};
+            resp_valid_o     <= 1'b1;
+            resp_hart_id_o   <= hart_id_q;
+            resp_satp_mode_o <= satp_mode_q;
+            resp_asid_o      <= asid_q;
+            resp_paddr_o     <= {selected_hit_ppn, vaddr_q[11:0]};
             resp_perm_o      <= selected_hit_perm;
             resp_fault_o     <= 1'b0;
             resp_acc_fault_o <= 1'b0;
@@ -279,6 +285,8 @@ module sukuna_l2_tlb #(
             // Forward response to L1-TLB
             resp_valid_o     <= 1'b1;
             resp_hart_id_o   <= ptw_resp_hart_id_i;
+            resp_satp_mode_o <= satp_mode_q;
+            resp_asid_o      <= asid_q;
             resp_paddr_o     <= ptw_resp_paddr_i;
             resp_perm_o      <= ptw_resp_perm_i;
             resp_fault_o     <= ptw_resp_fault_i;

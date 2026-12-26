@@ -631,6 +631,10 @@ Sukuna-RISC（UltraScale+ 版）における精密割り込み、キャッシュ
   - **非同期ライト系バスエラー方針（RISC-V Unprivileged §1.6 / Privileged §3.6・§3.6.1 準拠）**:
     - **(a) ストア・ライトミス時のリフィル（write-allocate）バスエラー**: **例外なし（精密／不精密とも非発行）・エラーログ CSR なし**。L2 はライン登録を抑止（`is_refill_wr` 無効化・`victim_ptr_q` 非更新）し、汚染ラインがキャッシュへ登録されることを防止します。L1D は 4 エントリ・ライトスルーストアバッファを持つためストア命令は L2 リフィル前にリタイア済みであり、RISC-V Unprivileged §1.6（精密例外境界）および Privileged §3.6 / §3.6.1（PMA 領域契約）上、リタイア後の非同期ストアエラーを精密トラップとして送出せず、有効 DDR4 PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)` の範囲外へのキャッシュ可能アクセス自体を PMA で禁止しています。
     - **(b) Dirty キャッシュライン書き戻し（eviction / `cbo.clean` / `cbo.flush`）バスエラー**: **例外なし・エラーログ CSR なし**。BIU は AXI4 `B` チャネル応答（`m_axi_bresp`）を受理してハンドシェイクを完了し L2 を `S_IDLE` へ戻します。Dirty ラインの生成は有効な DDR4 UMA PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)`（`0x0_8000_0000..0x0_BFFF_FFFF`）に厳密限定され（Privileged §3.6.1）、eviction 書き戻しはラインを汚した元ストア命令とは非同期に発生するためです（Unprivileged §1.6）。
+  - **非キャッシュ領域（OCM・BootROM 含む）の AMO / LR / SC 非対応仕様（PMA: AMONone / RsrvNone）**:
+    - キャッシュ可能 DDR4 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)`（`0x0_8000_0000..0x0_BFFF_FFFF`）以外のすべての非キャッシュ領域（CLINT、PLIC、外部 MMIO デバイス、OCM `0x0002_0000..0x0002_7FFF`、BootROM `0x0001_0000..0x0001_7FFF` 等）では AMO および LR/SC をサポートしません。
+    - 非キャッシュ領域に対する `lr.{w,d}` は **Load Access Fault（cause 5）**、`sc.{w,d}`（予約の有無を問わず）および全 `amo*.{w,d}` は **Store/AMO Access Fault（cause 7）** を、**外部 AXI4 バス要求を一切発行せず**に精密送出します（`mtval`/`stval` = 元の仮想/物理アドレス、`rd` およびメモリは非更新）。
+    - 例外優先順位は RISC-V 仕様どおり **Address Misaligned（cause 4/6）→ Page Fault（cause 13/15）→ Access Fault（cause 5/7）** を厳守します。
   - CLINT `mtimecmp`/`mtime`/`msip` 書込で `req_wstrb_i` バイトストローブを厳密適用。
 - **RISC-V 特権・CSR・MMU 準拠**:
   - `sys_ma_stall` に `sys_csr_wen_q` を追加し、連続 CSR 書込→読出しで WB コミット後の最新値を保証。

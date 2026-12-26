@@ -251,7 +251,7 @@ module sukuna_thread_pipe #(
 
   // EX -> WB
   wire            ex_wb_l0_valid, ex_wb_l1_valid;
-  wire [XLEN-1:0] ex_wb_l0_pc, ex_wb_l1_pc;
+  wire [XLEN-1:0] ex_wb_l0_pc, ex_wb_l0_pc_plus4, ex_wb_l1_pc;
   wire [4:0]      ex_wb_l0_rd, ex_wb_l1_rd;
   wire [XLEN-1:0] ex_wb_l0_data, ex_wb_l1_data;
   wire            ex_wb_l0_exc, ex_wb_l1_exc;
@@ -628,6 +628,7 @@ module sukuna_thread_pipe #(
     .cbo_resp_valid_i      (cbo_resp_valid_i),
     .ex_wb_l0_valid_o      (ex_wb_l0_valid),
     .ex_wb_l0_pc_o         (ex_wb_l0_pc),
+    .ex_wb_l0_pc_plus4_o   (ex_wb_l0_pc_plus4),
     .ex_wb_l0_rd_o         (ex_wb_l0_rd),
     .ex_wb_l0_data_o       (ex_wb_l0_data),
     .ex_wb_l0_exc_o        (ex_wb_l0_exc),
@@ -801,6 +802,7 @@ module sukuna_thread_pipe #(
     .exception_exc_code_i(trap_exc_code),
     .exception_cause_i  (trap_cause),
     .exception_pc_i     (trap_pc),
+    .flush_next_pc_i    (ex_wb_l0_pc_plus4),
     .exception_tval_i   (trap_tval),
     .mret_valid_i       (wb_mret_valid),
     .sret_valid_i       (wb_sret_valid),

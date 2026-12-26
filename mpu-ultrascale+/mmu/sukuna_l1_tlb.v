@@ -42,6 +42,8 @@ module sukuna_l1_tlb #(
   output wire [VADDR_WIDTH-1:2] refill_vaddr_w_o,
   input  wire                   refill_resp_valid_i,
   input  wire [1:0]             refill_resp_id_i,
+  input  wire [3:0]             refill_resp_satp_mode_i,
+  input  wire [15:0]            refill_resp_asid_i,
   input  wire [PADDR_WIDTH-1:2] refill_paddr_w_i,
   input  wire [6:0]             refill_perm_i,    // {D, A, G, U, X, W, R}
   input  wire                   refill_fault_i,
@@ -65,10 +67,11 @@ module sukuna_l1_tlb #(
   localparam CAM_ENTRY_WIDTH = 27 + (PADDR_WIDTH-12) + 16 + 7;
   wire [CAM_ENTRY_WIDTH-1:0] cam_entry_rdata [0:NUM_ENTRIES-1];
   wire [NUM_ENTRIES-1:0]     cam_entry_wen;
-  reg  [15:0]                refill_asid_q;
-  wire                       refill_asid_ok  = (satp_asid_i == refill_asid_q);
+  wire                       refill_resp_satp_ok = (refill_resp_satp_mode_i != 4'd0) &&
+                                                   (refill_resp_satp_mode_i == satp_mode_i) &&
+                                                   (refill_resp_asid_i      == satp_asid_i);
   wire [CAM_ENTRY_WIDTH-1:0] cam_entry_wdata = {pending_vaddr_w_q[38:12], refill_paddr_w_i[PADDR_WIDTH-1:12],
-                                                refill_asid_q, refill_perm_i};
+                                                refill_resp_asid_i, refill_perm_i};
 
   wire [26:0]                 entry_vpn_q   [0:NUM_ENTRIES-1];
   wire [PADDR_WIDTH-13:0]     entry_ppn_q   [0:NUM_ENTRIES-1];
@@ -86,13 +89,15 @@ module sukuna_l1_tlb #(
   reg [VADDR_WIDTH-1:2]      refill_vaddr_w_q;
   reg                        refill_fault_hold_q;
   reg                        refill_acc_fault_hold_q;
+  reg [3:0]                  refill_fault_mode_q;
+  reg [15:0]                 refill_fault_asid_q;
   wire                       refill_id_ok = (refill_resp_id_i == refill_id_q);
 
   genvar ge;
   generate
     for (ge = 0; ge < NUM_ENTRIES; ge = ge + 1) begin : gen_cam_entries
-      // Only install NON-FAULTING translations matching the active request ID & ASID
-      assign cam_entry_wen[ge] = refill_resp_valid_i && refill_busy_q && refill_id_ok && !refill_fault_i && refill_asid_ok &&
+      // Only install NON-FAULTING Sv39 translations matching the active request ID & grant-captured (MODE, ASID)
+      assign cam_entry_wen[ge] = refill_resp_valid_i && refill_busy_q && refill_id_ok && !refill_fault_i && refill_resp_satp_ok &&
                                  (repl_ptr_q == ge[PTR_BITS-1:0]);
       am_reg_wide #(
         .W       (CAM_ENTRY_WIDTH),
@@ -120,8 +125,11 @@ module sukuna_l1_tlb #(
   wire        canonical_ok = (vaddr_full[63:38] == {26{vaddr_full[38]}});
   (* max_fanout = 16 *) wire is_bare = (satp_mode_i == 4'd0) || (priv_mode_i == 2'b11); // Bare or M-mode bypass
 
-  // Uncached PTW fault delivery (consumed on matching lookup, never lingers in CAM!)
-  wire fault_hold_match = refill_fault_hold_q && (vaddr_w_i[38:12] == pending_vaddr_w_q[38:12]);
+  // Uncached PTW fault delivery (consumed on matching VPN, MODE, and ASID; never lingers in CAM!)
+  wire fault_hold_match = refill_fault_hold_q &&
+                          (vaddr_w_i[38:12] == pending_vaddr_w_q[38:12]) &&
+                          (satp_mode_i      == refill_fault_mode_q) &&
+                          (satp_asid_i      == refill_fault_asid_q);
 
   // --------------------------------------------------------------------------
   // Parallel Matching (CAM): 1-CARRY8 (24-bit) + parallel 3-bit VPN compare
@@ -217,12 +225,13 @@ module sukuna_l1_tlb #(
       entry_is_ddr_q      <= {NUM_ENTRIES{1'b0}};
       repl_ptr_q          <= {PTR_BITS{1'b0}};
       pending_vaddr_w_q   <= {(VADDR_WIDTH-2){1'b0}};
-      refill_asid_q       <= 16'd0;
       refill_busy_q       <= 1'b0;
       refill_id_q         <= 2'd0;
       refill_vaddr_w_q        <= {(VADDR_WIDTH-2){1'b0}};
       refill_fault_hold_q     <= 1'b0;
       refill_acc_fault_hold_q <= 1'b0;
+      refill_fault_mode_q     <= 4'd0;
+      refill_fault_asid_q     <= 16'd0;
     end else begin
       // Update pre-registered per-entry ASID/Global match (1 cycle after satp_asid_i changes; 1 immediately on install)
       for (ei = 0; ei < NUM_ENTRIES; ei = ei + 1) begin
@@ -249,11 +258,10 @@ module sukuna_l1_tlb #(
           refill_acc_fault_hold_q <= 1'b0;
         end
 
-        // Capture vaddr & ASID whenever not busy and not holding a pending fault (decoupled CE!)
+        // Capture vaddr whenever not busy and not holding a pending fault (decoupled CE!)
         if (!refill_busy_q && !refill_fault_hold_q) begin
           pending_vaddr_w_q <= vaddr_w_i;
           refill_vaddr_w_q  <= vaddr_w_i;
-          refill_asid_q     <= satp_asid_i;
         end
 
         // Track outstanding refill (level-held via refill_busy_q until response or flush)
@@ -263,16 +271,20 @@ module sukuna_l1_tlb #(
           refill_fault_hold_q <= 1'b0;
         end
 
-        // Refill Response Arrival (must match current outstanding request ID)
+        // Refill Response Arrival (must match current outstanding request ID & grant-captured satp MODE+ASID)
         if (refill_resp_valid_i && refill_busy_q && refill_id_ok) begin
           refill_busy_q <= 1'b0;
-          if (refill_fault_i) begin
-            // NEVER cache faulting walk in CAM; hold transiently until consumed!
-            refill_fault_hold_q     <= 1'b1;
-            refill_acc_fault_hold_q <= refill_acc_fault_i;
-          end else if (refill_asid_ok) begin
-            entry_valid_q[repl_ptr_q] <= 1'b1;
-            repl_ptr_q                <= repl_ptr_q + 1'b1;
+          if (refill_resp_satp_ok) begin
+            if (refill_fault_i) begin
+              // NEVER cache faulting walk in CAM; hold transiently until consumed!
+              refill_fault_hold_q     <= 1'b1;
+              refill_acc_fault_hold_q <= refill_acc_fault_i;
+              refill_fault_mode_q     <= refill_resp_satp_mode_i;
+              refill_fault_asid_q     <= refill_resp_asid_i;
+            end else begin
+              entry_valid_q[repl_ptr_q] <= 1'b1;
+              repl_ptr_q                <= repl_ptr_q + 1'b1;
+            end
           end
         end
       end

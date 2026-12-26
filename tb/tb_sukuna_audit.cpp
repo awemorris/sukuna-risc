@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
   uint64_t exit_code = 0;
   uint32_t ext_irq = 0;
   int bad_bursts = 0;
+  uint32_t ext_ar_cnt = 0, ext_aw_cnt = 0;
   uint64_t cycles = 0;
 
   u->clk_i = 0; u->rst_ni = 0; u->enable_i = 1; u->ext_irq_i = 0;
@@ -91,7 +92,13 @@ int main(int argc, char **argv) {
       bad_bursts++;
     }
 
-    if (ar_hs) { raddr = u->m_axi_araddr; rlen = u->m_axi_arlen; rsize = u->m_axi_arsize; rcnt = rdelay; rbeatno = 0; rstate = 1; n_arready = false; }
+    if (ar_hs) {
+      if (!(u->m_axi_araddr >= RAM_BASE && u->m_axi_araddr < FAULT_END) &&
+          !(u->m_axi_araddr >= 0x10000100ull && u->m_axi_araddr < 0x10000120ull)) {
+        ext_ar_cnt++;
+      }
+      raddr = u->m_axi_araddr; rlen = u->m_axi_arlen; rsize = u->m_axi_arsize; rcnt = rdelay; rbeatno = 0; rstate = 1; n_arready = false;
+    }
     if (r_hs) { n_rvalid = false; n_rlast = false; if (rbeatno > rlen) { rstate = 0; n_arready = true; } }
     if (rstate == 1 && !ar_hs && (!rvalid || r_hs) && rbeatno <= rlen) {
       if (rcnt > 0) rcnt--;
@@ -101,6 +108,9 @@ int main(int argc, char **argv) {
           uint64_t v = 0;
           for (int b = 0; b < 8; b++) v |= (uint64_t)rd8(base + 8 * k + b) << (8 * b);
           n_rbeat[k] = v;
+        }
+        if ((raddr & ~7ull) == 0x10000118ull) {
+          n_rbeat[1] = ((uint64_t)ext_aw_cnt << 32) | (uint64_t)ext_ar_cnt;
         }
         bool is_slverr = ((raddr & ~0xffull) == 0x10000200ull);
         bool is_decerr = ((raddr >= FAULT_BASE && raddr < FAULT_END) ||
@@ -114,7 +124,13 @@ int main(int argc, char **argv) {
 
     bool n_awready = awready, n_wready = wready, n_bvalid = bvalid;
     int n_bresp = bresp;
-    if (aw_hs) { waddr = u->m_axi_awaddr; wsize = u->m_axi_awsize; wbeatno = 0; n_awready = false; n_wready = true; wstate = 1; }
+    if (aw_hs) {
+      if (!(u->m_axi_awaddr >= RAM_BASE && u->m_axi_awaddr < FAULT_END) &&
+          !(u->m_axi_awaddr >= 0x10000100ull && u->m_axi_awaddr < 0x10000120ull)) {
+        ext_aw_cnt++;
+      }
+      waddr = u->m_axi_awaddr; wsize = u->m_axi_awsize; wbeatno = 0; n_awready = false; n_wready = true; wstate = 1;
+    }
     if (w_hs) {
       uint64_t base = (wsize == 4 ? (waddr & ~15ull) + 16ull * wbeatno : (waddr & ~15ull));
       uint64_t d[2] = { (uint64_t)u->m_axi_wdata[0] | ((uint64_t)u->m_axi_wdata[1] << 32),
@@ -155,6 +171,7 @@ int main(int argc, char **argv) {
     cycles++;
   }
 
+  u->final();
   delete u;
   if (!done) { printf("TIMEOUT after %lu cycles\n", (unsigned long)cycles); return 3; }
   if (bad_bursts > 0) { printf("FAIL: %d bad cache-line bursts\n", bad_bursts); return 1; }
