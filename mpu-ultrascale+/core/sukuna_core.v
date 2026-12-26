@@ -60,6 +60,8 @@ module sukuna_core #(
 
   // Satp, effective privilege/status, and flushes per Hart
   wire [NUM_HARTS*XLEN-1:0] satp_flat;
+  wire [NUM_HARTS*20-1:0]   satp_itlb_ma_flat;
+  wire [NUM_HARTS*20-1:0]   satp_dtlb_ma_flat;
   wire [NUM_HARTS*2-1:0]    itlb_priv_flat;
   wire [NUM_HARTS*2-1:0]    dtlb_priv_flat;
   wire [NUM_HARTS-1:0]      mstatus_sum;
@@ -289,6 +291,8 @@ module sukuna_core #(
         .msip_i                (msip_i[h]),
         .mtime_i               (mtime_i),
         .satp_o                (satp_flat[h*XLEN +: XLEN]),
+        .satp_itlb_ma_o        (satp_itlb_ma_flat[h*20 +: 20]),
+        .satp_dtlb_ma_o        (satp_dtlb_ma_flat[h*20 +: 20]),
         .itlb_priv_o           (itlb_priv_flat[h*2 +: 2]),
         .dtlb_priv_o           (dtlb_priv_flat[h*2 +: 2]),
         .mstatus_sum_o         (mstatus_sum[h]),
@@ -401,6 +405,8 @@ module sukuna_core #(
     .dtlb_page_fault_o    (dtlb_fault),
     .dtlb_acc_fault_o     (dtlb_acc_fault),
     .satp_i               (satp_flat),
+    .satp_itlb_ma_i       (satp_itlb_ma_flat),
+    .satp_dtlb_ma_i       (satp_dtlb_ma_flat),
     .itlb_priv_i          (itlb_priv_flat),
     .dtlb_priv_i          (dtlb_priv_flat),
     .mstatus_sum_i        (mstatus_sum),

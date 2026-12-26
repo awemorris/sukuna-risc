@@ -140,6 +140,9 @@ int main(int argc, char **argv) {
     set_vaddr_pair(d->dtlb_vaddr_w_i, dva0, dva1);
     set_satp_pair(g->satp_i, s0, s1);
     set_satp_pair(d->satp_i, s0, s1);
+    uint64_t ma_pair = ((s0 >> 44) & 0xfffffull) | (((s1 >> 44) & 0xfffffull) << 20);
+    d->satp_itlb_ma_i = ma_pair;
+    d->satp_dtlb_ma_i = ma_pair;
     g->itlb_priv_i = d->itlb_priv_i = ipriv;
     g->dtlb_priv_i = d->dtlb_priv_i = dpriv;
     g->mstatus_sum_i = d->mstatus_sum_i = sum;

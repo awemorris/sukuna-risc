@@ -76,6 +76,8 @@ module sukuna_csr_unit #(
   output wire                   trap_flush_o,
   output wire [XLEN-1:0]        trap_target_pc_o,
   output reg  [XLEN-1:0]        satp_o,          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) output reg [19:0] satp_itlb_ma_o,
+  (* dont_touch = "true" *) output reg [19:0] satp_dtlb_ma_o,
   output reg  [1:0]             priv_mode_o,     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */ // 11: M, 01: S, 00: U
   output wire                   mstatus_mprv_o,
   output wire [1:0]             mstatus_mpp_o,
@@ -368,6 +370,8 @@ module sukuna_csr_unit #(
       stval_q          <= {XLEN{1'b0}};
       scounteren_q     <= 32'd0;
       satp_o           <= {XLEN{1'b0}};
+      satp_itlb_ma_o   <= 20'd0;
+      satp_dtlb_ma_o   <= 20'd0;
 
       ssip_q              <= 1'b0;
       stip_q              <= 1'b0;
@@ -440,9 +444,12 @@ module sukuna_csr_unit #(
           // m-5: sip.SSIP write only effective when mideleg[1]==1 (Priv §4.1.3)
           12'h144: if (mideleg_q[1]) ssip_q <= csr_commit_wdata_i[1];
           12'h180: begin
-            // Privileged Spec §4.1.11: unsupported satp.MODE writes are ignored (WARL: Bare=0, Sv39=8)
+            // Privileged Spec §4.1.11: unsupported satp.MODE writes are ignored (WARL: Bare=0, Sv39=8).
+            // Replicated MODE+ASID registers for ITLB and DTLB share the exact same update condition.
             if (csr_commit_wdata_i[63:60] == 4'd0 || csr_commit_wdata_i[63:60] == 4'd8) begin
-              satp_o <= csr_commit_wdata_i;
+              satp_o         <= csr_commit_wdata_i;
+              satp_itlb_ma_o <= csr_commit_wdata_i[63:44];
+              satp_dtlb_ma_o <= csr_commit_wdata_i[63:44];
             end
           end
           default: ;
@@ -544,7 +551,35 @@ module sukuna_csr_unit #(
     end
   end
 
+  wire eq_satp_itlb_ok = (satp_itlb_ma_o == satp_o[63:44]);
+  wire eq_satp_dtlb_ok = (satp_dtlb_ma_o == satp_o[63:44]);
+  wire _unused_csr_rep = &{1'b0, eq_satp_itlb_ok, eq_satp_dtlb_ok, 1'b0};
+
 `ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  reg [63:0] eq_satp_rep_checks_q;
+  reg [63:0] eq_satp_rep_mismatches_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_satp_rep_checks_q     <= 64'd0;
+      eq_satp_rep_mismatches_q <= 64'd0;
+    end else begin
+      eq_satp_rep_checks_q <= eq_satp_rep_checks_q + 64'd1;
+      if (satp_itlb_ma_o !== satp_o[63:44] || satp_dtlb_ma_o !== satp_o[63:44]) begin
+        eq_satp_rep_mismatches_q <= eq_satp_rep_mismatches_q + 64'd1;
+        $display("ERROR [hart %0d] satp replica mismatch: orig=%05x itlb=%05x dtlb=%05x",
+                 HART_ID, satp_o[63:44], satp_itlb_ma_o, satp_dtlb_ma_o);
+        $fatal(1, "csr satp replica equivalence monitor failed");
+      end
+    end
+  end
+  final begin
+    if (eq_satp_rep_checks_q != 64'd0 || eq_satp_rep_mismatches_q != 64'd0) begin
+      $display("EQ_MON [csr_satp_rep hart %0d]: checks=%0d mismatches=%0d",
+               HART_ID, eq_satp_rep_checks_q, eq_satp_rep_mismatches_q);
+    end
+  end
+`endif
   reg [63:0] eq_flush_pc_checks_q;
   reg [63:0] eq_flush_pc_mismatches_q;
   always @(posedge clk_i or negedge rst_ni) begin

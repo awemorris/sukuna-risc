@@ -170,11 +170,6 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
   };
   emit_ddr_base(10, 0, 0x200);                     // x10 = 0x8000_0200 (mtvec)
   emit(enc_csr(1, 0, 10, 0x305));                  // csrw mtvec, x10
-  emit(enc_u(0x37, 10, 0x00001));                  // lui x10, 1 (0x1000)
-  emit(enc_i(0x13, 10, 0, 10, -0x778));            // addi x10, x10, -0x778 -> 0x888 (MEIE|MTIE|MSIE)
-  emit(enc_csr(2, 0, 10, 0x304));                  // csrs mie, x10
-  emit(enc_i(0x13, 10, 0, 0, 0x8));                // addi x10, x0, 8 (MIE)
-  emit(enc_csr(2, 0, 10, 0x300));                  // csrs mstatus, x10
   emit_ddr_base(1, 0x00020, 0);                    // x1 = 0x8002_0000
   emit(enc_i(0x13, 2, 0, 1, 0x7fc));               // x2 = 0x8002_07fc
   emit(enc_i(0x13, 2, 0, 2, 0x7fc));               // x2 = 0x8002_0ff8
@@ -203,17 +198,32 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
   emit(enc_i(0x13, 9, 0, 0, 1));
   emit(enc_i(0x13, 9, 1, 9, 44));
   emit(enc_r(0x33, 9, 0, 8, 9, 0));                // x9 = satp ASID=2
-  // Program CLINT mtimecmp to fire timer interrupts soon
+  // Program CLINT mtimecmp to fire timer interrupts soon, THEN enable MIE
   emit(enc_u(0x37, 12, 0x02004));                  // x12 = 0x0200_4000 (mtimecmp0)
-  emit(enc_i(0x13, 13, 0, 0, 200));                // x13 = 200
+  emit(enc_i(0x03, 13, 3, 4, 0));                  // ld x13, 0(x4) (current mtime)
+  emit(enc_i(0x13, 13, 0, 13, 400));               // addi x13, x13, 400
   emit(enc_s(0x23, 3, 12, 13, 0));                 // sd x13, 0(x12)
   emit(enc_s(0x23, 3, 12, 13, 8));                 // sd x13, 8(x12) (hart 1)
-  // Enable Sv39 + MPRV (S-mode data translation) on half the seeds
+  emit(enc_u(0x37, 10, 0x00001));                  // lui x10, 1 (0x1000)
+  emit(enc_i(0x13, 10, 0, 10, -0x778));            // addi x10, x10, -0x778 -> 0x888 (MEIE|MTIE|MSIE)
+  emit(enc_csr(2, 0, 10, 0x304));                  // csrs mie, x10
+  emit(enc_i(0x13, 10, 0, 0, 0x8));                // addi x10, x0, 8 (MIE)
+  emit(enc_csr(2, 0, 10, 0x300));                  // csrs mstatus, x10
+  // Enable MPRV=1, MPP=01 (S-mode data translation) on all structured seeds:
+  // mstatus resets with MPP=11 (0x1800), so clear bit 12 (0x1000) then set MPRV (bit 17 = 0x20000)!
   if (seed & 1) {
     emit(enc_csr(1, 0, 8, 0x180));                 // csrw satp, x8
-    emit(enc_u(0x37, 14, 0x00021));                // MPRV=1 (bit 17), MPP=01 (bit 11)
-    emit(enc_i(0x13, 14, 0, 14, -0x800));
-    emit(enc_csr(2, 0, 14, 0x300));                // csrs mstatus, x14
+  }
+  emit(enc_u(0x37, 14, 0x00001));                  // x14 = 0x1000 (MPP[1])
+  emit(enc_csr(3, 0, 14, 0x300));                  // csrc mstatus, x14 -> MPP=01 (S-mode)
+  emit(enc_u(0x37, 14, 0x00020));                  // x14 = 0x20000 (MPRV=1)
+  emit(enc_csr(2, 0, 14, 0x300));                  // csrs mstatus, x14 -> MPRV=1, MPP=01
+  // x14 = unsupported satp MODE=9 (WARL test: must be ignored on csrw satp, x14)
+  emit(enc_i(0x13, 14, 0, 0, 9));
+  emit(enc_i(0x13, 14, 1, 14, 60));
+  if (!(seed & 1)) {
+    emit(enc_csr(1, 0, 14, 0x180));                // csrw satp, x14 (illegal MODE=9 from Bare)
+    emit(enc_i(0x03, 15, 3, 1, 0));                // ld x15, 0(x1) (must stay Bare!)
   }
   // Jump to main random body at 0x400
   while (pc < 0x400) emit(0x00000013u);            // nop
@@ -249,9 +259,10 @@ static void build_random_prog(std::vector<uint8_t> &ram, uint64_t seed, int mode
           insn = enc_i(0x0f, 0, 2, base, (int32_t)cbo_imm);
         }
         break;
-      case 8: // satp write (toggle ASID 1/2 or Bare)
+      case 8: // satp write (toggle ASID 1/2, Bare=0, or unsupported MODE=9 for WARL test)
         {
-          uint32_t sreg = ((r >> 19) % 3 == 0) ? 0 : (((r >> 19) % 3 == 1) ? 8 : 9);
+          uint32_t m = (r >> 19) & 3;
+          uint32_t sreg = (m == 0) ? 0 : (m == 1) ? 8 : (m == 2) ? 9 : 14;
           insn = enc_csr(1, 0, sreg, 0x180);
         }
         break;
