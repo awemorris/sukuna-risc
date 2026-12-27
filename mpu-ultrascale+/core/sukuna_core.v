@@ -84,6 +84,7 @@ module sukuna_core #(
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1i_paddr_w;
   wire [NUM_HARTS-1:0]                 l1i_resp_valid;
   wire [NUM_HARTS*64-1:0]              l1i_inst;
+  wire [NUM_HARTS-1:0]                 l1i_can_pair;
   wire [NUM_HARTS-1:0]                 l1i_err;
   wire [NUM_HARTS-1:0]                 l1i_miss;
   wire [NUM_HARTS-1:0]                 l1i_is_miss;
@@ -324,6 +325,7 @@ module sukuna_core #(
         .l1i_paddr_w_o         (l1i_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1i_resp_valid_i      (l1i_resp_valid[h]),
         .l1i_inst_i            (l1i_inst[h*64 +: 64]),
+        .l1i_can_pair_i        (l1i_can_pair[h]),
         .l1i_err_i             (l1i_err[h]),
         .l1i_miss_i            (l1i_miss[h]),
         .l1i_is_miss_i         (l1i_is_miss[h]),
@@ -453,6 +455,7 @@ module sukuna_core #(
     .fetch_paddr_w_i      (l1i_paddr_w),
     .fetch_resp_valid_o   (l1i_resp_valid),
     .fetch_inst_o         (l1i_inst),
+    .fetch_can_pair_o     (l1i_can_pair),
     .fetch_err_o          (l1i_err),
     .fetch_miss_o         (l1i_miss),
     .fetch_is_miss_o      (l1i_is_miss),

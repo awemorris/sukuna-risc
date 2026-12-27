@@ -32,8 +32,8 @@ module sukuna_hazard_unit (
   output wire flush_ex_o
 );
 
-  assign stall_l1i_o = 1'b0;
-  assign stall_if1_o = l1i_miss_i || if2_stall_req_i;
+  assign stall_l1i_o = ex_stall_i || id_load_use_stall_i || if2_stall_req_i;
+  assign stall_if1_o = stall_l1i_o || l1i_miss_i;
   assign stall_if2_o = ex_stall_i || id_load_use_stall_i;
   assign stall_id_o  = ex_stall_i;
   assign stall_ex_o  = ex_stall_i;

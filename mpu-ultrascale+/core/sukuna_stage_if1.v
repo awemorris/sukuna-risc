@@ -57,13 +57,16 @@ module sukuna_stage_if1 #(
   reg            miss_odd_q;
   reg [XLEN-1:0] prev_if1_pc_q;
   reg            prev_if1_odd_q;
+  reg            prev_frozen_q;
   reg            miss_saved_q;
 
   // VIPT Zero-MUX fetch address: ITLB & L1I always read directly from pc_q FF.
   // Single IF1->IF2 register stage (if1_*_o) aligns PC with L1I Stage-2 lookup.
-  // L1I miss is deferred to FF (l1i_miss_i = miss_busy_q); rollback uses prev_if1_pc_q.
+  // L1I miss is deferred to FF (l1i_miss_i = miss_busy_q); BRAM-Hold freezes via stall_i.
   wire [XLEN-1:0] pc_plus8   = pc_q + 64'd8;
-  wire            req_active = rst_ni && !flush_i && !if2_stall_req_i && !l1i_miss_i && !wfi_sleep_i && !itlb_miss_q;
+  wire            req_active = rst_ni && !flush_i && !stall_i && !l1i_miss_i && !wfi_sleep_i && !itlb_miss_q;
+  wire [XLEN-1:0] miss_target_pc  = prev_frozen_q ? if1_pc_o  : prev_if1_pc_q;
+  wire            miss_target_odd = prev_frozen_q ? if1_odd_o : prev_if1_odd_q;
 
   // ITLB translation request (direct from pc_q FF, 0 mux)
   assign itlb_req_valid_o = req_active;
@@ -82,6 +85,7 @@ module sukuna_stage_if1 #(
       miss_odd_q      <= RESET_PC[2];
       prev_if1_pc_q   <= {RESET_PC[XLEN-1:3], 3'b000};
       prev_if1_odd_q  <= RESET_PC[2];
+      prev_frozen_q   <= 1'b0;
       miss_saved_q    <= 1'b0;
       if1_valid_o     <= 1'b0;
       if1_pc_o        <= {RESET_PC[XLEN-1:3], 3'b000};
@@ -90,12 +94,15 @@ module sukuna_stage_if1 #(
       if1_acc_fault_o <= 1'b0;
     end else begin
       if (!l1i_miss_i) begin
-        prev_if1_pc_q  <= if1_pc_o;
-        prev_if1_odd_q <= if1_odd_o;
-        miss_saved_q   <= 1'b0;
+        prev_frozen_q <= stall_i;
+        if (!stall_i) begin
+          prev_if1_pc_q  <= if1_pc_o;
+          prev_if1_odd_q <= if1_odd_o;
+        end
+        miss_saved_q <= 1'b0;
       end
 
-      // IF1 output registers (lockstep with L1I Stage-2 req_valid_q / miss_busy_q)
+      // IF1 output registers (lockstep with L1I Stage-2 req_valid_q / BRAM-Hold)
       if (flush_i) begin
         if1_valid_o     <= 1'b0;
         if1_fault_o     <= 1'b0;
@@ -105,12 +112,12 @@ module sukuna_stage_if1 #(
         if (!miss_saved_q) begin
           miss_saved_q    <= 1'b1;
           if1_valid_o     <= 1'b1;
-          if1_pc_o        <= prev_if1_pc_q;
-          if1_odd_o       <= prev_if1_odd_q;
+          if1_pc_o        <= miss_target_pc;
+          if1_odd_o       <= miss_target_odd;
           if1_fault_o     <= 1'b0;
           if1_acc_fault_o <= 1'b0;
         end
-      end else begin
+      end else if (!stall_i) begin
         if1_valid_o     <= itlb_hit_i && req_active;
         if1_pc_o        <= pc_q;
         if1_odd_o       <= pend_odd_q;
@@ -118,8 +125,7 @@ module sukuna_stage_if1 #(
         if1_acc_fault_o <= itlb_hit_i && itlb_acc_fault_i && req_active;
       end
 
-      // Decouple 65-bit miss_pc_q CE from stall_i
-      if (!itlb_miss_q) begin
+      if (!itlb_miss_q && !stall_i) begin
         miss_pc_q  <= pc_q;
         miss_odd_q <= pend_odd_q;
       end
@@ -131,23 +137,25 @@ module sukuna_stage_if1 #(
         itlb_miss_q <= 1'b0;
       end else if (l1i_miss_i) begin
         if (!miss_saved_q) begin
-          pc_q        <= prev_if1_pc_q + 64'd8;
+          pc_q        <= miss_target_pc + 64'd8;
           pend_odd_q  <= 1'b0;
           itlb_miss_q <= 1'b0;
         end
-      end else if (itlb_miss_q) begin
-        pc_q        <= miss_pc_q;
-        pend_odd_q  <= miss_odd_q;
-        itlb_miss_q <= 1'b0;
-      end else if (!stall_i && !wfi_sleep_i) begin
-        pc_q        <= pc_plus8;
-        pend_odd_q  <= 1'b0;
-        itlb_miss_q <= !itlb_hit_i;
+      end else if (!stall_i) begin
+        if (itlb_miss_q) begin
+          pc_q        <= miss_pc_q;
+          pend_odd_q  <= miss_odd_q;
+          itlb_miss_q <= 1'b0;
+        end else if (!wfi_sleep_i) begin
+          pc_q        <= pc_plus8;
+          pend_odd_q  <= 1'b0;
+          itlb_miss_q <= !itlb_hit_i;
+        end
       end
     end
   end
 
   wire [31:0] _unused_hart = HART_ID;
-  wire _unused = &{1'b0, _unused_hart, 1'b0};
+  wire _unused = &{1'b0, _unused_hart, if2_stall_req_i, 1'b0};
 
 endmodule
