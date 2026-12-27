@@ -1220,16 +1220,21 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
   // WB lane-0 destination: the choice between the held, system, FP and integer
   // destinations is made from their next values, so that WB reads a flip-flop.
-  // The frozen and advancing cases differ only in the two class flags
+  // The stall arrives last, so both of its cases are complete before it selects
+  // between them. A held result (wb_hold) is a stall, hence a frozen case
   wire       wb_hold_cap_next = !trap_flush_i && wb_hold;
   wire       fp_out_rd_load   = !flush_i && (fp_state_q == FP_WAIT) && fp_resp_valid_i && !fp_discard_q;
   wire [4:0] fp_out_rd_next   = fp_out_rd_load ? fp_resp_rd_i : fp_out_rd_q;
   wire       sys_was_l0_new   = is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
-  wire [4:0] rd_adv = sys_was_l0_new ? m_rd : is_fp_op   ? fp_out_rd_next : int_out_rd_next;
-  wire [4:0] rd_frz = sys_was_l0_q   ? m_rd : is_fp_op_q ? fp_out_rd_next : int_out_rd_next;
-  wire [4:0] rd_nonhold_next  = flush_i ? int_out_rd_next : ex_freeze ? rd_frz : rd_adv;
-  wire [4:0] wb_rd_next       = !wb_hold_cap_next ? rd_nonhold_next :
-                                wb_hold_cap_q     ? wb_hold_rd_q    : int_out_rd;
+  wire       rd_go_sys = !flush_i && (int_busy ? sys_was_l0_q : sys_was_l0_new);
+  wire       rd_go_fp  = !flush_i && (int_busy ? is_fp_op_q   : is_fp_op);
+  wire [4:0] rd_int_frz = int_busy ? int_out_rd_next : int_out_rd;
+  (* keep = "true" *) wire [4:0] rd_next_go  = rd_go_sys ? m_rd : rd_go_fp ? fp_out_rd_next : int_out_rd_next;
+  (* keep = "true" *) wire [4:0] rd_next_frz = wb_hold_cap_next ? (wb_hold_cap_q ? wb_hold_rd_q : int_out_rd) :
+                                               flush_i          ? rd_int_frz     :
+                                               sys_was_l0_q     ? m_rd           :
+                                               is_fp_op_q       ? fp_out_rd_next : rd_int_frz;
+  wire [4:0] wb_rd_next = other_ex_stall ? rd_next_frz : rd_next_go;
 
   // Two copies: one addresses the register files, one feeds the ID compares
   (* keep = "true", equivalent_register_removal = "no" *) reg [4:0] wb_rd_q;
