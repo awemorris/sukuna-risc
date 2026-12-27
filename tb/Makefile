@@ -363,9 +363,10 @@ retire-directed: $(WORK)/obj_retire/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $
 RND_FIRST ?= 1
 RND_LAST  ?= 20
 RND_COUNT ?= 400
-# REF_BIN: retire binary of a reference RTL; without it the DUT is compared with itself
+# REF_BIN (required): retire binary of a reference RTL to compare with
 REF_BIN ?=
 retire-rnd: $(WORK)/obj_retire/Vretire_top
+	@test -x "$(REF_BIN)" || { echo "usage: make retire-rnd REF_BIN=<retire binary of a reference RTL>"; exit 1; }
 	bash rnd/run_rnd.sh $(RND_FIRST) $(RND_LAST) $(RND_COUNT) $(WORK)/obj_retire/Vretire_top $(WORK) $(REF_BIN)
 
 LIVELOCK_MAX ?= 200000
