@@ -23,6 +23,15 @@
 //
 // Pipeline (name of the flip-flops written at the end of the stage):
 //   E          arbitration, NaN-boxing and field split, operand assignment
+//   s0 - s1    leading zeros, normalization of the three mantissas
+//   s2 - s6    53x53 multiplier, exponent difference, alignment of the addend
+//   s7 - s9    164-bit sum in both carry cases, selection by the sign
+//   s10 - s12  coarse word select, leading zeros, fine shift
+//   r1 - r3    rounding shared by every operation that rounds
+//
+// Data flip-flops have no reset and no enable; only valid bits are reset.  A
+// control bit that drives more than 32 bits of a stage has copies, each used
+// by its own slice of the word.
 // ============================================================================
 
 `include "sukuna_defines.vh"
@@ -545,10 +554,887 @@ module sukuna_fp_pipe #(
   assign next_wfpr_o = |fw1_c;
 
   // --------------------------------------------------------------------------
-  // Result
+  // Shared functions
   // --------------------------------------------------------------------------
-  assign resp_data_o   = {XLEN{1'b0}};
-  assign resp_fflags_o = 5'd0;
+  // Balanced byte-then-nibble CLZ32 (4 LUT levels max vs 9+ for linear cascade)
+  function [4:0] clz32;
+    input [31:0] v;
+    reg       nz3, nz2, nz1;
+    reg [6:0] b;
+    reg [1:0] hi;
+    reg       hi4;
+    reg [2:0] nib;
+    reg       hi2;
+    reg       lo1;
+    begin
+      nz3 = |v[31:24];
+      nz2 = |v[23:16];
+      nz1 = |v[15:8];
+      if      (nz3) begin hi = 2'd0; b = v[31:25]; end
+      else if (nz2) begin hi = 2'd1; b = v[23:17]; end
+      else if (nz1) begin hi = 2'd2; b = v[15:9];  end
+      else          begin hi = 2'd3; b = v[7:1];   end
+      hi4 = (b[6:3] == 4'd0);
+      nib = hi4 ? b[2:0] : b[6:4];
+      hi2 = (nib[2:1] == 2'd0);
+      lo1 = hi2 ? !(nib[0] || (1'b0 && v[0])) : !nib[2];
+      clz32 = {hi, hi4, hi2, lo1};
+    end
+  endfunction
+
+  // Shared IEEE-754 5-mode Rounding Decision Helper
+  function [0:0] fp_round_inc;
+    input [2:0] rm;
+    input       sgn;
+    input       lsb;
+    input       g;
+    input       st;
+    begin
+      case (rm)
+        3'b000:  fp_round_inc = g && (st || lsb);        // RNE
+        3'b001:  fp_round_inc = 1'b0;                    // RTZ
+        3'b010:  fp_round_inc = sgn && (g || st);        // RDN (-Inf)
+        3'b011:  fp_round_inc = !sgn && (g || st);       // RUP (+Inf)
+        3'b100:  fp_round_inc = g;                       // RMM
+        default: fp_round_inc = g && (st || lsb);
+      endcase
+    end
+  endfunction
+
+  // Leading zeros of a 53-bit mantissa (63 for zero).
+  function [5:0] lz53;
+    input [52:0] m;
+    reg [31:0] hi32, lo32;
+    begin
+      hi32 = m[52:21];
+      lo32 = {m[20:0], 11'd0};
+      lz53 = (hi32 != 32'd0) ? {1'b0, clz32(hi32)} : {1'b1, clz32(lo32)};
+    end
+  endfunction
+
+  // --------------------------------------------------------------------------
+  // s0: leading zeros of the three mantissas
+  // --------------------------------------------------------------------------
+  // The operand flags that the exponent stage (s3) needs, carried down.
+  localparam FL_SA = 0,  FL_SB = 1,  FL_SC = 2;
+  localparam FL_AZ = 3,  FL_BZ = 4,  FL_CZ = 5;
+  localparam FL_AINF = 6,  FL_BINF = 7,  FL_CINF = 8;
+  localparam FL_ANAN = 9,  FL_BNAN = 10, FL_CNAN = 11;
+  localparam FL_ASNAN = 12, FL_BSNAN = 13, FL_CSNAN = 14;
+  localparam FL_NEG_P = 15, FL_NEG_C = 16;
+
+  wire e_neg_prod = e_op5_q[4] && e_op5_q[1]; // FNMSUB (10010), FNMADD (10011) only
+  wire e_neg_c    = e_op5_q[0];               // FSUB (00001), FMSUB (10001), FNMADD (10011)
+
+  wire [16:0] e_flags = {e_neg_c, e_neg_prod, e_csnan_q, e_bsnan_q, e_asnan_q,
+                         e_cnan_q, e_bnan_q, e_anan_q, e_cinf_q, e_binf_q, e_ainf_q,
+                         e_cz_q, e_bz_q, e_az_q, e_sc_q, e_sb_q, e_sa_q};
+
+  wire [5:0] lz_a_c = lz53(e_ma_q);
+  wire [5:0] lz_b_c = lz53(e_mb_q);
+  wire [5:0] lz_c_c = lz53(e_mc_q);
+
+  reg [52:0]        s0_ma_q, s0_mb_q, s0_mc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg [5:0] s0_lza0_q, s0_lza1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg [5:0] s0_lzb0_q, s0_lzb1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg [5:0] s0_lzc0_q, s0_lzc1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s0_ea_q, s0_eb_q, s0_ec_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [16:0]        s0_fl_q;                      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s0_is_sp_q;                   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s0_rm_q;                      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s0_ma_q    <= e_ma_q;
+    s0_mb_q    <= e_mb_q;
+    s0_mc_q    <= e_mc_q;
+    s0_lza0_q  <= lz_a_c;
+    s0_lza1_q  <= lz_a_c;
+    s0_lzb0_q  <= lz_b_c;
+    s0_lzb1_q  <= lz_b_c;
+    s0_lzc0_q  <= lz_c_c;
+    s0_lzc1_q  <= lz_c_c;
+    s0_ea_q    <= e_ea_q;
+    s0_eb_q    <= e_eb_q;
+    s0_ec_q    <= e_ec_q;
+    s0_fl_q    <= e_flags;
+    s0_is_sp_q <= e_is_sp_q;
+    s0_rm_q    <= e_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s1: normalization shift and exponent correction
+  // --------------------------------------------------------------------------
+  wire [52:0] s1_ma_lo = s0_ma_q << s0_lza0_q;
+  wire [52:0] s1_ma_hi = s0_ma_q << s0_lza1_q;
+  wire [52:0] s1_mb_lo = s0_mb_q << s0_lzb0_q;
+  wire [52:0] s1_mb_hi = s0_mb_q << s0_lzb1_q;
+  wire [52:0] s1_mc_lo = s0_mc_q << s0_lzc0_q;
+  wire [52:0] s1_mc_hi = s0_mc_q << s0_lzc1_q;
+
+  wire signed [12:0] s0_bias = s0_is_sp_q ? 13'sd127 : 13'sd1023;
+
+  reg [52:0]        s1_ma_q, s1_mb_q, s1_mc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s1_ea_q, s1_eb_q, s1_ec_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [16:0]        s1_fl_q;                      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s1_is_sp_q;                   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s1_rm_q;                      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s1_ma_q    <= {s1_ma_hi[52:27], s1_ma_lo[26:0]};
+    s1_mb_q    <= {s1_mb_hi[52:27], s1_mb_lo[26:0]};
+    s1_mc_q    <= {s1_mc_hi[52:27], s1_mc_lo[26:0]};
+    s1_ea_q    <= s0_ea_q - $signed({7'd0, s0_lza0_q});
+    s1_eb_q    <= s0_eb_q - s0_bias - $signed({7'd0, s0_lzb0_q});
+    s1_ec_q    <= s0_ec_q - s0_bias - $signed({7'd0, s0_lzc0_q});
+    s1_fl_q    <= s0_fl_q;
+    s1_is_sp_q <= s0_is_sp_q;
+    s1_rm_q    <= s0_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s2 - s6: 53x53 multiplier (4x 27x27 DSP tiles, 106-bit exact)
+  // --------------------------------------------------------------------------
+  wire [25:0] fp_a_lo = s1_ma_q[25:0];
+  wire [26:0] fp_a_hi = s1_ma_q[52:26];
+  wire [25:0] fp_b_lo = s1_mb_q[25:0];
+  wire [26:0] fp_b_hi = s1_mb_q[52:26];
+
+  wire [51:0] fp_p_ll;
+  wire [52:0] fp_p_lh, fp_p_hl;
+  wire [53:0] fp_p_hh;
+
+  am_mul #(.AW(26), .BW(26), .SIGNED(0), .LAT(MUL_LAT - 2)) u_fp_mul_ll (
+    .clk(clk_i), .en(1'b1), .a(fp_a_lo), .b(fp_b_lo), .p(fp_p_ll)
+  );
+  am_mul #(.AW(26), .BW(27), .SIGNED(0), .LAT(MUL_LAT - 2)) u_fp_mul_lh (
+    .clk(clk_i), .en(1'b1), .a(fp_a_lo), .b(fp_b_hi), .p(fp_p_lh)
+  );
+  am_mul #(.AW(27), .BW(26), .SIGNED(0), .LAT(MUL_LAT - 2)) u_fp_mul_hl (
+    .clk(clk_i), .en(1'b1), .a(fp_a_hi), .b(fp_b_lo), .p(fp_p_hl)
+  );
+  am_mul #(.AW(27), .BW(27), .SIGNED(0), .LAT(MUL_LAT - 2)) u_fp_mul_hh (
+    .clk(clk_i), .en(1'b1), .a(fp_a_hi), .b(fp_b_hi), .p(fp_p_hh)
+  );
+
+  reg [53:0]  fp_mul_mid_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [105:0] fp_mul_hilo_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [105:0] fp_mul_prod106_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  wire [79:0] fp_mul_hi80 = fp_mul_hilo_q[105:26] + {26'd0, fp_mul_mid_q};
+
+  always @(posedge clk_i) begin
+    fp_mul_mid_q     <= {1'b0, fp_p_lh} + {1'b0, fp_p_hl};
+    fp_mul_hilo_q    <= {fp_p_hh, fp_p_ll};
+    fp_mul_prod106_q <= {fp_mul_hi80, fp_mul_hilo_q[25:0]};
+  end
+
+  wire [105:0] mul_mant_prod = fp_mul_prod106_q;
+
+  // --------------------------------------------------------------------------
+  // s2: exponent of the product
+  // --------------------------------------------------------------------------
+  reg signed [12:0] s2_p_exp_q, s2_ec_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [52:0]        s2_mc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [16:0]        s2_fl_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s2_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s2_rm_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s2_p_exp_q <= s1_ea_q + s1_eb_q;
+    s2_ec_q    <= s1_ec_q;
+    s2_mc_q    <= s1_mc_q;
+    s2_fl_q    <= s1_fl_q;
+    s2_is_sp_q <= s1_is_sp_q;
+    s2_rm_q    <= s1_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s3: exponent difference, signs and special values
+  // --------------------------------------------------------------------------
+  // A special result is carried as its kind, its sign and NV, and packed by
+  // the last rounding stage.  The addend that passes through is carried on the
+  // side as it came in.
+  localparam [2:0] K_NONE = 3'd0, K_QNAN = 3'd1, K_INF = 3'd2, K_ZERO = 3'd3, K_C = 3'd4;
+
+  wire        s2_cz     = s2_fl_q[FL_CZ];
+  wire        p_sign_c  = (s2_fl_q[FL_SA] ^ s2_fl_q[FL_SB]) ^ s2_fl_q[FL_NEG_P];
+  wire        c_sign_c  = s2_fl_q[FL_SC] ^ s2_fl_q[FL_NEG_C];
+  wire        eff_sub_c = s2_cz ? 1'b0 : (p_sign_c ^ c_sign_c);
+  wire signed [12:0] d_c = (s2_p_exp_q + 13'sd56) - s2_ec_q;
+  wire        d_le0_c    = !s2_cz && (d_c <= 13'sd0);
+  wire        d_ge161_c  = !s2_cz && (d_c >= 13'sd161);
+  wire [7:0]  sh_amt_c   = (s2_cz || d_le0_c) ? 8'd0 :
+                           d_ge161_c          ? 8'd161 : d_c[7:0];
+  wire signed [12:0] bexp_c = d_le0_c ? s2_ec_q : (s2_p_exp_q + 13'sd56);
+
+  wire inf_mul_zero = (s2_fl_q[FL_AINF] && s2_fl_q[FL_BZ]) || (s2_fl_q[FL_BINF] && s2_fl_q[FL_AZ]);
+  wire any_snan     = s2_fl_q[FL_ASNAN] || s2_fl_q[FL_BSNAN] || s2_fl_q[FL_CSNAN];
+  wire any_nan      = s2_fl_q[FL_ANAN]  || s2_fl_q[FL_BNAN]  || s2_fl_q[FL_CNAN];
+  wire prod_inf     = !any_nan && (s2_fl_q[FL_AINF] || s2_fl_q[FL_BINF]) && !s2_fl_q[FL_AZ] && !s2_fl_q[FL_BZ];
+  wire inf_sub_inf  = !any_nan && prod_inf && s2_fl_q[FL_CINF] && (p_sign_c != c_sign_c);
+
+  reg [2:0] kind_c;
+  reg       ksign_c;
+  reg       nv_c;
+  always @(*) begin
+    kind_c  = K_NONE;
+    ksign_c = 1'b0;
+    nv_c    = 1'b0;
+    if (any_nan || inf_mul_zero || inf_sub_inf) begin
+      kind_c = K_QNAN;
+      nv_c   = any_snan || inf_mul_zero || inf_sub_inf;
+    end else if (prod_inf) begin
+      kind_c  = K_INF;
+      ksign_c = p_sign_c;
+    end else if (s2_fl_q[FL_CINF]) begin
+      kind_c  = K_INF;
+      ksign_c = c_sign_c;
+    end else if (s2_fl_q[FL_AZ] || s2_fl_q[FL_BZ]) begin
+      if (s2_cz) begin
+        kind_c  = K_ZERO;
+        ksign_c = (p_sign_c == c_sign_c) ? p_sign_c : (s2_rm_q == 3'b010);
+      end else begin
+        kind_c  = K_C;
+        ksign_c = c_sign_c;
+      end
+    end
+  end
+
+  reg [52:0]        s3_mc_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg [3:0] s3_sh0_q, s3_sh1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [3:0]         s3_sh_hi_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s3_cz_q, s3_d_le0_q, s3_d_ge161_q, s3_eff_sub_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s3_p_sign_q, s3_c_sign_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s3_base_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s3_kind_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s3_ksign_q, s3_nv_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s3_is_sp_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s3_rm_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s3_mc_q      <= s2_mc_q;
+    s3_sh0_q     <= sh_amt_c[3:0];
+    s3_sh1_q     <= sh_amt_c[3:0];
+    s3_sh_hi_q   <= sh_amt_c[7:4];
+    s3_cz_q      <= s2_cz;
+    s3_d_le0_q   <= d_le0_c;
+    s3_d_ge161_q <= d_ge161_c;
+    s3_eff_sub_q <= eff_sub_c;
+    s3_p_sign_q  <= p_sign_c;
+    s3_c_sign_q  <= c_sign_c;
+    s3_base_q    <= bexp_c;
+    s3_kind_q    <= kind_c;
+    s3_ksign_q   <= ksign_c;
+    s3_nv_q      <= nv_c;
+    s3_is_sp_q   <= s2_is_sp_q;
+    s3_rm_q      <= s2_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s4: fine 0..15 right shift of the addend mantissa
+  // --------------------------------------------------------------------------
+  wire [67:0] fine_lo = {s3_mc_q, 15'd0} >> s3_sh0_q;
+  wire [67:0] fine_hi = {s3_mc_q, 15'd0} >> s3_sh1_q;
+
+  reg [67:0]        s4_fine_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg [5:0] s4_place0_q, s4_place1_q, s4_place2_q, s4_place3_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s4_d_le0_q, s4_eff_sub_q, s4_p_sign_q, s4_c_sign_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s4_base_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s4_kind_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s4_ksign_q, s4_nv_q, s4_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s4_rm_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  // {cz, d >= 161, coarse 16-bit word of the shift}
+  wire [5:0] s3_place = {s3_cz_q, s3_d_ge161_q, s3_sh_hi_q};
+
+  always @(posedge clk_i) begin
+    s4_fine_q    <= {fine_hi[67:34], fine_lo[33:0]};
+    s4_place0_q  <= s3_place;
+    s4_place1_q  <= s3_place;
+    s4_place2_q  <= s3_place;
+    s4_place3_q  <= s3_place;
+    s4_d_le0_q   <= s3_d_le0_q;
+    s4_eff_sub_q <= s3_eff_sub_q;
+    s4_p_sign_q  <= s3_p_sign_q;
+    s4_c_sign_q  <= s3_c_sign_q;
+    s4_base_q    <= s3_base_q;
+    s4_kind_q    <= s3_kind_q;
+    s4_ksign_q   <= s3_ksign_q;
+    s4_nv_q      <= s3_nv_q;
+    s4_is_sp_q   <= s3_is_sp_q;
+    s4_rm_q      <= s3_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s5: coarse 16-bit word placement of the addend into the 163-bit frame
+  // --------------------------------------------------------------------------
+  // Returns {aligned addend[162:0], sticky}.
+  function [163:0] align_c;
+    input [5:0]  place;
+    input [67:0] fine;
+    reg [162:0] a;
+    reg         st;
+    begin
+      if (place[5]) begin
+        a  = 163'd0;
+        st = 1'b0;
+      end else if (place[4]) begin
+        a  = 163'd0;
+        st = 1'b1;
+      end else begin
+        case (place[3:0])
+          4'd0:  begin a = {2'd0,   fine, 93'd0};        st = 1'b0; end
+          4'd1:  begin a = {18'd0,  fine, 77'd0};        st = 1'b0; end
+          4'd2:  begin a = {34'd0,  fine, 61'd0};        st = 1'b0; end
+          4'd3:  begin a = {50'd0,  fine, 45'd0};        st = 1'b0; end
+          4'd4:  begin a = {66'd0,  fine, 29'd0};        st = 1'b0; end
+          4'd5:  begin a = {82'd0,  fine, 13'd0};        st = 1'b0; end
+          4'd6:  begin a = {98'd0,  fine[67:3]};         st = |fine[2:0];  end
+          4'd7:  begin a = {114'd0, fine[67:19]};        st = |fine[18:0]; end
+          4'd8:  begin a = {130'd0, fine[67:35]};        st = |fine[34:0]; end
+          4'd9:  begin a = {146'd0, fine[67:51]};        st = |fine[50:0]; end
+          default: begin a = {162'd0, fine[67]};         st = |fine[66:0]; end
+        endcase
+      end
+      align_c = {a, st};
+    end
+  endfunction
+
+  wire [163:0] align0 = align_c(s4_place0_q, s4_fine_q);
+  wire [163:0] align1 = align_c(s4_place1_q, s4_fine_q);
+  wire [163:0] align2 = align_c(s4_place2_q, s4_fine_q);
+  wire [163:0] align3 = align_c(s4_place3_q, s4_fine_q);
+
+  reg [81:0]        s5_c_lo_q, s5_c_hi_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s5_d_le0_q, s5_eff_sub_q, s5_p_sign_q, s5_c_sign_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s5_base_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s5_kind_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s5_ksign_q, s5_nv_q, s5_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s5_rm_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s5_c_lo_q    <= {align1[81:41], align0[40:0]};
+    s5_c_hi_q    <= {align3[163:123], align2[122:82]};
+    s5_d_le0_q   <= s4_d_le0_q;
+    s5_eff_sub_q <= s4_eff_sub_q;
+    s5_p_sign_q  <= s4_p_sign_q;
+    s5_c_sign_q  <= s4_c_sign_q;
+    s5_base_q    <= s4_base_q;
+    s5_kind_q    <= s4_kind_q;
+    s5_ksign_q   <= s4_ksign_q;
+    s5_nv_q      <= s4_nv_q;
+    s5_is_sp_q   <= s4_is_sp_q;
+    s5_rm_q      <= s4_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s6: the addend waits for the product
+  // --------------------------------------------------------------------------
+  reg [81:0]        s6_c_lo_q, s6_c_hi_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg s6_eff_sub0_q, s6_eff_sub1_q, s6_eff_sub2_q, s6_eff_sub3_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg s6_d_le0_0_q, s6_d_le0_1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s6_p_sign_q, s6_c_sign_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s6_base_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s6_kind_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s6_ksign_q, s6_nv_q, s6_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s6_rm_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s6_c_lo_q     <= s5_c_lo_q;
+    s6_c_hi_q     <= s5_c_hi_q;
+    s6_eff_sub0_q <= s5_eff_sub_q;
+    s6_eff_sub1_q <= s5_eff_sub_q;
+    s6_eff_sub2_q <= s5_eff_sub_q;
+    s6_eff_sub3_q <= s5_eff_sub_q;
+    s6_d_le0_0_q  <= s5_d_le0_q;
+    s6_d_le0_1_q  <= s5_d_le0_q;
+    s6_p_sign_q   <= s5_p_sign_q;
+    s6_c_sign_q   <= s5_c_sign_q;
+    s6_base_q     <= s5_base_q;
+    s6_kind_q     <= s5_kind_q;
+    s6_ksign_q    <= s5_ksign_q;
+    s6_nv_q       <= s5_nv_q;
+    s6_is_sp_q    <= s5_is_sp_q;
+    s6_rm_q       <= s5_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s7: lower 82 bits of the sum, for both carry-in values
+  // --------------------------------------------------------------------------
+  // X = C + (+-P) + eff_sub is the sum; for a subtraction Y = C + ~P = X - 1,
+  // so that a negative X is turned positive by taking ~Y.
+  wire [163:0] p_ext0 = s6_d_le0_0_q ? 164'd1 : {57'd0, mul_mant_prod, 1'b0};
+  wire [163:0] p_ext1 = s6_d_le0_1_q ? 164'd1 : {57'd0, mul_mant_prod, 1'b0};
+  wire [81:0]  p_lo_op = {s6_eff_sub1_q ? ~p_ext0[81:41] : p_ext0[81:41],
+                          s6_eff_sub0_q ? ~p_ext0[40:0]  : p_ext0[40:0]};
+  wire [81:0]  p_hi_op = {s6_eff_sub3_q ? ~p_ext1[163:123] : p_ext1[163:123],
+                          s6_eff_sub2_q ? ~p_ext1[122:82]  : p_ext1[122:82]};
+
+  wire [81:0] x_lo_s, y_lo_s;
+  wire        x_lo_co, y_lo_co;
+  am_add #(.W(82)) u_add_x_lo (
+    .a(s6_c_lo_q), .b(p_lo_op), .ci(s6_eff_sub0_q), .s(x_lo_s), .co(x_lo_co)
+  );
+  am_add #(.W(82)) u_add_y_lo (
+    .a(s6_c_lo_q), .b(p_lo_op), .ci(1'b0), .s(y_lo_s), .co(y_lo_co)
+  );
+
+  reg [81:0]        s7_x_lo_q, s7_y_lo_q, s7_c_hi_q, s7_p_hi_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s7_x_co_q, s7_y_co_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s7_eff_sub_q, s7_p_sign_q, s7_c_sign_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s7_base_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s7_kind_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s7_ksign_q, s7_nv_q, s7_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s7_rm_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s7_x_lo_q    <= x_lo_s;
+    s7_x_co_q    <= x_lo_co;
+    s7_y_lo_q    <= y_lo_s;
+    s7_y_co_q    <= y_lo_co;
+    s7_c_hi_q    <= s6_c_hi_q;
+    s7_p_hi_q    <= p_hi_op;
+    s7_eff_sub_q <= s6_eff_sub0_q;
+    s7_p_sign_q  <= s6_p_sign_q;
+    s7_c_sign_q  <= s6_c_sign_q;
+    s7_base_q    <= s6_base_q;
+    s7_kind_q    <= s6_kind_q;
+    s7_ksign_q   <= s6_ksign_q;
+    s7_nv_q      <= s6_nv_q;
+    s7_is_sp_q   <= s6_is_sp_q;
+    s7_rm_q      <= s6_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s8: upper 82 bits of both sums
+  // --------------------------------------------------------------------------
+  wire [81:0] x_hi_s, y_hi_s;
+  wire        x_hi_co, y_hi_co;
+  am_add #(.W(82)) u_add_x_hi (
+    .a(s7_c_hi_q), .b(s7_p_hi_q), .ci(s7_x_co_q), .s(x_hi_s), .co(x_hi_co)
+  );
+  am_add #(.W(82)) u_add_y_hi (
+    .a(s7_c_hi_q), .b(s7_p_hi_q), .ci(s7_y_co_q), .s(y_hi_s), .co(y_hi_co)
+  );
+
+  reg [81:0]        s8_x_lo_q, s8_y_lo_q, s8_x_hi_q, s8_y_hi_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg s8_eff_sub0_q, s8_eff_sub1_q, s8_eff_sub2_q, s8_eff_sub3_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg s8_co0_q, s8_co1_q, s8_co2_q, s8_co3_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s8_p_sign_q, s8_c_sign_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s8_base_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s8_kind_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s8_ksign_q, s8_nv_q, s8_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s8_rm_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s8_x_lo_q     <= s7_x_lo_q;
+    s8_y_lo_q     <= s7_y_lo_q;
+    s8_x_hi_q     <= x_hi_s;
+    s8_y_hi_q     <= y_hi_s;
+    s8_eff_sub0_q <= s7_eff_sub_q;
+    s8_eff_sub1_q <= s7_eff_sub_q;
+    s8_eff_sub2_q <= s7_eff_sub_q;
+    s8_eff_sub3_q <= s7_eff_sub_q;
+    s8_co0_q      <= x_hi_co;
+    s8_co1_q      <= x_hi_co;
+    s8_co2_q      <= x_hi_co;
+    s8_co3_q      <= x_hi_co;
+    s8_p_sign_q   <= s7_p_sign_q;
+    s8_c_sign_q   <= s7_c_sign_q;
+    s8_base_q     <= s7_base_q;
+    s8_kind_q     <= s7_kind_q;
+    s8_ksign_q    <= s7_ksign_q;
+    s8_nv_q       <= s7_nv_q;
+    s8_is_sp_q    <= s7_is_sp_q;
+    s8_rm_q       <= s7_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s9: the magnitude of the sum and its sign
+  // --------------------------------------------------------------------------
+  // Negative: a subtraction whose X has no carry out of bit 163.
+  wire neg0 = s8_eff_sub0_q && !s8_co0_q;
+  wire neg1 = s8_eff_sub1_q && !s8_co1_q;
+  wire neg2 = s8_eff_sub2_q && !s8_co2_q;
+  wire neg3 = s8_eff_sub3_q && !s8_co3_q;
+
+  reg [81:0]        s9_lo_q, s9_hi_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s9_sign_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s9_base_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s9_kind_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s9_ksign_q, s9_nv_q, s9_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s9_rm_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s9_lo_q    <= {neg1 ? ~s8_y_lo_q[81:41] : s8_x_lo_q[81:41],
+                   neg0 ? ~s8_y_lo_q[40:0]  : s8_x_lo_q[40:0]};
+    s9_hi_q    <= {neg3 ? ~s8_y_hi_q[81:41] : s8_x_hi_q[81:41],
+                   neg2 ? ~s8_y_hi_q[40:0]  : s8_x_hi_q[40:0]};
+    s9_sign_q  <= neg0 ? s8_p_sign_q : (s8_eff_sub0_q ? s8_c_sign_q : s8_p_sign_q);
+    s9_base_q  <= s8_base_q;
+    s9_kind_q  <= s8_kind_q;
+    s9_ksign_q <= s8_ksign_q;
+    s9_nv_q    <= s8_nv_q;
+    s9_is_sp_q <= s8_is_sp_q;
+    s9_rm_q    <= s8_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s10: coarse 32-bit chunk select and the 85 bits from it
+  // --------------------------------------------------------------------------
+  wire [161:0] fma_mag162 = {s9_hi_q[79:0], s9_lo_q};
+  wire fma_nz4 = |fma_mag162[161:130];
+  wire fma_nz3 = |fma_mag162[129:98];
+  wire fma_nz2 = |fma_mag162[97:66];
+  wire fma_nz1 = |fma_mag162[65:34];
+  wire fma_nz0 = |fma_mag162[33:2];
+  wire fma_nzt = |fma_mag162[1:0];
+  wire fma_mag_zero_c = !(fma_nz4 || fma_nz3 || fma_nz2 || fma_nz1 || fma_nz0 || fma_nzt);
+
+  reg [2:0]  fma_chunk_idx;
+  reg [31:0] fma_chunk_word;
+  reg [84:0] fma_top85_c;
+  reg        fma_coarse_st_c;
+  always @(*) begin
+    if (fma_nz4) begin
+      fma_chunk_idx   = 3'd0;
+      fma_chunk_word  = fma_mag162[161:130];
+      fma_top85_c     = fma_mag162[161:77];
+      fma_coarse_st_c = |fma_mag162[76:0];
+    end else if (fma_nz3) begin
+      fma_chunk_idx   = 3'd1;
+      fma_chunk_word  = fma_mag162[129:98];
+      fma_top85_c     = fma_mag162[129:45];
+      fma_coarse_st_c = |fma_mag162[44:0];
+    end else if (fma_nz2) begin
+      fma_chunk_idx   = 3'd2;
+      fma_chunk_word  = fma_mag162[97:66];
+      fma_top85_c     = fma_mag162[97:13];
+      fma_coarse_st_c = |fma_mag162[12:0];
+    end else if (fma_nz1) begin
+      fma_chunk_idx   = 3'd3;
+      fma_chunk_word  = fma_mag162[65:34];
+      fma_top85_c     = {fma_mag162[65:0], 19'd0};
+      fma_coarse_st_c = 1'b0;
+    end else if (fma_nz0) begin
+      fma_chunk_idx   = 3'd4;
+      fma_chunk_word  = fma_mag162[33:2];
+      fma_top85_c     = {fma_mag162[33:0], 51'd0};
+      fma_coarse_st_c = 1'b0;
+    end else begin
+      fma_chunk_idx   = 3'd5;
+      fma_chunk_word  = {fma_mag162[1:0], 30'd0};
+      fma_top85_c     = {fma_mag162[1:0], 83'd0};
+      fma_coarse_st_c = 1'b0;
+    end
+  end
+
+  reg [2:0]         s10_idx_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [31:0]        s10_word_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [84:0]        s10_top85_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s10_coarse_st_q, s10_sum_zero_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s10_sign_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s10_base_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s10_kind_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s10_ksign_q, s10_nv_q, s10_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s10_rm_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s10_idx_q       <= fma_chunk_idx;
+    s10_word_q      <= fma_chunk_word;
+    s10_top85_q     <= fma_top85_c;
+    s10_coarse_st_q <= fma_coarse_st_c;
+    s10_sum_zero_q  <= fma_mag_zero_c;
+    s10_sign_q      <= s9_sign_q;
+    s10_base_q      <= s9_base_q;
+    s10_kind_q      <= s9_kind_q;
+    s10_ksign_q     <= s9_ksign_q;
+    s10_nv_q        <= s9_nv_q;
+    s10_is_sp_q     <= s9_is_sp_q;
+    s10_rm_q        <= s9_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s11: leading zeros
+  // --------------------------------------------------------------------------
+  wire [7:0] fma_lzc_c = {s10_idx_q, clz32(s10_word_q)};
+
+  (* dont_touch = "true" *) reg [4:0] s11_sh0_q, s11_sh1_q, s11_sh2_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [7:0]         s11_lzc_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [84:0]        s11_top85_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s11_coarse_st_q, s11_sum_zero_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s11_sign_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s11_base_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s11_kind_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s11_ksign_q, s11_nv_q, s11_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s11_rm_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s11_sh0_q       <= fma_lzc_c[4:0];
+    s11_sh1_q       <= fma_lzc_c[4:0];
+    s11_sh2_q       <= fma_lzc_c[4:0];
+    s11_lzc_q       <= fma_lzc_c;
+    s11_top85_q     <= s10_top85_q;
+    s11_coarse_st_q <= s10_coarse_st_q;
+    s11_sum_zero_q  <= s10_sum_zero_q;
+    s11_sign_q      <= s10_sign_q;
+    s11_base_q      <= s10_base_q;
+    s11_kind_q      <= s10_kind_q;
+    s11_ksign_q     <= s10_ksign_q;
+    s11_nv_q        <= s10_nv_q;
+    s11_is_sp_q     <= s10_is_sp_q;
+    s11_rm_q        <= s10_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // s12: fine 0..31 left shift and the denormal shift amount
+  // --------------------------------------------------------------------------
+  wire [84:0] norm85_0 = s11_top85_q << s11_sh0_q;
+  wire [84:0] norm85_1 = s11_top85_q << s11_sh1_q;
+  wire [84:0] norm85_2 = s11_top85_q << s11_sh2_q;
+  wire [84:0] fma_norm85 = {norm85_2[84:58], norm85_1[57:29], norm85_0[28:0]};
+
+  wire [52:0]        fma_sig53_c   = s11_is_sp_q ? {29'd0, fma_norm85[84:61]} : fma_norm85[84:32];
+  wire               fma_unb_g_c   = s11_is_sp_q ? fma_norm85[60] : fma_norm85[31];
+  wire               fma_unb_st_c  = (s11_is_sp_q ? (|fma_norm85[59:0]) : (|fma_norm85[30:0])) || s11_coarse_st_q;
+  wire signed [12:0] fma_nexp_c    = s11_base_q - $signed({5'd0, s11_lzc_q});
+  wire signed [12:0] s11_emin      = s11_is_sp_q ? -13'sd126 : -13'sd1022;
+  wire               fma_is_sub_c  = (fma_nexp_c < s11_emin);
+  wire signed [12:0] fma_sub_diff  = s11_emin - fma_nexp_c;
+  wire [5:0]         fma_sub_sh_c  = (!fma_is_sub_c) ? 6'd0 :
+                                     (fma_sub_diff >= 13'sd55) ? 6'd55 : fma_sub_diff[5:0];
+
+  reg [52:0]        s12_sig53_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s12_g_q, s12_st_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] s12_nexp_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s12_is_sub_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [5:0]         s12_sub_sh_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s12_sign_q, s12_sum_zero_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s12_kind_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               s12_ksign_q, s12_nv_q, s12_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         s12_rm_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    s12_sig53_q    <= fma_sig53_c;
+    s12_g_q        <= fma_unb_g_c;
+    s12_st_q       <= fma_unb_st_c;
+    s12_nexp_q     <= fma_nexp_c;
+    s12_is_sub_q   <= fma_is_sub_c;
+    s12_sub_sh_q   <= fma_sub_sh_c;
+    s12_sign_q     <= s11_sign_q;
+    s12_sum_zero_q <= s11_sum_zero_q;
+    s12_kind_q     <= s11_kind_q;
+    s12_ksign_q    <= s11_ksign_q;
+    s12_nv_q       <= s11_nv_q;
+    s12_is_sp_q    <= s11_is_sp_q;
+    s12_rm_q       <= s11_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // The addend that passes through, from E to the last rounding stage.  No
+  // reset, no enable and no register style: it may go into shift registers.
+  // --------------------------------------------------------------------------
+  localparam CD = 15;
+  wire [(CD+1)*63-1:0] cd_bus;
+  assign cd_bus[62:0] = e_raw_c_q;
+  genvar gc;
+  generate
+    for (gc = 0; gc < CD; gc = gc + 1) begin : g_cd
+      reg [62:0] c_q;
+      always @(posedge clk_i) c_q <= cd_bus[gc*63 +: 63];
+      assign cd_bus[(gc+1)*63 +: 63] = c_q;
+    end
+  endgenerate
+  wire [62:0] r2_raw_c = cd_bus[CD*63 +: 63]; // in step with the r2 flip-flops
+
+  // --------------------------------------------------------------------------
+  // r1: denormal shift and rounding decision
+  // --------------------------------------------------------------------------
+  wire [52:0]        r_sig53    = s12_sig53_q;
+  wire               r_g        = s12_g_q;
+  wire               r_st       = s12_st_q;
+  wire signed [12:0] r_nexp     = s12_nexp_q;
+  wire               r_is_sub   = s12_is_sub_q;
+  wire [5:0]         r_sub_sh   = s12_sub_sh_q;
+  wire               r_sign     = s12_sign_q;
+  wire               r_sum_zero = s12_sum_zero_q;
+  wire [2:0]         r_kind     = s12_kind_q;
+  wire               r_ksign    = s12_ksign_q;
+  wire               r_nv       = s12_nv_q;
+  wire               r_dz       = 1'b0;
+  wire               r_is_sp    = s12_is_sp_q;
+  wire [2:0]         r_rm       = s12_rm_q;
+
+  wire signed [12:0] r_bias = r_is_sp ? 13'sd127 : 13'sd1023;
+
+  // Single sticky-collecting 54b right shift.
+  wire [53:0] fma_sub_in54 = {r_sig53, r_g};
+  wire [53:0] sub_s0 = r_sub_sh[5] ? {32'd0, fma_sub_in54[53:32]} : fma_sub_in54;
+  wire        sub_t0 = r_sub_sh[5] && (|fma_sub_in54[31:0]);
+  wire [53:0] sub_s1 = r_sub_sh[4] ? {16'd0, sub_s0[53:16]}       : sub_s0;
+  wire        sub_t1 = sub_t0 || (r_sub_sh[4] && (|sub_s0[15:0]));
+  wire [53:0] sub_s2 = r_sub_sh[3] ? {8'd0,  sub_s1[53:8]}        : sub_s1;
+  wire        sub_t2 = sub_t1 || (r_sub_sh[3] && (|sub_s1[7:0]));
+  wire [53:0] sub_s3 = r_sub_sh[2] ? {4'd0,  sub_s2[53:4]}        : sub_s2;
+  wire        sub_t3 = sub_t2 || (r_sub_sh[2] && (|sub_s2[3:0]));
+  wire [53:0] sub_s4 = r_sub_sh[1] ? {2'd0,  sub_s3[53:2]}        : sub_s3;
+  wire        sub_t4 = sub_t3 || (r_sub_sh[1] && (|sub_s3[1:0]));
+  wire [53:0] fma_sub_sh54  = r_sub_sh[0] ? {1'b0, sub_s4[53:1]}  : sub_s4;
+  wire        fma_sub_stout = sub_t4 || (r_sub_sh[0] && sub_s4[0]);
+
+  wire [52:0]        fma_sig_raw_c = r_is_sub ? fma_sub_sh54[53:1] : r_sig53;
+  wire               fma_g_eff     = r_is_sub ? fma_sub_sh54[0]    : r_g;
+  wire               fma_st_eff    = r_is_sub ? (fma_sub_stout || r_st) : r_st;
+  wire signed [12:0] fma_bexp_out  = r_is_sub ? 13'sd0 : (r_nexp + r_bias);
+  wire               fma_ru_c      = fp_round_inc(r_rm, r_sign, fma_sig_raw_c[0], fma_g_eff, fma_st_eff);
+  wire               fma_inexact_c = fma_g_eff || fma_st_eff;
+
+  // RISC-V tininess-after-rounding boundary check when sub_sh == 1
+  wire fma_unb_all1   = r_is_sp ? (&r_sig53[23:0]) : (&r_sig53[52:0]);
+  wire fma_unb_ru     = fp_round_inc(r_rm, r_sign, r_sig53[0], r_g, r_st);
+  wire fma_not_tiny_c = fma_unb_all1 && fma_unb_ru;
+  wire fma_sub1_c     = r_is_sub && (r_sub_sh == 6'd1);
+
+  reg [52:0]        r1_sig_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] r1_bexp_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               r1_ru_q, r1_inexact_q, r1_not_tiny_q, r1_sub1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               r1_sign_q, r1_sum_zero_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         r1_kind_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               r1_ksign_q, r1_nv_q, r1_dz_q, r1_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         r1_rm_q;        /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    r1_sig_q      <= fma_sig_raw_c;
+    r1_bexp_q     <= fma_bexp_out;
+    r1_ru_q       <= fma_ru_c;
+    r1_inexact_q  <= fma_inexact_c;
+    r1_not_tiny_q <= fma_not_tiny_c;
+    r1_sub1_q     <= fma_sub1_c;
+    r1_sign_q     <= r_sign;
+    r1_sum_zero_q <= r_sum_zero;
+    r1_kind_q     <= r_kind;
+    r1_ksign_q    <= r_ksign;
+    r1_nv_q       <= r_nv;
+    r1_dz_q       <= r_dz;
+    r1_is_sp_q    <= r_is_sp;
+    r1_rm_q       <= r_rm;
+  end
+
+  // --------------------------------------------------------------------------
+  // r2: increment
+  // --------------------------------------------------------------------------
+  wire [53:0]        r1_sig_inc = {1'b0, r1_sig_q} + {53'd0, r1_ru_q};
+  wire signed [12:0] r1_bexp_p1 = r1_bexp_q + 13'sd1;
+
+  reg [53:0]        r2_sig_inc_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg signed [12:0] r2_bexp_q, r2_bexp_p1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               r2_inexact_q, r2_not_tiny_q, r2_sub1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               r2_sign_q, r2_sum_zero_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         r2_kind_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               r2_ksign_q, r2_nv_q, r2_dz_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg r2_is_sp0_q, r2_is_sp1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         r2_rm_q;        /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    r2_sig_inc_q  <= r1_sig_inc;
+    r2_bexp_p1_q  <= r1_bexp_p1;
+    r2_bexp_q     <= r1_bexp_q;
+    r2_inexact_q  <= r1_inexact_q;
+    r2_not_tiny_q <= r1_not_tiny_q;
+    r2_sub1_q     <= r1_sub1_q;
+    r2_sign_q     <= r1_sign_q;
+    r2_sum_zero_q <= r1_sum_zero_q;
+    r2_kind_q     <= r1_kind_q;
+    r2_ksign_q    <= r1_ksign_q;
+    r2_nv_q       <= r1_nv_q;
+    r2_dz_q       <= r1_dz_q;
+    r2_is_sp0_q   <= r1_is_sp_q;
+    r2_is_sp1_q   <= r1_is_sp_q;
+    r2_rm_q       <= r1_rm_q;
+  end
+
+  // --------------------------------------------------------------------------
+  // r3: pack
+  // --------------------------------------------------------------------------
+  wire               fma_sub_to_n  = (r2_bexp_q == 13'sd0) && (r2_is_sp0_q ? r2_sig_inc_q[23] : r2_sig_inc_q[52]);
+  wire               fma_n_carry   = (r2_bexp_q != 13'sd0) && (r2_is_sp0_q ? r2_sig_inc_q[24] : r2_sig_inc_q[53]);
+  wire signed [12:0] fma_fexp      = (fma_sub_to_n || fma_n_carry) ? r2_bexp_p1_q : r2_bexp_q;
+  wire [51:0]        fma_ffrac_dp  = fma_n_carry ? r2_sig_inc_q[52:1] : r2_sig_inc_q[51:0];
+  wire [22:0]        fma_ffrac_sp  = fma_n_carry ? r2_sig_inc_q[23:1] : r2_sig_inc_q[22:0];
+
+  wire               fma_ovf       = fma_fexp >= (r2_is_sp0_q ? 13'sd255 : 13'sd2047);
+  wire               fma_ovf_inf   = (r2_rm_q == 3'b000) || (r2_rm_q == 3'b100) ||
+                                     ((r2_rm_q == 3'b011) && !r2_sign_q) ||
+                                     ((r2_rm_q == 3'b010) &&  r2_sign_q);
+  wire               fma_is_tiny   = (fma_fexp == 13'sd0) || (r2_sub1_q && (fma_fexp == 13'sd1) && !r2_not_tiny_q);
+  wire               fma_uf        = fma_is_tiny && r2_inexact_q;
+  wire               fma_nx        = r2_inexact_q || fma_ovf;
+
+  // The special result of kind r2_kind_q in the format sp.
+  function [63:0] special;
+    input [2:0]  kind;
+    input        sgn;
+    input        sp;
+    input [62:0] c;
+    begin
+      case (kind)
+        K_QNAN:  special = sp ? 64'hFFFF_FFFF_7FC0_0000 : 64'h7FF8_0000_0000_0000;
+        K_INF:   special = sp ? {32'hFFFFFFFF, sgn, 8'hFF, 23'd0} : {sgn, 11'h7FF, 52'd0};
+        K_ZERO:  special = sp ? {32'hFFFFFFFF, sgn, 31'd0} : {sgn, 63'd0};
+        default: special = sp ? {32'hFFFFFFFF, sgn, c[30:0]} : {sgn, c[62:0]};
+      endcase
+    end
+  endfunction
+
+  wire [63:0] r2_special = special(r2_kind_q, r2_ksign_q, r2_is_sp1_q, r2_raw_c);
+
+  reg [63:0] fma_res_c;
+  reg [4:0]  fma_fflags_c;
+  always @(*) begin
+    fma_fflags_c = 5'd0;
+    if (r2_kind_q != K_NONE) begin
+      fma_res_c    = r2_special;
+      fma_fflags_c = {r2_nv_q, r2_dz_q, 3'b000};
+    end else if (r2_sum_zero_q) begin
+      // Exact cancellation zero: -0.0 in RDN, +0.0 otherwise (IEEE-754 §6.3)
+      fma_res_c    = r2_is_sp1_q ? {32'hFFFFFFFF, (r2_rm_q == 3'b010), 31'd0} : {(r2_rm_q == 3'b010), 63'd0};
+      fma_fflags_c = 5'd0;
+    end else if (fma_ovf) begin
+      if (fma_ovf_inf)
+        fma_res_c = r2_is_sp1_q ? {32'hFFFFFFFF, r2_sign_q, 8'hFF, 23'd0} :
+                                  {r2_sign_q, 11'h7FF, 52'd0};
+      else
+        fma_res_c = r2_is_sp1_q ? {32'hFFFFFFFF, r2_sign_q, 8'hFE, 23'h7F_FFFF} :
+                                  {r2_sign_q, 11'h7FE, 52'hF_FFFF_FFFF_FFFF};
+      fma_fflags_c = 5'b00101; // OF | NX
+    end else begin
+      fma_res_c    = r2_is_sp1_q ? {32'hFFFFFFFF, r2_sign_q, fma_fexp[7:0], fma_ffrac_sp} :
+                                   {r2_sign_q, fma_fexp[10:0], fma_ffrac_dp};
+      fma_fflags_c = {3'b000, fma_uf, fma_nx};
+    end
+  end
+
+  reg [63:0] r3_res_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0]  r3_fflags_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  always @(posedge clk_i) begin
+    r3_res_q    <= fma_res_c;
+    r3_fflags_q <= fma_fflags_c;
+  end
+
+  // --------------------------------------------------------------------------
+  // Exit multiplexer
+  // --------------------------------------------------------------------------
+  // The one-hot source of slot 0, a copy for each half of the word.
+  (* dont_touch = "true" *) reg [4:0] x_src0_q, x_src1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  always @(posedge clk_i) begin
+    x_src0_q <= m_src_bus[5 +: 5];
+    x_src1_q <= m_src_bus[5 +: 5];
+  end
+
+  assign resp_data_o[31:0]  = {32{x_src0_q[X_RND]}} & r3_res_q[31:0];
+  assign resp_data_o[63:32] = {32{x_src1_q[X_RND]}} & r3_res_q[63:32];
+  assign resp_fflags_o      = {5{x_src0_q[X_RND]}} & r3_fflags_q;
 
 endmodule
 
