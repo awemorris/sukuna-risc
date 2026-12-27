@@ -236,6 +236,7 @@ module sukuna_thread_pipe #(
   wire            ex_int_en_l0, ex_int_en_l1, ex_ma_en_l0, ex_ma_en_l1;
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
+  wire [4:0]      ex_l0_seq, ex_l1_seq;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
   wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
@@ -572,7 +573,9 @@ module sukuna_thread_pipe #(
     .ex_fwd_sel_l1_rs2_o  (fwd_sel_l1_rs2),
     .ex_fwd_sel_fpr_rs1_o (fwd_sel_fpr_rs1),
     .ex_fwd_sel_fpr_rs2_o (fwd_sel_fpr_rs2),
-    .ex_fwd_sel_fpr_rs3_o (fwd_sel_fpr_rs3)
+    .ex_fwd_sel_fpr_rs3_o (fwd_sel_fpr_rs3),
+    .ex_l0_seq_o          (ex_l0_seq),
+    .ex_l1_seq_o          (ex_l1_seq)
   );
 
   // --------------------------------------------------------------------------
@@ -647,6 +650,8 @@ module sukuna_thread_pipe #(
     .l1_is_sys_i           (ex_l1_is_sys),
     .l0_uses_gpr_rs2_i     (ex_l0_uses_gpr_rs2),
     .l0_writes_gpr_i       (ex_l0_writes_gpr),
+    .l0_seq_i              (ex_l0_seq),
+    .l1_seq_i              (ex_l1_seq),
     .fpr_src1_i            (ex_l0_fpr_src1),
     .fpr_src2_i            (ex_l0_fpr_src2),
     .fpr_src3_i            (ex_l0_fpr_src3),

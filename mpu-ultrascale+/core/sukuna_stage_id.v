@@ -167,7 +167,9 @@ module sukuna_stage_id #(
   output reg  [1:0]       ex_fwd_sel_l1_rs2_o,
   output reg  [1:0]       ex_fwd_sel_fpr_rs1_o,
   output reg  [1:0]       ex_fwd_sel_fpr_rs2_o,
-  output reg  [1:0]       ex_fwd_sel_fpr_rs3_o
+  output reg  [1:0]       ex_fwd_sel_fpr_rs3_o,
+  output reg  [4:0]       ex_l0_seq_o,
+  output reg  [4:0]       ex_l1_seq_o
 );
 
   // GPR Read Addresses (straight from IF2 FFs)
@@ -444,6 +446,12 @@ module sukuna_stage_id #(
   wire next_ma_en_l0  = issue_s0 && d0_is_ma;
   wire next_ma_en_l1  = issue_s1 && d1_is_ma;
 
+  reg [4:0] issue_seq_q;
+  wire [4:0] seq_p1 = issue_seq_q + 5'd1;
+  wire [4:0] seq_p2 = issue_seq_q + 5'd2;
+  wire       fire_s0 = !flush_i && !stall_i && !id_load_use_stall_o && issue_s0;
+  wire       fire_s1 = !flush_i && !stall_i && !id_load_use_stall_o && issue_s1;
+
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       ex_l0_valid_o        <= 1'b0;
@@ -518,7 +526,15 @@ module sukuna_stage_id #(
       ex_fwd_sel_fpr_rs1_o <= FWD_NONE;
       ex_fwd_sel_fpr_rs2_o <= FWD_NONE;
       ex_fwd_sel_fpr_rs3_o <= FWD_NONE;
+      ex_l0_seq_o          <= 5'd0;
+      ex_l1_seq_o          <= 5'd0;
+      issue_seq_q          <= 5'd0;
     end else begin
+      if (fire_s0 && fire_s1) begin
+        issue_seq_q <= seq_p2;
+      end else if (fire_s0 || fire_s1) begin
+        issue_seq_q <= seq_p1;
+      end
       ex_l0_valid_o  <= !flush_i && (stall_i ? ex_l0_valid_o  : (issue_s0 && !id_load_use_stall_o));
       ex_l1_valid_o  <= !flush_i && (stall_i ? ex_l1_valid_o  : (issue_s1 && !id_load_use_stall_o));
       ex_int_en_l0_o <= !flush_i && (stall_i ? ex_int_en_l0_o : (next_int_en_l0 && !id_load_use_stall_o));
@@ -596,6 +612,8 @@ module sukuna_stage_id #(
         ex_fwd_sel_fpr_rs1_o <= sel_fpr_rs1_comb;
         ex_fwd_sel_fpr_rs2_o <= sel_fpr_rs2_comb;
         ex_fwd_sel_fpr_rs3_o <= sel_fpr_rs3_comb;
+        ex_l0_seq_o          <= (issue_s0 && issue_s1 && if2_slot1_is_older_i) ? seq_p1 : issue_seq_q;
+        ex_l1_seq_o          <= (issue_s0 && issue_s1 && !if2_slot1_is_older_i) ? seq_p1 : issue_seq_q;
       end
     end
   end

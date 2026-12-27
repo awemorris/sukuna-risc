@@ -29,6 +29,7 @@ module sukuna_agu_eu #(
   // Dispatched from ID/RF (Slot 0/1 MA)
   input  wire                   req_valid_i,
   input  wire [XLEN-1:0]        req_pc_i,
+  input  wire [4:0]             req_seq_i,
   input  wire [7:0]             req_op_i,
   input  wire [4:0]             req_rd_i,
   input  wire [XLEN-1:0]        req_base_i,
@@ -118,6 +119,7 @@ module sukuna_agu_eu #(
   // Output to Writeback Stage
   output wire                   resp_valid_o,
   output wire [XLEN-1:0]        resp_pc_o,
+  output wire [4:0]             resp_seq_o,
   output wire [4:0]             resp_rd_o,
   output wire [XLEN-1:0]        resp_rdata_o,
   output wire                   resp_writes_fpr_o,
@@ -204,6 +206,7 @@ module sukuna_agu_eu #(
   reg                     s0_is_store_amo_q;
   reg                     s0_misaligned_q;
   reg [XLEN-1:0]          s0_pc_q;
+  reg [4:0]               s0_seq_q;
   reg [7:0]               s0_op_q;
   reg [4:0]               s0_rd_q;
   reg                     s0_rd_gpr_nz_q;
@@ -226,6 +229,7 @@ module sukuna_agu_eu #(
   reg                     s1_is_store_amo_q;
   reg                     s1_misaligned_q;
   reg [XLEN-1:0]          s1_pc_q;           /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0]               s1_seq_q;
   reg [7:0]               s1_op_q;           /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [4:0]               s1_rd_q;           /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     s1_rd_gpr_nz_q;
@@ -280,6 +284,9 @@ module sukuna_agu_eu #(
   // --------------------------------------------------------------------------
   reg                     s2a_valid_q;
   reg [XLEN-1:0]          s2a_pc_q;
+  reg [4:0]               s2a_seq_q;
+  reg [4:0]               s2a_exc_seq_q;
+  reg [4:0]               cbo_seq_q;
   reg                     s2a_rd_gpr_nz_q;
   reg                     s2a_writes_fpr_q;
   reg [7:0]               s2a_op_q;
@@ -309,6 +316,7 @@ module sukuna_agu_eu #(
   // --------------------------------------------------------------------------
   reg                     s2b_valid_q;             /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]          s2b_pc_q;                /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0]               s2b_seq_q;
   reg                     s2b_tlb_hit_q;
   reg                     s2b_tlb_fault_q;
   reg                     s2b_tlb_acc_fault_q;
@@ -629,6 +637,7 @@ module sukuna_agu_eu #(
   // WB Output Holding Registers
   reg                     buf_valid_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]          buf_pc_q;          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0]               buf_seq_q;
   (* max_fanout = 8 *) reg [63:0] buf_raw_data_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [4:0]               buf_rd_q;          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     buf_writes_fpr_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -673,6 +682,7 @@ module sukuna_agu_eu #(
   assign resp_valid_o      = buf_valid_q;
   assign resp_writes_fpr_o = buf_writes_fpr_q;
   assign resp_pc_o         = buf_pc_q;
+  assign resp_seq_o        = buf_seq_q;
   assign resp_rd_o         = buf_rd_q;
   assign resp_rdata_o      = buf_raw_data_q;
   assign resp_exc_o        = buf_exc_q;
@@ -772,6 +782,7 @@ module sukuna_agu_eu #(
       s0_is_store_amo_q <= 1'b0;
       s0_misaligned_q   <= 1'b0;
       s0_pc_q           <= {XLEN{1'b0}};
+      s0_seq_q          <= 5'd0;
       s0_op_q           <= 8'd0;
       s0_rd_q           <= 5'd0;
       s0_rd_gpr_nz_q    <= 1'b0;
@@ -791,6 +802,7 @@ module sukuna_agu_eu #(
       s1_is_store_amo_q   <= 1'b0;
       s1_misaligned_q     <= 1'b0;
       s1_pc_q             <= {XLEN{1'b0}};
+      s1_seq_q            <= 5'd0;
       s1_op_q             <= 8'd0;
       s1_rd_q             <= 5'd0;
       s1_rd_gpr_nz_q      <= 1'b0;
@@ -802,11 +814,14 @@ module sukuna_agu_eu #(
 
       s2a_exc_q           <= 1'b0;
       s2a_exc_pc_q        <= {XLEN{1'b0}};
+      s2a_exc_seq_q       <= 5'd0;
+      cbo_seq_q           <= 5'd0;
       s2a_exc_cause_q     <= 6'd0;
       s2a_exc_tval_q      <= {XLEN{1'b0}};
 
       s2a_valid_q         <= 1'b0;
       s2a_pc_q            <= {XLEN{1'b0}};
+      s2a_seq_q           <= 5'd0;
       s2a_rd_gpr_nz_q     <= 1'b0;
       s2a_writes_fpr_q    <= 1'b0;
       s2a_op_q            <= 8'd0;
@@ -833,6 +848,7 @@ module sukuna_agu_eu #(
 
       s2b_valid_q             <= 1'b0;
       s2b_pc_q                <= {XLEN{1'b0}};
+      s2b_seq_q               <= 5'd0;
       s2b_tlb_hit_q           <= 1'b0;
       s2b_tlb_fault_q         <= 1'b0;
       s2b_tlb_acc_fault_q     <= 1'b0;
@@ -869,6 +885,7 @@ module sukuna_agu_eu #(
 
       buf_valid_q      <= 1'b0;
       buf_pc_q         <= {XLEN{1'b0}};
+      buf_seq_q        <= 5'd0;
       buf_raw_data_q   <= 64'd0;
       buf_rd_q         <= 5'd0;
       buf_writes_fpr_q <= 1'b0;
@@ -918,36 +935,41 @@ module sukuna_agu_eu #(
       // BUF capture
       if (s2a_exc_q) begin
         buf_pc_q    <= s2a_exc_pc_q;
+        buf_seq_q   <= s2a_exc_seq_q;
         buf_rd_q    <= 5'd0;
         buf_cause_q <= s2a_exc_cause_q;
         buf_tval_q  <= s2a_exc_tval_q;
       end else if (buf_data_en) begin
         buf_raw_data_q <= s2_next_buf_data;
         buf_pc_q       <= s2b_pc_q;
+        buf_seq_q      <= s2b_seq_q;
         buf_rd_q       <= s2b_rd_q;
         buf_cause_q    <= s2_exc_cause;
         buf_tval_q     <= s2b_vaddr_q;
       end else if (cbo_active_q) begin
         buf_pc_q       <= cbo_pc_q;
+        buf_seq_q      <= cbo_seq_q;
         buf_rd_q       <= 5'd0;
       end
       buf_valid_q      <= buf_next_val;
       buf_exc_q        <= buf_next_exc;
       buf_writes_fpr_q <= buf_from_s2b && !s2b_resp_err && s2b_writes_fpr_q;
 
-      // S1 exception 1-cycle register (decouple 134-bit payload CE from s1_has_exc)
+      // S1 exception 1-cycle register
       s2a_exc_q <= s1_has_exc;
       if (s1_valid_q) begin
         s2a_exc_pc_q    <= s1_pc_q;
+        s2a_exc_seq_q   <= s1_seq_q;
         s2a_exc_cause_q <= s1_exc_cause;
         s2a_exc_tval_q  <= s1_vaddr_full;
       end
 
-      // Zicbom CBO datapath & handshake (FF-only start from S2B after DTLB check!)
+      // Zicbom CBO datapath & handshake
       if (s2b_cbo_start) begin
         cbo_op_q       <= s2b_cbo_op_q;
         cbo_line_q     <= s2b_paddr_w_q[PADDR_WIDTH-1:6];
         cbo_pc_q       <= s2b_pc_q;
+        cbo_seq_q      <= s2b_seq_q;
         cbo_active_q   <= 1'b1;
         cbo_check_q    <= 1'b1;
         cbo_req_sent_q <= 1'b0;
@@ -1105,6 +1127,7 @@ module sukuna_agu_eu #(
       if ((agu_state_q == S_AGU_IDLE) && s2b_free && !(s2b_valid_q && s2b_is_serial_q) && !s2b_sc_start && !s2b_cbo_start) begin
         if (s2a_valid_q) begin
           s2b_pc_q            <= s2a_pc_q;
+          s2b_seq_q           <= s2a_seq_q;
           s2b_is_word_amo_q   <= 1'b0;
           s2b_rd_gpr_nz_q     <= s2a_rd_gpr_nz_q;
           s2b_op_q            <= s2a_op_q;
@@ -1128,6 +1151,7 @@ module sukuna_agu_eu #(
           store_paddr_w_q     <= dtlb_paddr_w_i;
           amo_wdata_q         <= s1_wdata_q;
           s2b_pc_q            <= s1_pc_q;
+          s2b_seq_q           <= s1_seq_q;
           s2b_is_word_amo_q   <= (s1_op_q[1:0] == 2'b10);
           s2b_rd_gpr_nz_q     <= s1_rd_gpr_nz_q;
           s2b_op_q            <= s1_op_q;
@@ -1153,6 +1177,7 @@ module sukuna_agu_eu #(
       // Decoupled S2A datapath capture (free of DTLB hit/fault & s1_launch_s2)
       if ((agu_state_q == S_AGU_IDLE) && (!s2a_valid_q || s2b_free)) begin
         s2a_pc_q            <= s1_pc_q;
+        s2a_seq_q           <= s1_seq_q;
         s2a_rd_gpr_nz_q     <= s1_rd_gpr_nz_q;
         s2a_writes_fpr_q    <= s1_writes_fpr;
         s2a_op_q            <= s1_op_q;
@@ -1210,6 +1235,7 @@ module sukuna_agu_eu #(
         s1_is_store_amo_q <= s0_valid_q ? s0_is_store_amo_q : (req_is_cbo ? 1'b0 : req_is_st_amo);
         s1_misaligned_q   <= s0_valid_q ? s0_misaligned_q   : calc_misaligned;
         s1_pc_q           <= s0_valid_q ? s0_pc_q           : req_pc_i;
+        s1_seq_q          <= s0_valid_q ? s0_seq_q          : req_seq_i;
         s1_op_q           <= s0_valid_q ? s0_op_q           : req_op_i;
         s1_rd_q           <= s0_valid_q ? s0_rd_q           : req_rd_i;
         s1_rd_gpr_nz_q    <= s0_valid_q ? s0_rd_gpr_nz_q    : req_rd_gpr_nz;
@@ -1231,6 +1257,7 @@ module sukuna_agu_eu #(
         s0_is_store_amo_q <= req_is_cbo ? 1'b0 : req_is_st_amo;
         s0_misaligned_q   <= calc_misaligned;
         s0_pc_q           <= req_pc_i;
+        s0_seq_q          <= req_seq_i;
         s0_op_q           <= req_op_i;
         s0_rd_q           <= req_rd_i;
         s0_rd_gpr_nz_q    <= req_rd_gpr_nz;

@@ -194,6 +194,28 @@ module sukuna_stage_if2 #(
   wire _unused = &{1'b0, _unused_hart, s_taken_lo_q, 1'b0};
 
 `ifndef SYNTHESIS
+  function automatic fn_chk_pair_blk(input [31:0] i0, input [31:0] i1);
+    reg [6:0] op0, op1, f7_0;
+    reg [2:0] f3_0, f3_1;
+    reg       alu0, ld1, st1, raw, waw;
+    begin
+      op0  = i0[6:0]; f3_0 = i0[14:12]; f7_0 = i0[31:25];
+      op1  = i1[6:0]; f3_1 = i1[14:12];
+      alu0 = (op0 == 7'b0110111) || (op0 == 7'b0010111) ||
+             ((op0 == 7'b0010011) && (f3_0 != 3'b001) && (f3_0 != 3'b101)) ||
+             ((op0 == 7'b0011011) && (f3_0 == 3'b000)) ||
+             ((op0 == 7'b0110011) && (f3_0 != 3'b001) && (f3_0 != 3'b101) &&
+              ((f7_0 == 7'b0000000) || ((f7_0 == 7'b0100000) && (f3_0 == 3'b000)))) ||
+             ((op0 == 7'b0111011) && (f3_0 == 3'b000) &&
+              ((f7_0 == 7'b0000000) || (f7_0 == 7'b0100000)));
+      ld1  = (op1 == 7'b0000011) && (f3_1 != 3'b111);
+      st1  = (op1 == 7'b0100011) && !f3_1[2];
+      raw  = (i0[11:7] != 5'd0) && ((i1[19:15] == i0[11:7]) || (st1 && (i1[24:20] == i0[11:7])));
+      waw  = ld1 && (i0[11:7] != 5'd0) && (i0[11:7] == i1[11:7]);
+      fn_chk_pair_blk = alu0 && (ld1 || st1) && !raw && !waw;
+    end
+  endfunction
+
   always @(posedge clk_i) begin
     if (rst_ni && !flush_i && !stall_i) begin
       if (eff_v0 && eff_v1) begin
@@ -206,6 +228,14 @@ module sukuna_stage_if2 #(
           $display("ERROR [sukuna_stage_if2 hart %0d]: non-contiguous odd pair pc1=0x%h pc0=0x%h",
                    HART_ID, reg_pc1_q, reg_pc0_q);
           $fatal(1, "sukuna_stage_if2: non-contiguous odd pair");
+        end
+        if (!slot1_is_older_q && !reg_fault0_q && !reg_acc_fault0_q && !reg_fault1_q && !reg_acc_fault1_q) begin
+          if (reg_can_pair_even_q !== fn_chk_pair_blk(reg_inst0_q, reg_inst1_q)) begin
+            $display("ERROR [sukuna_stage_if2 hart %0d]: parity can_pair mismatch got=%b exp=%b i0=0x%h i1=0x%h pc0=0x%h",
+                     HART_ID, reg_can_pair_even_q, fn_chk_pair_blk(reg_inst0_q, reg_inst1_q),
+                     reg_inst0_q, reg_inst1_q, reg_pc0_q);
+            $fatal(1, "sukuna_stage_if2: parity can_pair mismatch");
+          end
         end
       end
     end

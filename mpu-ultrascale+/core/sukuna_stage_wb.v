@@ -153,8 +153,8 @@ module sukuna_stage_wb #(
   assign sfence_valid_o  = !l0_exc_i && !irq_taken && l0_sfence_i;
   assign fence_i_valid_o = !l0_exc_i && !irq_taken && l0_fence_i_i;
 
-  // Trap / Flush PC generation (l1_exc_i always implies older_is_l1=1 -> decouples br_misal_q from medeleg_q!)
-  wire [5:0] exc_cause_only = l1_exc_i ? l1_cause_i : l0_cause_i;
+  // Trap / Flush PC generation (symmetric older-first priority)
+  wire [5:0] exc_cause_only = (lane1_has_trap && (!lane0_has_trap || older_is_l1)) ? l1_cause_i : l0_cause_i;
   assign trap_valid_o     = lane0_has_trap || lane1_has_trap || irq_taken;
   assign trap_is_irq_o    = irq_taken;
   assign trap_irq_deleg_o = l0_force_irq_i ? l0_force_irq_deleg_i : interrupt_deleg_i;
@@ -191,11 +191,6 @@ module sukuna_stage_wb #(
         eq_wb_mismatches_q <= eq_wb_mismatches_q + 64'd1;
         $display("ERROR [stage_wb] invariant violated: l0_hold_i=1 with ma_busy_i=0");
         $fatal(1, "stage_wb l0_hold_i without ma_busy_i failed");
-      end
-      if (l1_exc_i && !older_is_l1) begin
-        eq_wb_mismatches_q <= eq_wb_mismatches_q + 64'd1;
-        $display("ERROR [stage_wb] invariant violated: l1_exc_i=1 with older_is_l1=0");
-        $fatal(1, "stage_wb l1_exc_i without older_is_l1 failed");
       end
     end
   end

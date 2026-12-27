@@ -88,6 +88,8 @@ module sukuna_stage_ex #(
   input  wire                   l1_is_sys_i,
   input  wire                   l0_uses_gpr_rs2_i,
   input  wire                   l0_writes_gpr_i,
+  input  wire [4:0]             l0_seq_i,
+  input  wire [4:0]             l1_seq_i,
 
   // Floating-Point Register File Inputs
   input  wire [XLEN-1:0]        fpr_src1_i,
@@ -745,6 +747,10 @@ module sukuna_stage_ex #(
   wire [4:0]      ma_out_rd;
   wire [5:0]      ma_out_cause;
 
+  wire [4:0]      m_seq   = slot1_is_older_i ? l1_seq_i : l0_seq_i;
+  wire [4:0]      ma_seq  = ma_en_l0_i ? l0_seq_i : l1_seq_i;
+  wire [4:0]      ma_out_seq;
+
   sukuna_agu_eu #(
     .XLEN       (XLEN),
     .VADDR_WIDTH(VADDR_WIDTH),
@@ -755,6 +761,7 @@ module sukuna_stage_ex #(
     .trap_flush_i          (trap_flush_i),
     .req_valid_i           (ma_req_valid),
     .req_pc_i              (ma_pc),
+    .req_seq_i             (ma_seq),
     .req_op_i              (ma_op),
     .req_rd_i              (ma_rd),
     .req_base_i            (ma_base),
@@ -828,6 +835,7 @@ module sukuna_stage_ex #(
     .cbo_resp_valid_i      (cbo_resp_valid_i),
     .resp_valid_o          (ma_out_valid),
     .resp_pc_o             (ma_out_pc),
+    .resp_seq_o            (ma_out_seq),
     .resp_rd_o             (ma_out_rd),
     .resp_rdata_o          (ma_out_rdata),
     .resp_writes_fpr_o     (ma_out_writes_fpr),
@@ -861,6 +869,7 @@ module sukuna_stage_ex #(
   reg [2:0]      wb_l0_wait_seq_q;
   reg            wb_hold_cap_q;
   reg [XLEN-1:0] wb_hold_pc_q;
+  reg [4:0]      wb_hold_seq_q;
   reg [4:0]      wb_hold_rd_q;
   reg [XLEN-1:0] wb_hold_data_q;
   wire [2:0]     ma_issue_seq, ma_safe_seq;
@@ -915,6 +924,7 @@ module sukuna_stage_ex #(
   reg [5:0]      l0_force_irq_cause_q;
   reg            l0_force_irq_deleg_q;
   reg [XLEN-1:0] int_pc_q;
+  reg [4:0]      int_wb_seq_q;
   reg [XLEN-1:0] int_pc_plus4_q;
   reg [XLEN-1:0] l0_tval_q;
 
@@ -924,6 +934,7 @@ module sukuna_stage_ex #(
       wb_l0_wait_seq_q     <= 3'd0;
       wb_hold_cap_q        <= 1'b0;
       wb_hold_pc_q         <= {XLEN{1'b0}};
+      wb_hold_seq_q        <= 5'd0;
       wb_hold_rd_q         <= 5'd0;
       wb_hold_data_q       <= {XLEN{1'b0}};
       ma_wb_cap_vld_q      <= 1'b0;
@@ -952,6 +963,7 @@ module sukuna_stage_ex #(
       l0_force_irq_cause_q <= 6'd0;
       l0_force_irq_deleg_q <= 1'b0;
       int_pc_q             <= {XLEN{1'b0}};
+      int_wb_seq_q         <= 5'd0;
       int_pc_plus4_q       <= 64'd4;
       l0_tval_q            <= {XLEN{1'b0}};
     end else begin
@@ -964,6 +976,7 @@ module sukuna_stage_ex #(
         if (!wb_hold_cap_q) begin
           wb_hold_cap_q  <= 1'b1;
           wb_hold_pc_q   <= int_pc_q;
+          wb_hold_seq_q  <= int_wb_seq_q;
           wb_hold_rd_q   <= int_out_rd;
           wb_hold_data_q <= int_out_result;
         end
@@ -1007,6 +1020,7 @@ module sukuna_stage_ex #(
       l0_force_irq_deleg_q <= interrupt_deleg_i;
       if (!int_busy && !wb_hold) begin
         int_pc_q           <= m_pc;
+        int_wb_seq_q       <= m_seq;
         int_pc_plus4_q     <= jump_link_pc;
       end
       l0_tval_q            <= priv_tval;
@@ -1089,6 +1103,9 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_force_irq_cause_o = l0_force_irq_cause_q;
   assign ex_wb_l0_force_irq_deleg_o = l0_force_irq_deleg_q;
 
+  wire [4:0] int_wb_seq  = wb_hold_cap_q ? wb_hold_seq_q : int_wb_seq_q;
+  wire [4:0] wb_seq_diff = int_wb_seq - ma_out_seq;
+
   assign ex_wb_l1_valid_o      = ma_out_valid;
   assign ex_wb_l1_pc_o         = ma_out_pc;
   assign ex_wb_l1_rd_o         = ma_out_rd;
@@ -1097,7 +1114,20 @@ module sukuna_stage_ex #(
   assign ex_wb_l1_cause_o      = ma_out_cause;
   assign ex_wb_l1_tval_o       = ma_out_tval;
   assign ex_wb_l1_writes_fpr_o = ma_out_writes_fpr;
-  assign ex_wb_slot1_older_o   = ma_out_valid;
+  assign ex_wb_slot1_older_o   = ma_out_valid && (!int_wb_valid || ((wb_seq_diff != 5'd0) && !wb_seq_diff[4]));
+
+`ifndef SYNTHESIS
+  wire [4:0] wb_seq_abs = wb_seq_diff[4] ? (~wb_seq_diff + 5'd1) : wb_seq_diff;
+  always @(posedge clk_i) begin
+    if (rst_ni && ma_out_valid && int_wb_valid && !wb_hold) begin
+      if (wb_seq_diff == 5'd0 || wb_seq_abs >= 5'd16) begin
+        $display("ERROR [stage_ex]: invalid 5-bit issue_seq diff=%0d (int=%0d ma=%0d)",
+                 wb_seq_diff, int_wb_seq, ma_out_seq);
+        $fatal(1, "stage_ex 5-bit issue_seq range violated");
+      end
+    end
+  end
+`endif
 
   wire _unused = &{1'b0, stall_i, fp_resp_wgpr_i, l0_use_imm_i, l0_use_pc_i, fp_out_valid_q,
                    cmp_lt, fp_commit_rd, fp_commit_data,
