@@ -64,6 +64,13 @@
     .endr
     .endm
 
+    /* independent loads of the warm line at a0 */
+    .macro lfill n
+    .rept \n
+    ld      a5, 0(a0)
+    .endr
+    .endm
+
     .section .text.start
     .globl _start
 _start:
@@ -746,7 +753,8 @@ main:
     .endr
     .endr
 
-/* D10: every load width to every kind of consumer at distance 1..5 */
+/* D10: every load width to every kind of consumer at distance 1..6, with
+ * independent loads in between (integer instructions would stop behind the load) */
     li      a7, 10
     li      a0, SCRATCH + 0x700
     li      t0, PATTERN
@@ -774,7 +782,7 @@ main:
     li      a4, 5
     li      t1, 0
     \op     t1, 0(a2)
-    fill    \d - 1
+    lfill   \d - 1
     .ifc \use, rs1
     addi    a3, t1, 1
     expect  a3, \val + 1
@@ -795,7 +803,7 @@ main:
     .ifc \use, branch
     li      a3, \val
     \op     t1, 0(a2)
-    fill    \d - 1
+    lfill   \d - 1
     bne     t1, a3, fail
     .endif
     .endm
@@ -804,12 +812,12 @@ main:
     line    \miss
     li      t1, 0
     ld      t1, 8(a2)
-    fill    \d - 1
+    lfill   \d - 1
     ld      a3, 0(t1)
     expect  a3, 0x1234
     line    \miss
     ld      t1, 8(a2)
-    fill    \d - 1
+    lfill   \d - 1
     li      a3, 0x4321
     sd      a3, 8(t1)
     ld      a3, 8(t1)
@@ -819,7 +827,7 @@ main:
     .macro d10f op, val, fmt, miss, d, use
     line    \miss
     \op     fa1, 0(a2)
-    fill    \d - 1
+    lfill   \d - 1
     .ifc \use, mv
     fmv.x.d a3, fa1
     .endif
@@ -843,7 +851,7 @@ main:
     .endm
 
     .irp miss, 0, 1
-    .irp d, 1, 2, 3, 4, 5
+    .irp d, 1, 2, 3, 4, 5, 6
     .irp use, rs1, rs2, both, data, branch
     d10i    lb,  0xffffffffffffff88, \miss, \d, \use
     d10i    lbu, 0x88, \miss, \d, \use
@@ -879,10 +887,10 @@ main:
     expect  a3, 0xffffffff81828384
 
     /* Two loads of one register, and a load of another between them */
-    .irp d, 0, 1, 2, 3, 4, 5
+    .irp d, 0, 1, 2, 3, 4, 5, 6
     cold    a2
     ld      t1, 0(a2)
-    fill    \d
+    lfill   \d
     ld      t2, 0(a0)
     ld      t1, 8(a0)
     add     a3, t1, x0
@@ -891,11 +899,43 @@ main:
     expect  t2, PATTERN
     cold    a2
     ld      t1, 8(a0)
-    fill    \d
+    lfill   \d
     ld      t2, 16(a2)
     ld      t1, 0(a2)
     addi    a3, t1, 1
     expect  a3, PATTERN + 1
+    .endr
+
+    /* An FP result older than a missing FP load is bypassed while the load
+     * waits (fa4 = 1.0, so ft1 = 2.0 and ft2 = 4.0) */
+    .macro d10w k, d
+    fmv.d.x ft1, x0
+    fmv.d.x ft2, x0
+    cold    a2
+    fadd.d  ft1, fa4, fa4
+    fill    \k
+    fld     fa1, 0(a2)
+    fill    \d
+    fmv.x.d a3, ft1
+    fadd.d  ft2, ft1, ft1
+    fmv.x.d a4, ft2
+    expect  a3, 0x4000000000000000
+    expect  a4, 0x4010000000000000
+    fmv.d.x ft1, x0
+    cold    a2
+    fadd.d  ft1, fa4, fa4
+    fill    \k
+    flw     fa1, 0(a2)
+    fill    \d
+    fsd     ft1, 0(a1)
+    ld      a3, 0(a1)
+    expect  a3, 0x4000000000000000
+    .endm
+
+    .irp k, 0, 1, 2, 3, 4, 5, 6, 7, 8
+    .irp d, 0, 1, 2, 3, 4, 5, 6, 7, 8
+    d10w    \k, \d
+    .endr
     .endr
 
 /* D11: younger ALU results behind a load, including the same register */
