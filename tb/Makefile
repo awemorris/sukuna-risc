@@ -10,7 +10,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run agu-lr-snoop retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
 
 all: run
 
@@ -82,6 +82,16 @@ run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_
 	$(WORK)/obj_plic/Vsukuna_plic
 	@echo "=== [8/8] tb_l2_reset_scrub (always-on L2 tag scrub) ==="
 	$(WORK)/obj_l2_scrub/Vtb_l2_reset_scrub
+
+$(WORK)/obj_agu_lr_snoop/Vtb_agu_lr_snoop: tb_agu_lr_snoop.v $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --binary --timing -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING --assert \
+	  -I$(MPU)/include -y $(MPU)/core $(LIBY) \
+	  --top-module tb_agu_lr_snoop --Mdir $(WORK)/obj_agu_lr_snoop \
+	  tb_agu_lr_snoop.v
+
+agu-lr-snoop: $(WORK)/obj_agu_lr_snoop/Vtb_agu_lr_snoop
+	$(WORK)/obj_agu_lr_snoop/Vtb_agu_lr_snoop
 
 clean:
 	rm -rf $(WORK)

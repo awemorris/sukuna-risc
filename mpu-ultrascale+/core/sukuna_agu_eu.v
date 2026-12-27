@@ -313,6 +313,9 @@ module sukuna_agu_eu #(
   reg                     res_valid_q;
   reg [PADDR_WIDTH-1:2]   res_paddr_w_q;
   reg                     lr_snoop_q;
+  // Snoop of the previous cycle, compared with the S2 line of an LR
+  reg                     snoop_d_valid_q;
+  reg [PADDR_WIDTH-1:6]   snoop_d_line_q;
   reg [PADDR_WIDTH-1:2]   store_paddr_w_q;
   reg [XLEN-1:0]          amo_rdata_q;
   reg [XLEN-1:0]          amo_wdata_q;
@@ -374,7 +377,7 @@ module sukuna_agu_eu #(
   // Snoop & Reservation Match
   wire snoop_res_hit = snoop_inv_valid_i && (snoop_inv_paddr_w_i[PADDR_WIDTH-1:6] == res_paddr_w_q[PADDR_WIDTH-1:6]);
   wire snoop_s2_hit  = snoop_inv_valid_i && (snoop_inv_paddr_w_i[PADDR_WIDTH-1:6] == s2_paddr_w_q[PADDR_WIDTH-1:6]);
-  wire snoop_s1_hit  = snoop_inv_valid_i && (snoop_inv_paddr_w_i[11:6] == s1_vaddr_w_q[11:6]);
+  wire snoop_s2_d_hit = snoop_d_valid_q && (snoop_d_line_q == s2_paddr_w_q[PADDR_WIDTH-1:6]);
   wire sc_match      = res_valid_q && !snoop_res_hit && (res_paddr_w_q == store_paddr_w_q);
 
   // Zicbom CBO control (the line is that of the waiting instruction)
@@ -754,6 +757,8 @@ module sukuna_agu_eu #(
       res_valid_q         <= 1'b0;
       res_paddr_w_q       <= {(PADDR_WIDTH-2){1'b0}};
       lr_snoop_q          <= 1'b0;
+      snoop_d_valid_q     <= 1'b0;
+      snoop_d_line_q      <= {(PADDR_WIDTH-6){1'b0}};
       store_paddr_w_q     <= {(PADDR_WIDTH-2){1'b0}};
       amo_rdata_q         <= {XLEN{1'b0}};
       amo_wdata_q         <= {XLEN{1'b0}};
@@ -911,7 +916,12 @@ module sukuna_agu_eu #(
       end
 
       // Reservation
-      lr_snoop_q <= s1_valid_q ? snoop_s1_hit : (lr_snoop_q || (s2_valid_q ? snoop_s2_hit : snoop_res_hit));
+      // An LR in S2 sees the snoop of its S1 cycle (delayed) and of this cycle;
+      // afterwards res_paddr_w_q holds its line
+      snoop_d_valid_q <= snoop_inv_valid_i;
+      snoop_d_line_q  <= snoop_inv_paddr_w_i[PADDR_WIDTH-1:6];
+      lr_snoop_q <= s1_valid_q ? 1'b0 :
+                    (lr_snoop_q || (s2_valid_q ? (snoop_s2_hit || snoop_s2_d_hit) : snoop_res_hit));
       if (s2_act && s2_is_lr_q) begin
         res_paddr_w_q <= s2_paddr_w_q;
       end
@@ -1051,6 +1061,8 @@ module sukuna_agu_eu #(
         $fatal(1, "agu_eu: SC state without a waiting SC");
       if (cbo_active_q && !(hold_q && hd_is_cbo_q))
         $fatal(1, "agu_eu: CBO active without a waiting CBO");
+      if (s2_valid_q && s2_is_lr_q && s1_valid_q)
+        $fatal(1, "agu_eu: access in S1 behind an LR in S2 (its delayed snoop would be lost)");
 
       // One cycle per stage
       mon_s1_v_q   <= s1_valid_q && !kill_next;
