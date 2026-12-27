@@ -73,11 +73,24 @@ int main(int argc, char **argv) {
   uint64_t cnt_irq_busy = 0, cnt_force_irq = 0, cnt_l1_and_irq = 0;
   for (uint64_t cyc = 0; cyc < cycles; cyc++) {
     uint64_t r0 = xrand(), r1 = xrand();
+    uint8_t ma_busy        = (r1 >> 15) & 1;
+    uint8_t l0_hold_cap    = (r0 >> 47) & 1;
+    uint8_t l0_rd_hold     = (r0 >> 48) & 31;
+    uint8_t l0_rd_nonhold  = (r0 >> 1) & 31;
+    uint8_t l0_hold        = ma_busy ? ((r0 >> 53) & 1) : 0;
+    uint8_t l0_force_irq   = (r0 >> 39) & 1;
+    uint8_t l0_exc         = l0_force_irq ? 0 : ((r0 >> 6) & 1);
+    uint8_t l1_exc         = (l0_force_irq || l0_exc) ? 0 : ((r1 >> 6) & 1);
+
     g->l0_valid_i           = d->l0_valid_i           = (r0 >> 0) & 1;
+    g->l0_hold_i            = d->l0_hold_i            = l0_hold;
     g->l0_pc_i              = d->l0_pc_i              = xrand();
-    g->l0_rd_i              = d->l0_rd_i              = (r0 >> 1) & 31;
+    g->l0_rd_i              = d->l0_rd_i              = l0_hold_cap ? l0_rd_hold : l0_rd_nonhold;
+    g->l0_hold_cap_i        = d->l0_hold_cap_i        = l0_hold_cap;
+    g->l0_rd_hold_i         = d->l0_rd_hold_i         = l0_rd_hold;
+    g->l0_rd_nonhold_i      = d->l0_rd_nonhold_i      = l0_rd_nonhold;
     g->l0_data_i            = d->l0_data_i            = xrand();
-    g->l0_exc_i             = d->l0_exc_i             = (r0 >> 6) & 1;
+    g->l0_exc_i             = d->l0_exc_i             = l0_exc;
     g->l0_cause_i           = d->l0_cause_i           = (r0 >> 7) & 63;
     g->l0_tval_i            = d->l0_tval_i            = xrand();
     g->l0_csr_wen_i         = d->l0_csr_wen_i         = (r0 >> 13) & 1;
@@ -92,7 +105,7 @@ int main(int argc, char **argv) {
     g->l0_writes_fpr_i      = d->l0_writes_fpr_i      = (r0 >> 32) & 1;
     g->l0_fp_fflags_wen_i   = d->l0_fp_fflags_wen_i   = (r0 >> 33) & 1;
     g->l0_fp_fflags_i       = d->l0_fp_fflags_i       = (r0 >> 34) & 31;
-    g->l0_force_irq_i       = d->l0_force_irq_i       = (r0 >> 39) & 1;
+    g->l0_force_irq_i       = d->l0_force_irq_i       = l0_force_irq;
     g->l0_force_irq_cause_i = d->l0_force_irq_cause_i = (r0 >> 40) & 63;
     g->l0_force_irq_deleg_i = d->l0_force_irq_deleg_i = (r0 >> 46) & 1;
 
@@ -100,12 +113,12 @@ int main(int argc, char **argv) {
     g->l1_pc_i              = d->l1_pc_i              = xrand();
     g->l1_rd_i              = d->l1_rd_i              = (r1 >> 1) & 31;
     g->l1_data_i            = d->l1_data_i            = xrand();
-    g->l1_exc_i             = d->l1_exc_i             = (r1 >> 6) & 1;
+    g->l1_exc_i             = d->l1_exc_i             = l1_exc;
     g->l1_cause_i           = d->l1_cause_i           = (r1 >> 7) & 63;
     g->l1_tval_i            = d->l1_tval_i            = xrand();
     g->l1_writes_fpr_i      = d->l1_writes_fpr_i      = (r1 >> 13) & 1;
     g->slot1_older_i        = d->slot1_older_i        = (r1 >> 14) & 1;
-    g->ma_busy_i            = d->ma_busy_i            = (r1 >> 15) & 1;
+    g->ma_busy_i            = d->ma_busy_i            = ma_busy;
     g->interrupt_pending_i  = d->interrupt_pending_i  = (r1 >> 16) & 1;
     g->interrupt_cause_i    = d->interrupt_cause_i    = (r1 >> 17) & 63;
     g->interrupt_deleg_i    = d->interrupt_deleg_i    = (r1 >> 23) & 1;
