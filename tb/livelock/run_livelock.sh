@@ -23,7 +23,7 @@ run_case() {
 
   if [ ! -f "$bin" ]; then
     python3 -I "$SCRIPT_DIR/gen_livelock.py" "$mode" "$idle" > "$OUT/${tag}.S"
-    riscv64-linux-gnu-gcc -march=rv64gc_zicbom -Wa,-march=rv64g_zicbom -Wa,-mno-relax \
+    riscv64-linux-gnu-gcc -march=rv64g_zicbom -Wa,-mno-relax \
       -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
       -Wl,-T"$TB_DIR/sw/link.ld" -o "$OUT/${tag}.elf" "$OUT/${tag}.S"
     riscv64-linux-gnu-objcopy -O binary "$OUT/${tag}.elf" "$bin"

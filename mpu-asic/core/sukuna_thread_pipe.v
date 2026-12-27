@@ -6,7 +6,7 @@
 //   IF1 -> IF2 -> ID1 -> ID2 -> ID3 -> EX -> WB
 // Features:
 //   - In-order Dual-Lane architecture (Lane 0: older, Lane 1: younger)
-//   - Complete RV64IM decode & RVC expansion (IF2)
+//   - Complete RV64IM decode (32-bit fixed-length instructions)
 //   - Branch condition evaluation and JAL/JALR target generation (EX)
 //   - EX enable bits control (no wide datapath swap mux)
 //   - Full EX-stall backpressure to upstream stages (Pattern 1)
