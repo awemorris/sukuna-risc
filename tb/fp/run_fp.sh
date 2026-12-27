@@ -4,6 +4,7 @@
 #
 # Compares every RV64FD instruction, and random FP streams, with qemu.
 # Usage: run_fp.sh <Vsukuna_top> <work dir> [first seed] [last seed] [length]
+# The two paths must be absolute.
 set -euo pipefail
 
 DUT=${1:?Vsukuna_top path}
@@ -21,6 +22,7 @@ mkdir -p "$WORK"
 CFLAGS="-O2 -march=rv64g -mabi=lp64d -mcmodel=medany -mno-relax -ffreestanding
   -fno-builtin -nostdlib -static -Wall -Wextra -Werror -Wl,--build-id=none"
 bad=0
+streams=0
 
 # compare <name> <further compiler arguments>...
 compare() {
@@ -44,9 +46,10 @@ compare() {
 
 compare rows
 echo "fp-check: rows done, bad=$bad"
-for seed in $(seq "$FIRST" "$LAST"); do
+for ((seed = FIRST; seed <= LAST; seed++)); do
   /usr/bin/python3 -I gen_fp_stream.py "$seed" "$LENGTH" > "$WORK/stream$seed.S"
   compare "stream$seed" -DSTREAM -Wno-unused "$WORK/stream$seed.S"
+  streams=$((streams + 1))
 done
-echo "fp-check: bad=$bad (rows, streams $FIRST..$LAST)"
-[ "$bad" -eq 0 ]
+echo "fp-check: bad=$bad (rows, $streams streams)"
+[ "$bad" -eq 0 ] && [ "$streams" -gt 0 ]

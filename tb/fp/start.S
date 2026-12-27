@@ -3,11 +3,16 @@
 
 /*
  * Bare-metal start for the FP checks: main(hart) on both harts in M-mode, with
- * a timer interrupt every IRQ_PERIOD ticks whose handler uses the FPU.
+ * a timer interrupt every IRQ_PERIOD ticks whose handler uses the FPU.  A hart
+ * that took fewer than IRQ_MIN interrupts makes the run fail.
  */
 
 #ifndef IRQ_PERIOD
 #define IRQ_PERIOD 700
+#endif
+
+#ifndef IRQ_MIN
+#define IRQ_MIN 20
 #endif
 
 	.section .text.start,"ax"
@@ -28,7 +33,8 @@ _start:
 	csrw	mscratch,s1
 	li	t0,0x0200bff8		/* mtime */
 	ld	t1,0(t0)
-	addi	t1,t1,IRQ_PERIOD
+	li	t2,IRQ_PERIOD
+	add	t1,t1,t2
 	sd	t1,0(s1)
 	li	t0,0x80
 	csrw	mie,t0
@@ -37,9 +43,13 @@ _start:
 	call	main
 	csrci	mstatus,8
 	bnez	s0,2f
-	lla	t0,ticks
-	ld	t0,0(t0)
-	seqz	t0,t0			/* no interrupt at all is a failure */
+	lla	t1,ticks
+	li	t2,IRQ_MIN
+	ld	t0,0(t1)
+	sltu	t0,t0,t2
+	ld	t1,8(t1)
+	sltu	t1,t1,t2
+	or	t0,t0,t1		/* 1: too few interrupts */
 	li	t1,0x10000108
 	sd	t0,0(t1)
 2:	wfi
@@ -82,16 +92,18 @@ trap:
 	fld	fs3,48(sp)
 	li	t0,0x0200bff8
 	ld	t1,0(t0)
-	addi	t1,t1,IRQ_PERIOD
+	li	t2,IRQ_PERIOD
+	add	t1,t1,t2
 	csrr	t0,mscratch
 	sd	t1,0(t0)
-	csrr	t0,mhartid
-	bnez	t0,1f
+	csrr	t1,mhartid
+	slli	t1,t1,3
 	lla	t0,ticks
+	add	t0,t0,t1
 	ld	t1,0(t0)
 	addi	t1,t1,1
 	sd	t1,0(t0)
-1:	ld	t0,0(sp)
+	ld	t0,0(sp)
 	ld	t1,8(sp)
 	ld	t2,16(sp)
 	addi	sp,sp,80
@@ -108,4 +120,4 @@ bad:	csrr	t0,mcause
 
 	.bss
 	.align	3
-ticks:	.space	8
+ticks:	.space	16		/* interrupts of each hart */

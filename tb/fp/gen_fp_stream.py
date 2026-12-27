@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 # SPDX-License-Identifier: Zlib
 # Copyright (C) 2026 Awe Morris
 """Random RV64FD + integer instruction stream for the comparison with qemu.

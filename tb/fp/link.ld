@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Zlib */
+/* Copyright (C) 2026 Awe Morris */
+
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 SECTIONS
