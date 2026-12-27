@@ -170,8 +170,7 @@ evict_loop:
     bne     s8, t0, fail
 
     sd      s8, 0(s11)
-    li      t0, 1
-    sd      t0, 8(s11)
+    sd      zero, 8(s11)
 1:  wfi
     j       1b
 

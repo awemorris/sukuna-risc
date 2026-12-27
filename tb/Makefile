@@ -10,7 +10,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run retire-test retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
 
 all: run
 
@@ -298,6 +298,35 @@ retire-test: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_stress.bin $(WORK)/re
 	@echo "=== [retire-test 6/6] 2-Hart coherence/litmus/AMO/LR-SC (+rand_axi=7, +rand_axi=13) ==="
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=7 +check_harts=3
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rand_axi=13 +check_harts=3
+
+$(WORK)/fp_gpr_lu_directed.bin: sw/fp_gpr_lu_directed.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/fp_gpr_lu_directed.elf sw/fp_gpr_lu_directed.S
+	$(OBJC) -O binary $(WORK)/fp_gpr_lu_directed.elf $(WORK)/fp_gpr_lu_directed.bin
+
+$(WORK)/l1d_err_follow_directed.bin: sw/l1d_err_follow_directed.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/l1d_err_follow_directed.elf sw/l1d_err_follow_directed.S
+	$(OBJC) -O binary $(WORK)/l1d_err_follow_directed.elf $(WORK)/l1d_err_follow_directed.bin
+
+$(WORK)/ex_lu_wait_directed.bin: sw/ex_lu_wait_directed.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/ex_lu_wait_directed.elf sw/ex_lu_wait_directed.S
+	$(OBJC) -O binary $(WORK)/ex_lu_wait_directed.elf $(WORK)/ex_lu_wait_directed.bin
+
+retire-directed: $(WORK)/obj_retire/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $(WORK)/l1d_err_follow_directed.bin $(WORK)/ex_lu_wait_directed.bin
+	@for b in fp_gpr_lu_directed l1d_err_follow_directed ex_lu_wait_directed; do \
+	  echo "=== [retire-directed] $$b ==="; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=0 +max=500000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=1 +wdelay=1 +max=500000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=7 +wdelay=3 +max=500000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=1 +max=500000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=2 +max=500000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=3 +max=500000 || exit 1; \
+	done
 
 RND_FIRST ?= 1
 RND_LAST  ?= 20
