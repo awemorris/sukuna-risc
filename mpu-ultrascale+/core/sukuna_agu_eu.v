@@ -1150,6 +1150,8 @@ module sukuna_agu_eu #(
         $fatal(1, "agu_eu: exception without an aligning access");
       if (resp_exc_o && !resp_valid_o)
         $fatal(1, "agu_eu: exception without a response");
+      if (resp_writes_fpr_o && !resp_valid_o)
+        $fatal(1, "agu_eu: FPR write flag without a response");
       if (l1d_resp_err_i && !(al_exc_q && !hold_q))
         $fatal(1, "agu_eu: L1D error without an exception");
       if (resp_exc_o && (s1_valid_q || s2_valid_q || al_valid_q || (|wq_valid_q)))
