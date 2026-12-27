@@ -36,7 +36,6 @@ module sukuna_stage_wb #(
   input  wire             l0_wfi_i,
   input  wire             l0_sfence_i,
   input  wire             l0_fence_i_i,
-  input  wire             l0_writes_fpr_i,
   input  wire             l0_fp_fflags_wen_i,
   input  wire [4:0]       l0_fp_fflags_i,
   input  wire             l0_force_irq_i,
@@ -52,6 +51,11 @@ module sukuna_stage_wb #(
   input  wire [5:0]       l1_cause_i,
   input  wire [XLEN-1:0]  l1_tval_i,
   input  wire             l1_writes_fpr_i,
+
+  // FPU result register: writes the FP registers on its own
+  input  wire             fp_r_we_i,
+  input  wire [4:0]       fp_r_rd_i,
+  input  wire [XLEN-1:0]  fp_r_data_i,
 
   // Slot Age, MA-EU Busy, and Asynchronous Interrupt Inputs
   input  wire             slot1_older_i,
@@ -93,7 +97,9 @@ module sukuna_stage_wb #(
   output wire             sfence_valid_o,
   output wire             fence_i_valid_o,
 
-  // FPR Commit & FP Exception Flags
+  // FPR writes (FP loads and FPU results) and the flags of a committing
+  // GPR-writing FP instruction
+  output wire             fpr_load_wen_o,
   output wire             fpr_wen_o,
   output wire [4:0]       fpr_waddr_o,
   output wire [XLEN-1:0]  fpr_wdata_o,
@@ -122,17 +128,18 @@ module sukuna_stage_wb #(
 
   assign retired_cnt_o = {1'b0, l0_can_commit} + {1'b0, l1_can_commit};
 
-  // Port 0: Lane 0 Commit (suppressed if instruction wrote to FPR)
-  assign rf_wen_p0_o   = l0_can_commit && !l0_writes_fpr_i && (l0_rd_i != 5'd0);
+  // Port 0: Lane 0 Commit
+  assign rf_wen_p0_o   = l0_can_commit && (l0_rd_i != 5'd0);
   assign rf_waddr_p0_o = l0_rd_i;
   assign rf_wdata_p0_o = l0_data_i;
 
-  // FPR Commit (Lane 0 FP ALU or Lane 1 FP Load — mutually exclusive via in-order ma_busy)
-  wire l0_fpr_we = l0_can_commit && l0_writes_fpr_i;
+  // FPR write port: an FPU result or an FP load.  An FP load gives way to the
+  // FPU before it gets here, so they never meet
   wire l1_fpr_we = l1_can_commit && l1_writes_fpr_i;
-  assign fpr_wen_o       = l0_fpr_we || l1_fpr_we;
-  assign fpr_waddr_o     = l1_fpr_we ? l1_rd_i   : l0_rd_i;
-  assign fpr_wdata_o     = l1_fpr_we ? l1_data_i : l0_data_i;
+  assign fpr_load_wen_o  = l1_fpr_we;
+  assign fpr_wen_o       = fp_r_we_i || l1_fpr_we;
+  assign fpr_waddr_o     = fp_r_we_i ? fp_r_rd_i   : l1_rd_i;
+  assign fpr_wdata_o     = fp_r_we_i ? fp_r_data_i : l1_data_i;
   assign fp_fflags_wen_o = l0_can_commit && l0_fp_fflags_wen_i;
   assign fp_fflags_o     = l0_fp_fflags_i;
 
@@ -141,7 +148,7 @@ module sukuna_stage_wb #(
   wire same_rd_nonhold  = (l0_rd_nonhold_i == l1_rd_i);
   wire same_rd_match    = l0_hold_cap_i ? same_rd_hold : same_rd_nonhold;
   wire same_rd_l1_older = l0_can_commit && l1_can_commit && older_is_l1 &&
-                          !l0_writes_fpr_i && !l1_writes_fpr_i && same_rd_match;
+                          !l1_writes_fpr_i && same_rd_match;
   assign rf_wen_p1_o   = l1_can_commit && !l1_writes_fpr_i && (l1_rd_i != 5'd0) && !same_rd_l1_older;
   assign rf_waddr_p1_o = l1_rd_i;
   assign rf_wdata_p1_o = l1_data_i;
@@ -185,6 +192,10 @@ module sukuna_stage_wb #(
       eq_wb_mismatches_q <= 64'd0;
     end else begin
       eq_wb_checks_q <= eq_wb_checks_q + 64'd1;
+      if (fp_r_we_i && l1_valid_i && l1_writes_fpr_i) begin
+        $display("ERROR [stage_wb] FPU result and FP load in the same cycle");
+        $fatal(1, "stage_wb FPR write port conflict");
+      end
       if (l0_can_commit !== eq_l0_commit_ref || l1_can_commit !== eq_l1_commit_ref) begin
         eq_wb_mismatches_q <= eq_wb_mismatches_q + 64'd1;
         $display("ERROR [stage_wb] commit mismatch: l0=%b/%b l1=%b/%b",

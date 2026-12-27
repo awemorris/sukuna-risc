@@ -60,6 +60,12 @@ module sukuna_agu_eu #(
   // 3-bit program-order sequence numbers: next issued and completed
   output wire [2:0]             ma_issue_seq_o,
   output wire [2:0]             ma_safe_seq_o,
+  // The access in the ALN registers completes without an exception this cycle
+  output wire                   al_safe_o,
+
+  // Bit n: an FPU result is written to the FP register file n+1 cycles from
+  // now.  An FP load writes the same port and gives way to it
+  input  wire [5:0]             fpr_slot_i,
 
   // Snoop invalidation input (for multi-hart LR/SC reservation clearing)
   input  wire                   snoop_inv_valid_i,
@@ -251,6 +257,8 @@ module sukuna_agu_eu #(
   // Replay order, waiting stage (M) and two-entry replay ring
   reg                     rnew_q;            // an older replayed access was replayed again
   reg                     hold_q;            // M: the instruction in the ALN registers is waiting
+  reg                     hold_resp_q;       // M: the response of an FP load waits for the write port
+  reg                     s1_port_q;         // replayed FP load that would collide with an FPU write
   reg [1:0]               wq_valid_q;
   reg                     wq_wptr_q;
   reg                     wq_rptr_q;
@@ -352,6 +360,13 @@ module sukuna_agu_eu #(
   wire            rp_go = (|wq_valid_q) && !hold_q;
   wire [PL_W-1:0] rp_pl = wq_rptr_q ? wq_pl_q[1] : wq_pl_q[0];
 
+  // A replayed FP load writes the FP register file four cycles after the cycle
+  // of rp_go.  If the FPU writes in that cycle, its S1 makes no L1D request and
+  // S2 sees an access the L1D did not take, which goes round the ring again
+  localparam PL_OP_LSB = XLEN + 8 + 3 + (VADDR_WIDTH-2) + 1 + 5;
+  wire [7:0]      rp_op      = rp_pl[PL_OP_LSB +: 8];
+  wire            rp_fp_load = (rp_op[7:4] == `AMO_FP) && !rp_op[3];
+
   // --------------------------------------------------------------------------
   // Stage 2 (MA2) resolution: flip-flop inputs only
   // --------------------------------------------------------------------------
@@ -372,7 +387,7 @@ module sukuna_agu_eu #(
 
   wire s1_void   = hold_q || (s1_rep_q ? rnew_q : (|wq_valid_q));
   wire s1_go     = s1_valid_q && !s1_void && !s2_block;
-  wire s1_l1d_go = s1_go && s1_l1d_elig_q;
+  wire s1_l1d_go = s1_go && s1_l1d_elig_q && !s1_port_q;
 
   assign dtlb_lookup_valid_o = s1_go && !s1_misaligned_q;
   assign dtlb_is_store_o     = s1_is_store_amo_q;
@@ -410,12 +425,19 @@ module sukuna_agu_eu #(
   wire kill_next    = s2_exc || l1d_err_next_i || unc_err_now;
   wire al_go        = al_valid_q && !hold_q;  // the alignment cycle
 
+  // An FP load whose response arrives while the FPU writes two cycles later
+  // stays in M.  The response is remembered in hold_resp_q and the value stays
+  // in the L1D output register (uncached: amo_rdata_q)
+  wire fp_port_busy = al_writes_fpr_q && fpr_slot_i[1];
+
   // The next value of hold_q for both values of the late l1d_done_i, which only
   // selects between them
   wire hold_fin_other = unc_fin || sc_fail || cbo_done;
   (* keep = "true" *) wire hold_next_done = s2_hold_ff ||
-                      (hold_q && hd_is_alu_amo_q && agu_idle_q && !hold_fin_other);
-  (* keep = "true" *) wire hold_next_wait = s2_hold_ff || s2_l1d_wait || (hold_q && !hold_fin_other);
+                      (hold_q && ((hd_is_alu_amo_q && agu_idle_q && !hold_fin_other) || fp_port_busy));
+  (* keep = "true" *) wire hold_next_wait = s2_hold_ff || s2_l1d_wait ||
+                      (hold_q && ((!hold_fin_other && !(hold_resp_q && !fpr_slot_i[1])) ||
+                                  (unc_fin && fp_port_busy)));
   wire hold_next = !kill_next && (l1d_done_i ? hold_next_done : hold_next_wait);
 
   wire wq_push = s2_valid_q && (s2_void || s2_replay);
@@ -674,6 +696,7 @@ module sukuna_agu_eu #(
 
   assign ma_issue_seq_o  = ma_issue_seq_q;
   assign ma_safe_seq_o   = ma_safe_seq_q;
+  assign al_safe_o       = al_go && !al_exc_q;
 
   // Reservation update terms
   wire res_keep = res_valid_q && !snoop_res_hit;
@@ -681,7 +704,9 @@ module sukuna_agu_eu #(
   wire st_at_al = al_go && !al_exc_q && (hd_is_store_q || hd_is_alu_amo_q);
 
   wire amo_wdata_en = !hold_q || (agu_state_q == S_AGU_ALU);
-  wire amo_rdata_en = hold_q && (hd_is_uncached_q || (agu_state_q == S_AGU_SC) || agu_idle_q);
+  // Uncached data is taken in the response cycle only: the response may wait in M
+  wire amo_rdata_en = hold_q && (hd_is_uncached_q ? uncached_resp_valid_i :
+                                 ((agu_state_q == S_AGU_SC) || agu_idle_q));
 
 `ifndef SYNTHESIS
   // Younger accesses dropped by a kill (for conservation monitoring)
@@ -704,6 +729,7 @@ module sukuna_agu_eu #(
        s1_byte_en_q, s1_wdata_q} <= {PL_W{1'b0}};
 
       s2_valid_q          <= 1'b0;
+      s1_port_q           <= 1'b0;
       s2_rep_q            <= 1'b0;
       s2_void_q           <= 1'b0;
       s2_acc_q            <= 1'b0;
@@ -726,6 +752,7 @@ module sukuna_agu_eu #(
 
       rnew_q              <= 1'b0;
       hold_q              <= 1'b0;
+      hold_resp_q         <= 1'b0;
       wq_valid_q          <= 2'b00;
       wq_wptr_q           <= 1'b0;
       wq_rptr_q           <= 1'b0;
@@ -818,6 +845,7 @@ module sukuna_agu_eu #(
        s1_byte_en_q, s1_wdata_q} <= rp_go ? rp_pl : ex_pl;
       s1_valid_q <= !kill_next && (rp_go || ex_accept_now);
       s1_rep_q   <= rp_go && !kill_next;
+      s1_port_q  <= rp_go && !kill_next && rp_fp_load && fpr_slot_i[3];
 
       // S2
       {s2_is_sc_q, s2_is_amo_any_q, s2_is_cbo_q, s2_is_serial_q,
@@ -858,6 +886,7 @@ module sukuna_agu_eu #(
 
       // Waiting stage
       hold_q <= hold_next;
+      hold_resp_q <= !kill_next && hold_q && fp_port_busy && (hold_resp_q || l1d_done_i || unc_fin);
 
       // MA2/ALN information
       if (!hold_q) begin
@@ -915,7 +944,9 @@ module sukuna_agu_eu #(
       buf_cause_q      <= al_cause_q;
       buf_tval_q       <= al_tval_q;
 
-      unc_sent_q <= hold_q && !hold_fin &&
+      // Kept while the access stays, also after its response if M holds it
+      // for the FP write port, so the request is not sent again
+      unc_sent_q <= hold_q && hold_next &&
                     (unc_sent_q || (uncached_req_valid_o && uncached_req_ready_i));
 
       // Zicbom CBO handshake
@@ -1035,6 +1066,12 @@ module sukuna_agu_eu #(
   reg        mon_al_v_q;
   reg [4:0]  mon_al_seq_q;
   reg        mon_al_ev_q;     // previous cycle: an exception or a non-L1D completion
+  reg        mon_held_d_q;    // previous cycle: a cached response began to wait
+  reg        mon_held_q;
+  reg [XLEN-1:0] mon_held_data_q;
+  reg [7:0]  mon_held_cnt_q;
+  reg [31:0] mon_port_cnt_q;  // replays turned back for the write port
+  reg [31:0] mon_unc_cnt_q;   // uncached responses held for the write port
   reg        mon_hit_q;       // previous cycle: a hit completed while S1 advanced
 
   // Accepted accesses in program order, with a "side effect taken" bit each
@@ -1064,6 +1101,12 @@ module sukuna_agu_eu #(
       mon_al_v_q      <= 1'b0;
       mon_al_seq_q    <= 5'd0;
       mon_al_ev_q     <= 1'b0;
+      mon_held_d_q    <= 1'b0;
+      mon_held_q      <= 1'b0;
+      mon_held_data_q <= {XLEN{1'b0}};
+      mon_held_cnt_q  <= 8'd0;
+      mon_port_cnt_q  <= 32'd0;
+      mon_unc_cnt_q   <= 32'd0;
       mon_hit_q       <= 1'b0;
       ord_done_q      <= 8'd0;
       ord_head_q      <= 3'd0;
@@ -1071,12 +1114,19 @@ module sukuna_agu_eu #(
       ord_cnt_q       <= 4'd0;
     end else begin
       eq_agu_checks_q <= eq_agu_checks_q + 64'd1;
+      if (s1_port_q && s1_go) mon_port_cnt_q <= mon_port_cnt_q + 32'd1;
+      if (!kill_next && unc_fin && fp_port_busy) mon_unc_cnt_q <= mon_unc_cnt_q + 32'd1;
 
       if (accept_rdy !== (!hold_q && !(|wq_valid_q) && !(s2_valid_q && s2_void_q) && !agu_kill_hold_q &&
                           !(s1_valid_q && s1_is_serial_q) && !(s2_valid_q && s2_is_serial_q)))
         $fatal(1, "agu_eu: accept_rdy mismatch");
-      if (hold_next !== (!kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) || (hold_q && !hold_fin))))
+      if (hold_next !== (!kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) ||
+                                        (hold_q && !((hold_fin || hold_resp_q) && !fp_port_busy)))))
         $fatal(1, "agu_eu: hold_next mismatch");
+      if (s1_port_q && !(s1_valid_q && s1_rep_q && s1_writes_fpr))
+        $fatal(1, "agu_eu: port conflict mark without a replayed FP load in S1");
+      if (hold_resp_q && !(hold_q && al_writes_fpr_q))
+        $fatal(1, "agu_eu: held response without a waiting FP load");
       if (agu_idle_q !== (agu_state_q == S_AGU_IDLE))
         $fatal(1, "agu_eu: agu_idle_q mismatch with agu_state_q == S_AGU_IDLE");
       if (s2_tlb_exc_q !== (s2_tlb_hit_q && (s2_tlb_fault_q || (s2_tlb_unc_q && s2_is_amo_any_q))))
@@ -1168,7 +1218,23 @@ module sukuna_agu_eu #(
         $fatal(1, "agu_eu: S1 (seq=%0d) is not younger than S2 (seq=%0d)", s1_seq_q, s2_seq_q);
 
       // Completion: an L1D response or another end of the access, exactly once
-      mon_al_ev_q <= s2_exc || unc_fin || sc_fail || cbo_done;
+      mon_al_ev_q <= s2_exc || (unc_fin && (uncached_resp_err_i || !fp_port_busy)) || sc_fail || cbo_done ||
+                     (hold_resp_q && !fpr_slot_i[1]);
+
+      // A held cached response keeps the value the L1D returned
+      mon_held_d_q <= !kill_next && hold_q && fp_port_busy && !hold_resp_q && l1d_done_i && !hd_is_uncached_q;
+      if (mon_held_d_q) begin
+        mon_held_data_q <= l1d_rdata_i;
+        mon_held_q      <= 1'b1;
+      end else if (al_go || trap_flush_i) begin
+        mon_held_q      <= 1'b0;
+      end
+      if (al_go && !al_exc_q && mon_held_q && (l1d_rdata_i !== mon_held_data_q))
+        $fatal(1, "agu_eu: the L1D output of a held FP load changed got=%016h exp=%016h",
+               l1d_rdata_i, mon_held_data_q);
+      mon_held_cnt_q <= hold_resp_q ? mon_held_cnt_q + 8'd1 : 8'd0;
+      if (mon_held_cnt_q == 8'd200)
+        $fatal(1, "agu_eu: an FP load response waits 200 cycles for the write port");
       if (al_go !== (mon_al_ev_q || (l1d_resp_valid_i && !hold_q)))
         $fatal(1, "agu_eu: completion and L1D response disagree");
       if (mon_al_ev_q && l1d_resp_valid_i && !hold_q)

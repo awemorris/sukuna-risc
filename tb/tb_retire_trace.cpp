@@ -311,6 +311,7 @@ int main(int argc, char **argv) {
   uint64_t rand_seed = 1;
   uint32_t check_harts = 1;
   bool irqchk = false;
+  bool need_port_block = false;
   uint64_t irq_handler = 0;
 
   for (int i = 1; i < argc; i++) {
@@ -323,6 +324,7 @@ int main(int argc, char **argv) {
       rand_seed = std::strtoull(argv[i] + 10, nullptr, 0);
       if (rand_seed == 0) rand_seed = 1;
     } else if (!std::strncmp(argv[i], "+record=", 8)) record_path = argv[i] + 8;
+    else if (!std::strcmp(argv[i], "+need_port_block")) need_port_block = true;
     else if (!std::strncmp(argv[i], "+check=", 7)) check_path = argv[i] + 7;
     else if (!std::strncmp(argv[i], "+irqchk=", 8)) irqchk = std::atoi(argv[i] + 8) != 0;
     else if (!std::strncmp(argv[i], "+irq_handler=", 13)) irq_handler = std::strtoull(argv[i] + 13, nullptr, 0);
@@ -384,9 +386,14 @@ int main(int argc, char **argv) {
 
   auto observe_hart = [&](int h) {
     /* Extract WB signals */
-    bool l0_c, l1_c, rf_w0, rf_w1, l0_wfpr, l1_wfpr, fpr_w, ffl_w, tr_v, tr_irq, old_l1, l1_exc;
+    bool l0_c, l1_c, rf_w0, rf_w1, l1_wfpr, fpr_w, ffl_w, tr_v, tr_irq, old_l1, l1_exc;
     uint8_t rd0, rd1, l1_rd, frd, ffl, tr_cause, ret_cnt;
     uint64_t pc0, pc1, wd0, wd1, l1_data, fwd, tr_pc, tr_tval;
+
+    /* FP result register: an FP operation leaves EX before it writes */
+    bool r_we;
+    uint8_t r_rd, r_ffl, fp_ret;
+    uint64_t r_val, r_pc;
 
     /* Extract AGU & L1D signals */
     bool agu_accept;
@@ -425,9 +432,14 @@ int main(int argc, char **argv) {
       l1_rd    = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_rd_i;
       l1_data  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_data_i;
       l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
-      l0_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l0_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
+      r_we      = ex->r_we_q;
+      r_rd      = ex->r_rd_q;
+      r_val     = ex->fp_unit_res_q;
+      r_ffl     = ex->r_fflags_wen_q ? ex->r_fflags_q : 0;
+      r_pc      = ex->fp_pc_q[r_rd & 31];
+      fp_ret    = ex->fp_retire_o;
       agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
@@ -486,9 +498,14 @@ int main(int argc, char **argv) {
       l1_rd    = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_rd_i;
       l1_data  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_data_i;
       l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
-      l0_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l0_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_stage_ex;
+      r_we      = ex->r_we_q;
+      r_rd      = ex->r_rd_q;
+      r_val     = ex->fp_unit_res_q;
+      r_ffl     = ex->r_fflags_wen_q ? ex->r_fflags_q : 0;
+      r_pc      = ex->fp_pc_q[r_rd & 31];
+      fp_ret    = ex->fp_retire_o;
       agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
@@ -539,9 +556,9 @@ int main(int argc, char **argv) {
       assert_fails++;
     }
 
-    if (l0_c && l0_wfpr && l1_c && l1_wfpr) {
-      std::fprintf(stderr, "ASSERT FAIL [A8 two FP register writes] h=%d cyc=%llu pc0=0x%llx pc1=0x%llx\n",
-                   h, (unsigned long long)cycles, (unsigned long long)pc0, (unsigned long long)pc1);
+    if (r_we && l1_c && l1_wfpr) {
+      std::fprintf(stderr, "ASSERT FAIL [A8 two FP register writes] h=%d cyc=%llu r_pc=0x%llx pc1=0x%llx\n",
+                   h, (unsigned long long)cycles, (unsigned long long)r_pc, (unsigned long long)pc1);
       assert_fails++;
     }
 
@@ -573,7 +590,7 @@ int main(int argc, char **argv) {
     if (agu_accept) obs[h].ma_accepted++;
     if (agu_resp)   obs[h].ma_resp++;
     obs[h].ma_killed += killed_cnt;
-    obs[h].retired += ret_cnt;
+    obs[h].retired += ret_cnt + fp_ret;
     if (irqchk && h == 0) {
       auto *ex0 = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
       auto in_handler = [&](uint64_t pc) { return pc >= irq_handler && pc < irq_handler + 8; };
@@ -598,13 +615,12 @@ int main(int argc, char **argv) {
       trace.fpr[h][reg & 31].push_back(ev);
     };
 
+    /* An FP operation is recorded when its result is written */
+    if (r_we) emit_fpr(r_pc, r_rd, r_val, r_ffl);
+
     /* Record retire events in architectural order */
     auto emit_l0 = [&]() {
       if (!l0_c) return;
-      if (l0_wfpr) {
-        if (fpr_w) emit_fpr(pc0, frd, fwd, ffl_w ? ffl : 0);
-        return;
-      }
       RetireEvent ev{};
       ev.kind   = EV_INST;
       ev.hart   = static_cast<uint8_t>(h);
@@ -807,6 +823,9 @@ int main(int argc, char **argv) {
                 (unsigned long long)l1d_err_req);
   }
 
+  auto *ex_end = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
+  uint32_t port_blocked = ex_end->u_agu_eu__DOT__mon_port_cnt_q;
+  uint32_t unc_held = ex_end->u_agu_eu__DOT__mon_unc_cnt_q;
   u->final();
   delete u;
 
@@ -852,6 +871,14 @@ int main(int argc, char **argv) {
   if (irqchk) {
     irq.report();
     assert_fails += irq.fails;
+  }
+  if (need_port_block) {
+    /* FP loads that had to wait for the FP register write port */
+    std::printf("port-blocked replays: %u, uncached responses held: %u\n", port_blocked, unc_held);
+    if (port_blocked == 0 || unc_held == 0) {
+      std::fprintf(stderr, "FAIL: an FP write port conflict of a load was not reached\n");
+      return 7;
+    }
   }
   if (assert_fails != 0) {
     std::fprintf(stderr, "FAIL: %llu pipeline assertion failures\n", (unsigned long long)assert_fails);

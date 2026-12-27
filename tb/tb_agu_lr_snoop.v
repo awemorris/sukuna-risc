@@ -85,7 +85,7 @@ module tb_agu_lr_snoop;
     .busy_o (busy), .ma_accept_rdy_o (accept_rdy), .ma_hold_o (), .l1d_cancel_req_o (l1d_cancel),
     .s1_valid_o (), .s1_rd_o (), .s1_is_fp_o (), .s1_has_gpr_rd_o (),
     .s2_valid_o (), .s2_rd_o (), .s2_is_fp_o (), .s2_has_gpr_rd_o (),
-    .ma_issue_seq_o (), .ma_safe_seq_o (),
+    .ma_issue_seq_o (), .ma_safe_seq_o (), .al_safe_o (), .fpr_slot_i (6'd0),
     .snoop_inv_valid_i (snoop_v), .snoop_inv_paddr_w_i (snoop_addr[PADDR-1:2]),
     .dtlb_lookup_valid_o (dtlb_lookup), .dtlb_is_store_o (), .dtlb_vaddr_w_o (dtlb_vaddr_w),
     .dtlb_hit_i (dtlb_hit), .dtlb_paddr_w_i (dtlb_vaddr_w[PADDR-1:2]),

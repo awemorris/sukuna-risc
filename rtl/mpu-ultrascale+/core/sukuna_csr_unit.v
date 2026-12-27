@@ -38,8 +38,10 @@ module sukuna_csr_unit #(
 
   // Global mtime & retired instruction / FP dirty & fflags notifications
   input  wire [63:0]            mtime_i,
-  input  wire [1:0]             retired_cnt_i,
-  input  wire                   fpr_wen_i,
+  input  wire [1:0]             retired_cnt_i,     // lane 0 and lane 1 commits
+  input  wire [1:0]             fp_retire_i,       // FP operations retired from the queue
+  input  wire                   fpr_load_wen_i,
+  input  wire                   fp_commit_flags_i, // a GPR-writing FP commit with flags
   input  wire                   fp_fflags_wen_i,
   input  wire [4:0]             fp_fflags_i,
 
@@ -145,7 +147,7 @@ module sukuna_csr_unit #(
   reg [2:0] senvcfg_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   // 1-cycle pipelined retired instruction count (decouples WB/AGU -> 64b minstret CARRY8 chain @ 400 MHz)
-  reg [1:0] retired_cnt_q;
+  reg [2:0] retired_cnt_q;
 
   // Status exports to MMU / EX
   assign mstatus_mprv_o  = mstatus_q[17];
@@ -418,6 +420,14 @@ module sukuna_csr_unit #(
   end
 
 `ifndef SYNTHESIS
+  // A CSR instruction that writes the flags waits for every FPU result first
+  always @(posedge clk_i) begin
+    if (rst_ni && fp_fflags_wen_i && !exception_valid_i && csr_commit_wen_i &&
+        (csr_commit_addr_i == 12'h001 || csr_commit_addr_i == 12'h003)) begin
+      $fatal(1, "csr_unit: flags written by a CSR instruction and the FPU in the same cycle");
+    end
+  end
+
   // The flip-flops above must equal the same functions of the current values
   wire chk_inval_ill = (priv_mode_o == 2'b11) ? 1'b0 :
                        (priv_mode_o == 2'b01) ? (menvcfg_q[1:0] == 2'b00) :
@@ -471,7 +481,7 @@ module sukuna_csr_unit #(
       fcsr_q              <= 8'd0;
       menvcfg_q           <= 3'd0;
       senvcfg_q           <= 3'd0;
-      retired_cnt_q       <= 2'd0;
+      retired_cnt_q       <= 3'd0;
       wfi_sleep_o         <= 1'b0;
       interrupt_pending_q <= 1'b0;
       interrupt_cause_q   <= 6'd0;
@@ -479,8 +489,9 @@ module sukuna_csr_unit #(
     end else begin
       // Hardware performance counters (overridden below on M-mode CSR write)
       mcycle_q      <= mcycle_q + 64'd1;
-      retired_cnt_q <= (!exception_valid_i && csr_commit_wen_i && (csr_commit_addr_i == 12'hB02)) ? 2'd0 : retired_cnt_i;
-      minstret_q    <= minstret_q + {62'd0, retired_cnt_q};
+      retired_cnt_q <= (!exception_valid_i && csr_commit_wen_i && (csr_commit_addr_i == 12'hB02)) ? 3'd0 :
+                       ({1'b0, retired_cnt_i} + {1'b0, fp_retire_i});
+      minstret_q    <= minstret_q + {61'd0, retired_cnt_q};
 
       // Pipelined interrupt pending evaluation (cleared for 1 cycle on trap/ret/CSR write)
       if (exception_valid_i || mret_valid_i || sret_valid_i || csr_commit_wen_i) begin
@@ -498,8 +509,9 @@ module sukuna_csr_unit #(
         wfi_sleep_o <= 1'b0; // Wakeup on any pending & enabled interrupt
       end
 
-      // FP exception flag accumulation on committing FP instructions
-      if (!exception_valid_i && fp_fflags_wen_i) begin
+      // The flags of an FPU result are added when it is written, whatever
+      // traps now: its instruction has retired
+      if (fp_fflags_wen_i) begin
         fcsr_q[4:0] <= fcsr_q[4:0] | fp_fflags_i;
       end
 
@@ -575,8 +587,9 @@ module sukuna_csr_unit #(
         endcase
       end
 
-      // Mark mstatus.FS Dirty on FPR commit, fflags update, or fcsr write (when FS != Off)
-      if ((fpr_wen_i || (!exception_valid_i && fp_fflags_wen_i && (|fp_fflags_i)) ||
+      // Mark mstatus.FS Dirty on a retired FP operation, an FP load, FP flags of
+      // a commit, or an fcsr write (when FS != Off)
+      if (((|fp_retire_i) || fpr_load_wen_i || fp_commit_flags_i ||
            (!exception_valid_i && csr_commit_wen_i &&
            (csr_commit_addr_i == 12'h001 || csr_commit_addr_i == 12'h002 || csr_commit_addr_i == 12'h003))) &&
           (mstatus_q[14:13] != 2'b00)) begin

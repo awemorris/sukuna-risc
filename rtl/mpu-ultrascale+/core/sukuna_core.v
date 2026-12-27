@@ -212,8 +212,8 @@ module sukuna_core #(
 
   // Not used yet: the tag, the response of the next cycle, the slot table and
   // the division state
-  wire _unused_fp = &{1'b0, fp_resp_rd, fp_resp_tag, fp_next_valid, fp_next_rd,
-                      fp_next_wfpr, fp_fpr_slot, fp_div_busy, 1'b0};
+  wire _unused_fp = &{1'b0, fp_resp_tag, fp_next_valid, fp_next_rd,
+                      fp_next_wfpr, fp_div_busy, 1'b0};
 
   // --------------------------------------------------------------------------
   // Instantiating NUM_HARTS Core Pipelines (one hart each)
@@ -323,7 +323,9 @@ module sukuna_core #(
         .fp_resp_data_i        (fp_resp_data),
         .fp_resp_wfpr_i        (fp_resp_wfpr),
         .fp_resp_wgpr_i        (fp_resp_wgpr),
-        .fp_resp_fflags_i      (fp_resp_fflags)
+        .fp_resp_fflags_i      (fp_resp_fflags),
+        .fp_resp_rd_i          (fp_resp_rd),
+        .fp_fpr_slot_i         (fp_fpr_slot[h*6 +: 6])
       );
     end
   endgenerate
