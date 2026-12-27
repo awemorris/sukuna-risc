@@ -151,7 +151,7 @@ module sukuna_stage_id #(
   output reg              ex_l1_fp_uses_rm_o,
 
   // Control Enable Bits & Slot Order to EX
-  output reg              ex_slot1_is_older_o,
+  (* max_fanout = 16 *) output reg ex_slot1_is_older_o,
   output reg              ex_int_en_l0_o,
   output reg              ex_int_en_l1_o,
   output reg              ex_ma_en_l0_o,
