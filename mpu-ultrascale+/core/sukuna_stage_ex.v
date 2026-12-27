@@ -96,7 +96,8 @@ module sukuna_stage_ex #(
   input  wire                   ex_is_csr_i,
   input  wire                   ex_sys_or_id_exc_i,
   input  wire                   ex_waits_ma_i,
-  input  wire                   ex_is_br_or_jmp_i,
+  input  wire                   ex_br_or_jal_imm1_i,
+  input  wire                   ex_is_jalr_i,
 
   // Floating-Point Register File Inputs
   input  wire [XLEN-1:0]        fpr_src1_i,
@@ -894,9 +895,11 @@ module sukuna_stage_ex #(
   // Pre-computed static stall classes combined with dynamic EX state
   reg            is_fp_op_q;
   reg            sys_csr_wen_q;
+  reg            jalr_chk_q;
+  reg            jalr_mis_q;
   wire ma_drain_busy     = ma_busy || ma_out_valid || !l1d_sbuf_empty_i;
   wire sys_drain_busy    = ma_drain_busy || (is_fp_op_q && int_out_valid) || sys_csr_wen_q;
-  wire br_misal_fast     = ex_is_br_or_jmp_i && br_target_bit1;
+  wire br_misal_fast     = ex_br_or_jal_imm1_i || (ex_is_jalr_i && (!jalr_chk_q || jalr_mis_q));
   wire dyn_exc_fast      = ex_valid_i && (fp_fs_exc || fp_rm_exc || cbo_illegal || illegal_priv || csr_illegal);
   wire ma_pipe_stall_f   = ex_has_ma_i && !ma_accept_rdy;
   wire ma_serial_stall_f = ex_is_serial_ma_i && ma_drain_busy;
@@ -976,6 +979,8 @@ module sukuna_stage_ex #(
       sys_sfence_q         <= 1'b0;
       sys_fence_i_q        <= 1'b0;
       is_fp_op_q           <= 1'b0;
+      jalr_chk_q           <= 1'b0;
+      jalr_mis_q           <= 1'b0;
       l0_force_irq_q       <= 1'b0;
       l0_force_irq_cause_q <= 6'd0;
       l0_force_irq_deleg_q <= 1'b0;
@@ -1011,6 +1016,15 @@ module sukuna_stage_ex #(
       end else if (!ma_wb_cap_vld_q) begin
         ma_wb_cap_vld_q  <= 1'b1;
         ma_wb_cap_data_q <= ma_wb_data;
+      end
+
+      // JALR target alignment capture on first stall cycle
+      if (flush_i || !ex_freeze) begin
+        jalr_chk_q <= 1'b0;
+        jalr_mis_q <= 1'b0;
+      end else if (ex_is_jalr_i && !jalr_chk_q) begin
+        jalr_chk_q <= 1'b1;
+        jalr_mis_q <= br_target_bit1;
       end
 
       // 2-cycle registered CSR read (captures after MA/sbuf drain so mtime/mcycle/mstatus are fresh)
@@ -1155,12 +1169,28 @@ module sukuna_stage_ex #(
                           orig_ma_serial || irq_ma_drain_stall || orig_sys_ma || orig_cbo_drain || csr_stall;
   reg [63:0] eq_ex_stall_chk_q;
   reg [63:0] eq_ex_stall_ext_q;
+  reg [63:0] eq_jalr_cnt_q;
+  reg [63:0] eq_jalr_ext_q;
+  reg [1:0]  jalr_ext_this_q;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       eq_ex_stall_chk_q <= 64'd0;
       eq_ex_stall_ext_q <= 64'd0;
+      eq_jalr_cnt_q     <= 64'd0;
+      eq_jalr_ext_q     <= 64'd0;
+      jalr_ext_this_q   <= 2'd0;
     end else begin
       eq_ex_stall_chk_q <= eq_ex_stall_chk_q + 64'd1;
+      if (m_valid && !m_fetch_fault && !m_acc_fault && !m_illegal &&
+          (is_branch0 || (m_jump_type == `JUMP_JAL)) && (m_pc[1:0] != 2'b00)) begin
+        $display("ERROR [stage_ex]: unaligned branch/JAL PC=%016h", m_pc);
+        $fatal(1, "stage_ex branch/JAL PC alignment invariant violated");
+      end
+      if (ex_is_jalr_i && jalr_chk_q && (jalr_mis_q !== br_target_bit1)) begin
+        $display("ERROR [stage_ex]: jalr_mis_q=%b mismatch br_target_bit1=%b",
+                 jalr_mis_q, br_target_bit1);
+        $fatal(1, "stage_ex jalr_mis_q capture mismatch");
+      end
       if (orig_ex_stall && !ex_stall_o) begin
         $display("ERROR [stage_ex]: missed ex_stall_o (orig=1 new=0)");
         $fatal(1, "stage_ex ex_stall_o equivalence failed");
@@ -1170,6 +1200,21 @@ module sukuna_stage_ex #(
       end
       if (ex_stall_o && !orig_ex_stall) begin
         eq_ex_stall_ext_q <= eq_ex_stall_ext_q + 64'd1;
+        if (ex_is_jalr_i) begin
+          eq_jalr_ext_q <= eq_jalr_ext_q + 64'd1;
+          if (jalr_ext_this_q >= 2'd1) begin
+            $display("ERROR [stage_ex]: JALR exceeded 1 extra stall cycle");
+            $fatal(1, "stage_ex JALR extra stall bound violated");
+          end
+        end
+      end
+      if (flush_i || !ex_freeze) begin
+        jalr_ext_this_q <= 2'd0;
+        if (!flush_i && !ex_freeze && ex_is_jalr_i) begin
+          eq_jalr_cnt_q <= eq_jalr_cnt_q + 64'd1;
+        end
+      end else if (ex_is_jalr_i && ex_stall_o && !orig_ex_stall) begin
+        jalr_ext_this_q <= jalr_ext_this_q + 2'd1;
       end
       if (wb_hold_cap_q && ma_out_valid) begin
         if (wb_seq_diff == 5'd0 || wb_seq_diff[4]) begin
@@ -1194,7 +1239,8 @@ module sukuna_stage_ex #(
   end
   final begin
     if (eq_ex_stall_chk_q != 64'd0) begin
-      $display("EQ_MON [ex_stall]: checks=%0d extra=%0d", eq_ex_stall_chk_q, eq_ex_stall_ext_q);
+      $display("EQ_MON [ex_stall]: checks=%0d extra=%0d jalr=%0d jalr_extra=%0d",
+               eq_ex_stall_chk_q, eq_ex_stall_ext_q, eq_jalr_cnt_q, eq_jalr_ext_q);
     end
   end
 `endif

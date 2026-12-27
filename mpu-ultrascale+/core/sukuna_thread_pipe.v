@@ -239,7 +239,7 @@ module sukuna_thread_pipe #(
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
   wire [4:0]      ex_l0_seq, ex_l1_seq;
-  wire            ex_valid, ex_has_ma, ex_is_serial_ma, ex_is_csr, ex_sys_or_id_exc, ex_waits_ma, ex_is_br_or_jmp;
+  wire            ex_valid, ex_has_ma, ex_is_serial_ma, ex_is_csr, ex_sys_or_id_exc, ex_waits_ma, ex_br_or_jal_imm1, ex_is_jalr;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
   wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
@@ -604,7 +604,8 @@ module sukuna_thread_pipe #(
     .ex_is_csr_o          (ex_is_csr),
     .ex_sys_or_id_exc_o   (ex_sys_or_id_exc),
     .ex_waits_ma_o        (ex_waits_ma),
-    .ex_is_br_or_jmp_o    (ex_is_br_or_jmp)
+    .ex_br_or_jal_imm1_o  (ex_br_or_jal_imm1),
+    .ex_is_jalr_o         (ex_is_jalr)
   );
 
   // --------------------------------------------------------------------------
@@ -687,7 +688,8 @@ module sukuna_thread_pipe #(
     .ex_is_csr_i           (ex_is_csr),
     .ex_sys_or_id_exc_i    (ex_sys_or_id_exc),
     .ex_waits_ma_i         (ex_waits_ma),
-    .ex_is_br_or_jmp_i     (ex_is_br_or_jmp),
+    .ex_br_or_jal_imm1_i   (ex_br_or_jal_imm1),
+    .ex_is_jalr_i          (ex_is_jalr),
     .fpr_src1_i            (ex_l0_fpr_src1),
     .fpr_src2_i            (ex_l0_fpr_src2),
     .fpr_src3_i            (ex_l0_fpr_src3),

@@ -185,7 +185,8 @@ module sukuna_stage_id #(
   output reg              ex_is_csr_o,
   output reg              ex_sys_or_id_exc_o,
   output reg              ex_waits_ma_o,
-  output reg              ex_is_br_or_jmp_o
+  output reg              ex_br_or_jal_imm1_o,
+  output reg              ex_is_jalr_o
 );
 
   // GPR Read Addresses (straight from IF2 FFs)
@@ -547,8 +548,10 @@ module sukuna_stage_id #(
   wire       d1_amo_cbo   = (d1_mem_op[7:4] != `AMO_NONE) && (d1_mem_op[7:4] != `AMO_FP);
   wire       d0_is_csr    = !d0_has_exc && (d0_sys_op == `SYS_CSRRW || d0_sys_op == `SYS_CSRRS || d0_sys_op == `SYS_CSRRC);
   wire       d1_is_csr    = !d1_has_exc && (d1_sys_op == `SYS_CSRRW || d1_sys_op == `SYS_CSRRS || d1_sys_op == `SYS_CSRRC);
-  wire       d0_br_or_jmp = !d0_has_exc && ((d0_br_type != `BR_NONE) || (d0_jump_type != `JUMP_NONE));
-  wire       d1_br_or_jmp = !d1_has_exc && ((d1_br_type != `BR_NONE) || (d1_jump_type != `JUMP_NONE));
+  wire       d0_br_or_jal_imm1 = !d0_has_exc && ((d0_br_type != `BR_NONE) || (d0_jump_type == `JUMP_JAL)) && d0_imm[1];
+  wire       d1_br_or_jal_imm1 = !d1_has_exc && ((d1_br_type != `BR_NONE) || (d1_jump_type == `JUMP_JAL)) && d1_imm[1];
+  wire       d0_is_jalr        = !d0_has_exc && (d0_jump_type == `JUMP_JALR);
+  wire       d1_is_jalr        = !d1_has_exc && (d1_jump_type == `JUMP_JALR);
   wire       d0_ma_only   = issue_s0 && d0_is_ma && !issue_s1 && !d0_is_sys && !d0_is_fp;
   wire       d1_ma_only   = issue_s1 && d1_is_ma && !issue_s0 && !d1_is_sys && !d1_is_fp;
   wire       d0_ovl_stat  = issue_s0 && d0_int_en && !d0_is_fp && !d0_is_sys && !d0_has_exc && !d0_slow_int;
@@ -559,8 +562,9 @@ module sukuna_stage_id #(
   wire next_ex_is_serial_ma  = (next_ma_en_l0 && d0_amo_cbo) || (next_ma_en_l1 && d1_amo_cbo);
   wire next_ex_is_csr        = next_ex_valid && (if2_slot1_is_older_i ? d1_is_csr : d0_is_csr);
   wire next_ex_sys_or_id_exc = next_ex_valid && (if2_slot1_is_older_i ? (d1_is_sys || d1_has_exc) : (d0_is_sys || d0_has_exc));
-  wire next_ex_waits_ma      = next_ex_valid && (if2_slot1_is_older_i ? (!d1_ma_only && !d1_ovl_stat) : (!d0_ma_only && !d0_ovl_stat));
-  wire next_ex_is_br_or_jmp  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jmp : d0_br_or_jmp);
+  wire next_ex_waits_ma        = next_ex_valid && (if2_slot1_is_older_i ? (!d1_ma_only && !d1_ovl_stat) : (!d0_ma_only && !d0_ovl_stat));
+  wire next_ex_br_or_jal_imm1  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jal_imm1 : d0_br_or_jal_imm1);
+  wire next_ex_is_jalr         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jalr : d0_is_jalr);
 
   reg [4:0] issue_seq_q;
   wire [4:0] seq_p1 = issue_seq_q + 5'd1;
@@ -655,7 +659,8 @@ module sukuna_stage_id #(
       ex_is_csr_o          <= 1'b0;
       ex_sys_or_id_exc_o   <= 1'b0;
       ex_waits_ma_o        <= 1'b0;
-      ex_is_br_or_jmp_o    <= 1'b0;
+      ex_br_or_jal_imm1_o  <= 1'b0;
+      ex_is_jalr_o         <= 1'b0;
     end else begin
       ex_l0_lu_gpr_q     <= !flush_i && (stall_i ? ex_l0_lu_gpr_q     : (next_l0_lu_gpr        && !id_load_use_stall_o));
       ex_l1_lu_gpr_q     <= !flush_i && (stall_i ? ex_l1_lu_gpr_q     : (next_l1_lu_gpr        && !id_load_use_stall_o));
@@ -666,8 +671,9 @@ module sukuna_stage_id #(
       ex_is_serial_ma_o  <= !flush_i && (stall_i ? ex_is_serial_ma_o  : (next_ex_is_serial_ma  && !id_load_use_stall_o));
       ex_is_csr_o        <= !flush_i && (stall_i ? ex_is_csr_o        : (next_ex_is_csr        && !id_load_use_stall_o));
       ex_sys_or_id_exc_o <= !flush_i && (stall_i ? ex_sys_or_id_exc_o : (next_ex_sys_or_id_exc && !id_load_use_stall_o));
-      ex_waits_ma_o      <= !flush_i && (stall_i ? ex_waits_ma_o      : (next_ex_waits_ma      && !id_load_use_stall_o));
-      ex_is_br_or_jmp_o  <= !flush_i && (stall_i ? ex_is_br_or_jmp_o  : (next_ex_is_br_or_jmp  && !id_load_use_stall_o));
+      ex_waits_ma_o       <= !flush_i && (stall_i ? ex_waits_ma_o       : (next_ex_waits_ma       && !id_load_use_stall_o));
+      ex_br_or_jal_imm1_o <= !flush_i && (stall_i ? ex_br_or_jal_imm1_o : (next_ex_br_or_jal_imm1 && !id_load_use_stall_o));
+      ex_is_jalr_o        <= !flush_i && (stall_i ? ex_is_jalr_o        : (next_ex_is_jalr        && !id_load_use_stall_o));
       if (fire_s0 && fire_s1) begin
         issue_seq_q <= seq_p2;
       end else if (fire_s0 || fire_s1) begin
