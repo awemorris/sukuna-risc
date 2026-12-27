@@ -393,8 +393,71 @@ after_fault:
     csrci   mstatus, (1 << 3)
     addi    s6, s6, 1
 
-    /* Total = 18 checks */
-    li      t0, 18
+    /* Total = 19 checks */
+    /* 19. Uncached load -> direct use + uncached/AMO WAW with 1..2 intervening ops + FPR uncached WAW */
+    li      a4, 0x02004000          /* CLINT mtimecmp (uncached R/W) */
+    li      t0, 0x7FFFFFFFFFFFFFF0
+    sd      t0, 0(a4)
+    fence   rw, rw
+    ld      t1, 0(a4)               /* uncached load */
+    addi    t2, t1, 5               /* direct use */
+    li      t0, 0x7FFFFFFFFFFFFFF5
+    bne     t2, t0, fail
+    /* uncached WAW: 1 intervening */
+    ld      t1, 0(a4)
+    li      t1, 611
+    nop
+    addi    t2, t1, 1
+    li      t0, 612
+    bne     t2, t0, fail
+    /* uncached WAW: 2 intervening */
+    ld      t1, 0(a4)
+    li      t1, 622
+    nop
+    nop
+    addi    t2, t1, 1
+    li      t0, 623
+    bne     t2, t0, fail
+    /* AMO WAW: 1 intervening */
+    addi    t3, s10, 0xA0
+    li      a5, 1
+    amoadd.d t1, a5, (t3)
+    li      t1, 455
+    nop
+    addi    t2, t1, 1
+    li      t0, 456
+    bne     t2, t0, fail
+    /* AMO WAW: 2 intervening */
+    amoadd.d t1, a5, (t3)
+    li      t1, 466
+    nop
+    nop
+    addi    t2, t1, 1
+    li      t0, 467
+    bne     t2, t0, fail
+    /* FPR uncached load WAW: 0, 1, 2 intervening */
+    fld     f1, 0(a4)
+    fadd.d  f1, f10, f11
+    fadd.d  f2, f1, f11
+    fmv.x.d t2, f2
+    li      t0, 0x401C000000000000
+    bne     t2, t0, fail
+    fld     f1, 0(a4)
+    fadd.d  f1, f10, f11
+    nop
+    fadd.d  f2, f1, f11
+    fmv.x.d t2, f2
+    bne     t2, t0, fail
+    fld     f1, 0(a4)
+    fadd.d  f1, f10, f11
+    nop
+    nop
+    fadd.d  f2, f1, f11
+    fmv.x.d t2, f2
+    bne     t2, t0, fail
+    addi    s6, s6, 1
+
+    li      t0, 19
     bne     s6, t0, fail
     sd      s6, 0(s11)
     sd      zero, 8(s11)
