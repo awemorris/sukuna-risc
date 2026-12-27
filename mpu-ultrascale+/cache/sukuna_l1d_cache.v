@@ -42,6 +42,8 @@ module sukuna_l1d_cache #(
   output wire [XLEN-1:0]            mem_rdata_o,
   output wire                       mem_resp_err_o,
   output wire                       mem_miss_stall_o,
+  output wire                       mem_done_o,          // S2 request completes this cycle (no cancel/kill term)
+  output wire                       mem_err_next_o,      // error response follows next cycle
   output wire                       sbuf_empty_o,
   output wire                       amo_lock_req_o,
   input  wire                       amo_lock_grant_i,
@@ -405,6 +407,9 @@ module sukuna_l1d_cache #(
   assign mem_rdata_o      = resp_rdata_q;
   assign mem_resp_err_o   = resp_err_q;
   assign mem_miss_stall_o = req_valid_q && !req_complete_now;
+  assign mem_done_o       = (state_q == S_IDLE && req_valid_q && req_write_q && !sbuf_full && !req_is_atomic) ||
+                            refill_done_q || amo_drain_done || load_hit_done;
+  assign mem_err_next_o   = refill_done_q && refill_err_q;
 
   // --------------------------------------------------------------------------
   // 8-Beat Refill and Atomic State Machine (No MSHR; S_REFILL_REQ waits for sbuf_empty)
@@ -651,6 +656,19 @@ module sukuna_l1d_cache #(
       $display("ERROR [l1d_cache hart %0d] accepted AMO_SC without lock/sbuf_empty (is_sc_pipe=%0b sbuf_empty=%0b grant=%0b)",
                HART_ID, is_sc_pipe_q, sbuf_empty, amo_lock_grant_q);
       $fatal(1, "l1d_cache accepted AMO_SC without amo_lock_grant_q");
+    end
+  end
+  // mem_done_o is the completion term without the kill/cancel inputs; a request
+  // accepted while an older one stays in S2 is a plain load or store.
+  always @(posedge clk_i) begin
+    if (rst_ni && !req_kill_now && (mem_done_o !== req_complete_now)) begin
+      $display("ERROR [l1d_cache hart %0d] mem_done_o=%0b req_complete_now=%0b", HART_ID, mem_done_o, req_complete_now);
+      $fatal(1, "l1d_cache mem_done_o mismatch");
+    end
+    if (rst_ni && req_valid_q && !req_complete_now && !req_kill_now && accept_req &&
+        (req_is_amo_rw_s1 || req_is_sc_s1)) begin
+      $display("ERROR [l1d_cache hart %0d] atomic accepted behind a waiting request op=%h", HART_ID, mem_req_op_i);
+      $fatal(1, "l1d_cache atomic accepted behind a waiting request");
     end
   end
 `endif

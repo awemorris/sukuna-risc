@@ -116,6 +116,8 @@ module sukuna_core #(
   wire [NUM_HARTS*XLEN-1:0]            l1d_rdata;
   wire [NUM_HARTS-1:0]                 l1d_resp_err;
   wire [NUM_HARTS-1:0]                 l1d_miss_stall;
+  wire [NUM_HARTS-1:0]                 l1d_done;
+  wire [NUM_HARTS-1:0]                 l1d_err_next;
   wire [NUM_HARTS-1:0]                 l1d_sbuf_empty;
   wire [NUM_HARTS-1:0]                 snoop_inv_valid;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] snoop_inv_paddr_w;
@@ -357,6 +359,8 @@ module sukuna_core #(
         .l1d_rdata_i           (l1d_rdata[h*XLEN +: XLEN]),
         .l1d_resp_err_i        (l1d_resp_err[h]),
         .l1d_miss_stall_i      (l1d_miss_stall[h]),
+        .l1d_done_i            (l1d_done[h]),
+        .l1d_err_next_i        (l1d_err_next[h]),
         .l1d_sbuf_empty_i      (l1d_sbuf_all_empty_q[h]),
         .snoop_inv_valid_i     (snoop_inv_valid[h]),
         .snoop_inv_paddr_w_i   (snoop_inv_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
@@ -476,6 +480,8 @@ module sukuna_core #(
     .mem_rdata_o          (l1d_rdata),
     .mem_resp_err_o       (l1d_resp_err),
     .mem_miss_stall_o     (l1d_miss_stall),
+    .mem_done_o           (l1d_done),
+    .mem_err_next_o       (l1d_err_next),
     .l1d_sbuf_empty_o     (l1d_sbuf_empty),
     .snoop_inv_valid_o    (snoop_inv_valid),
     .snoop_inv_paddr_w_o  (snoop_inv_paddr_w),

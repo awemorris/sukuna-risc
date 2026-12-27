@@ -45,6 +45,8 @@ module sukuna_l1_subsys #(
   output wire [NUM_HARTS*XLEN-1:0]              mem_rdata_o,
   output wire [NUM_HARTS-1:0]                   mem_resp_err_o,
   output wire [NUM_HARTS-1:0]                   mem_miss_stall_o,
+  output wire [NUM_HARTS-1:0]                   mem_done_o,
+  output wire [NUM_HARTS-1:0]                   mem_err_next_o,
   output wire [NUM_HARTS-1:0]                   l1d_sbuf_empty_o,
 
   // Snoop invalidation outputs to AGU (for multi-Hart LR/SC reservation clearing)
@@ -166,6 +168,8 @@ module sukuna_l1_subsys #(
         .mem_rdata_o        (mem_rdata_o[h*XLEN +: XLEN]),
         .mem_resp_err_o     (mem_resp_err_o[h]),
         .mem_miss_stall_o   (mem_miss_stall_o[h]),
+        .mem_done_o         (mem_done_o[h]),
+        .mem_err_next_o     (mem_err_next_o[h]),
         .sbuf_empty_o       (l1d_sbuf_empty_o[h]),
         .amo_lock_req_o     (amo_lock_req[h]),
         .amo_lock_grant_i   (amo_lock_grant[h]),

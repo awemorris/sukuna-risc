@@ -96,6 +96,8 @@ module sukuna_agu_eu #(
   input  wire [XLEN-1:0]        l1d_rdata_i,
   input  wire                   l1d_resp_err_i,
   input  wire                   l1d_miss_stall_i,
+  input  wire                   l1d_done_i,
+  input  wire                   l1d_err_next_i,
 
   // Dedicated Uncached / MMIO Port
   output wire                   uncached_req_valid_o,
@@ -1367,7 +1369,7 @@ module sukuna_agu_eu #(
     end
   end
 
-  wire _unused = &{1'b0, dtlb_cached_ok_i, l1d_miss_stall_i, killed_younger_cnt, 1'b0};
+  wire _unused = &{1'b0, dtlb_cached_ok_i, l1d_miss_stall_i, l1d_done_i, l1d_err_next_i, killed_younger_cnt, 1'b0};
 
 `ifndef SYNTHESIS
 `ifndef DISABLE_EQ_MON
