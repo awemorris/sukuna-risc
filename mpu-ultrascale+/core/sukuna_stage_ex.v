@@ -1262,6 +1262,58 @@ module sukuna_stage_ex #(
     end
   end
 
+  // Every MA_WB source takes the value of the youngest older load of its
+  // register, not of an earlier one. A load is accepted only when EX advances,
+  // so the table holds the loads older than the instructions in EX
+  reg [31:0] gpr_ld_q, fpr_ld_q;
+  reg [4:0]  gpr_ld_seq_q [0:31];
+  reg [4:0]  fpr_ld_seq_q [0:31];
+  wire       ld_accept     = ma_req_valid && ma_accept_rdy;
+  wire       ld_is_fpr     = (ma_op[7:4] == `AMO_FP) && !ma_op[3];
+  wire [6:0] ld_exp_vld    = {fpr_ld_q[fpr_rs3_i], fpr_ld_q[fpr_rs2_i], fpr_ld_q[fpr_rs1_i],
+                              gpr_ld_q[l1_rs2_i], gpr_ld_q[l1_rs1_i],
+                              gpr_ld_q[l0_rs2_i], gpr_ld_q[l0_rs1_i]};
+  wire [34:0] ld_exp_seq   = {fpr_ld_seq_q[fpr_rs3_i], fpr_ld_seq_q[fpr_rs2_i], fpr_ld_seq_q[fpr_rs1_i],
+                              gpr_ld_seq_q[l1_rs2_i], gpr_ld_seq_q[l1_rs1_i],
+                              gpr_ld_seq_q[l0_rs2_i], gpr_ld_seq_q[l0_rs1_i]};
+  reg        cap_tag_vld_q [0:6];
+  reg [4:0]  cap_tag_seq_q [0:6];
+  integer    src_k;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      gpr_ld_q <= 32'd0;
+      fpr_ld_q <= 32'd0;
+      for (src_k = 0; src_k < 7; src_k = src_k + 1) begin
+        cap_tag_vld_q[src_k] <= 1'b0;
+        cap_tag_seq_q[src_k] <= 5'd0;
+      end
+    end else begin
+      for (src_k = 0; src_k < 7; src_k = src_k + 1) begin
+        // Same enable as the data capture: the tag of the captured value
+        if (!ma_cap_vld_q[src_k]) begin
+          cap_tag_vld_q[src_k] <= buf_m[src_k];
+          cap_tag_seq_q[src_k] <= ma_out_seq;
+        end
+        if (!ex_freeze && !flush_i && sel_ma_wb[src_k] && src_live[src_k] && ld_exp_vld[src_k] &&
+            !((ma_cap_vld_q[src_k] ? cap_tag_vld_q[src_k] : buf_m[src_k]) &&
+              ((ma_cap_vld_q[src_k] ? cap_tag_seq_q[src_k] : ma_out_seq) == ld_exp_seq[src_k*5 +: 5]))) begin
+          $display("ERROR [stage_ex]: MA_WB source %0d takes load seq %0d, expected %0d", src_k,
+                   ma_cap_vld_q[src_k] ? cap_tag_seq_q[src_k] : ma_out_seq, ld_exp_seq[src_k*5 +: 5]);
+          $fatal(1, "stage_ex MA_WB operand from the wrong load");
+        end
+      end
+      if (ld_accept) begin
+        if (ld_is_fpr) begin
+          fpr_ld_q[ma_rd]     <= 1'b1;
+          fpr_ld_seq_q[ma_rd] <= ma_seq;
+        end else if (u_agu_eu.req_rd_gpr_nz) begin
+          gpr_ld_q[ma_rd]     <= 1'b1;
+          gpr_ld_seq_q[ma_rd] <= ma_seq;
+        end
+      end
+    end
+  end
+
   wire any_gpr_fwd_int = (fwd_sel_l0_rs1_i == FWD_INT_WB) || (fwd_sel_l0_rs2_i == FWD_INT_WB) ||
                          (fwd_sel_l1_rs1_i == FWD_INT_WB) || (fwd_sel_l1_rs2_i == FWD_INT_WB);
   wire any_fpr_fwd_int = (fwd_sel_fpr_rs1_i == FWD_INT_WB) || (fwd_sel_fpr_rs2_i == FWD_INT_WB) ||
