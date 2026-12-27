@@ -132,7 +132,7 @@ module sukuna_thread_pipe #(
   // --------------------------------------------------------------------------
   wire l1i_adv_en, stall_if1, stall_if2, stall_id, stall_ex;
   wire flush_if1, flush_if2, flush_id, flush_ex;
-  wire ex_stall;
+  wire ex_stall, ex_stall_n;
   wire id_load_use_stall;
   wire id_can_pair_inv;
 
@@ -239,6 +239,7 @@ module sukuna_thread_pipe #(
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
   wire [4:0]      ex_l0_seq, ex_l1_seq;
+  wire            ex_valid, ex_has_ma, ex_is_serial_ma, ex_is_csr, ex_sys_or_id_exc, ex_waits_ma, ex_is_br_or_jmp;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
   wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
@@ -453,6 +454,7 @@ module sukuna_thread_pipe #(
     .clk_i                (clk_i),
     .rst_ni               (rst_ni),
     .stall_i              (stall_id),
+    .stall_n_i            (ex_stall_n),
     .flush_i              (flush_id),
     .id_can_pair_inv_o    (id_can_pair_inv),
     .id_load_use_stall_o  (id_load_use_stall),
@@ -593,7 +595,14 @@ module sukuna_thread_pipe #(
     .ex_fwd_sel_fpr_rs2_o (fwd_sel_fpr_rs2),
     .ex_fwd_sel_fpr_rs3_o (fwd_sel_fpr_rs3),
     .ex_l0_seq_o          (ex_l0_seq),
-    .ex_l1_seq_o          (ex_l1_seq)
+    .ex_l1_seq_o          (ex_l1_seq),
+    .ex_valid_o           (ex_valid),
+    .ex_has_ma_o          (ex_has_ma),
+    .ex_is_serial_ma_o    (ex_is_serial_ma),
+    .ex_is_csr_o          (ex_is_csr),
+    .ex_sys_or_id_exc_o   (ex_sys_or_id_exc),
+    .ex_waits_ma_o        (ex_waits_ma),
+    .ex_is_br_or_jmp_o    (ex_is_br_or_jmp)
   );
 
   // --------------------------------------------------------------------------
@@ -670,6 +679,13 @@ module sukuna_thread_pipe #(
     .l0_writes_gpr_i       (ex_l0_writes_gpr),
     .l0_seq_i              (ex_l0_seq),
     .l1_seq_i              (ex_l1_seq),
+    .ex_valid_i            (ex_valid),
+    .ex_has_ma_i           (ex_has_ma),
+    .ex_is_serial_ma_i     (ex_is_serial_ma),
+    .ex_is_csr_i           (ex_is_csr),
+    .ex_sys_or_id_exc_i    (ex_sys_or_id_exc),
+    .ex_waits_ma_i         (ex_waits_ma),
+    .ex_is_br_or_jmp_i     (ex_is_br_or_jmp),
     .fpr_src1_i            (ex_l0_fpr_src1),
     .fpr_src2_i            (ex_l0_fpr_src2),
     .fpr_src3_i            (ex_l0_fpr_src3),
@@ -711,6 +727,7 @@ module sukuna_thread_pipe #(
     .branch_mispredict_o   (branch_mispredict),
     .branch_target_o       (branch_target),
     .ex_stall_o            (ex_stall),
+    .ex_stall_n_o          (ex_stall_n),
     .dtlb_lookup_valid_o   (dtlb_lookup_valid_o),
     .dtlb_is_store_o       (dtlb_is_store_o),
     .dtlb_vaddr_w_o        (dtlb_vaddr_w_o),
@@ -894,6 +911,7 @@ module sukuna_thread_pipe #(
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
     .ex_stall_i         (ex_stall),
+    .ex_stall_n_i       (ex_stall_n),
     .id_load_use_stall_i(id_load_use_stall),
     .l1i_miss_i         (l1i_miss_i),
     .if2_stall_req_i    (if2_stall_req),

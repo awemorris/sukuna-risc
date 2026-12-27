@@ -90,6 +90,13 @@ module sukuna_stage_ex #(
   input  wire                   l0_writes_gpr_i,
   input  wire [4:0]             l0_seq_i,
   input  wire [4:0]             l1_seq_i,
+  input  wire                   ex_valid_i,
+  input  wire                   ex_has_ma_i,
+  input  wire                   ex_is_serial_ma_i,
+  input  wire                   ex_is_csr_i,
+  input  wire                   ex_sys_or_id_exc_i,
+  input  wire                   ex_waits_ma_i,
+  input  wire                   ex_is_br_or_jmp_i,
 
   // Floating-Point Register File Inputs
   input  wire [XLEN-1:0]        fpr_src1_i,
@@ -141,6 +148,7 @@ module sukuna_stage_ex #(
 
   // Stall Output to Hazard Unit
   output wire                   ex_stall_o,
+  output wire                   ex_stall_n_o,
 
   // DTLB Interface
   output wire                   dtlb_lookup_valid_o,
@@ -880,27 +888,34 @@ module sukuna_stage_ex #(
                        !priv_has_exc && !br_misal_pre && !is_slow_int && !interrupt_pending_i;
   wire l0_overlap_fire = !ex_freeze && !flush_i && l0_overlap_ok && ma_busy;
 
-  // Stage C Stall Control:
-  //   - Normal cached/uncached MA-only ops stream into AGU at 1/cycle (gated by FF-only ma_accept_rdy)
-  //   - Single-cycle INT/Branch/Jump overlap in-flight MA via 1-entry WB Hold Buffer (stalls only on wb_hold)
-  //   - Multi-cycle INT (mul/div/shift), FP, LR/SC/AMO/CBO, SYS/CSR/exc/br_misal wait for MA drain
+  // Pre-computed static stall classes combined with dynamic EX state
   reg            is_fp_op_q;
   reg            sys_csr_wen_q;
-  wire ma_is_amo_cbo     = (ma_op[7:4] != `AMO_NONE) && (ma_op[7:4] != `AMO_FP);
-  wire ex_ma_only        = m_valid && m_ma_en && !other_valid && !priv_has_exc && !l0_op_is_sys && !l0_op_is_fp;
-  wire ex_non_ma_wait    = m_valid && !ex_ma_only && !l0_overlap_ok && ma_busy;
-  wire ma_pipe_stall     = ma_valid && !ma_accept_rdy;
-  wire ma_serial_stall   = ma_valid && ma_is_amo_cbo && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
-  wire sys_ma_stall      = m_valid && (l0_op_is_sys || priv_has_exc || br_misal_pre) &&
-                           (ma_busy || ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q);
-  wire cbo_drain_stall   = is_cbo_any && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
-  assign non_eu_stall    = wb_hold || ex_non_ma_wait || ma_pipe_stall || ma_serial_stall || irq_ma_drain_stall ||
-                           sys_ma_stall || cbo_drain_stall || csr_stall;
+  wire ma_drain_busy     = ma_busy || ma_out_valid || !l1d_sbuf_empty_i;
+  wire sys_drain_busy    = ma_drain_busy || (is_fp_op_q && int_out_valid) || sys_csr_wen_q;
+  wire br_misal_fast     = ex_is_br_or_jmp_i && br_target_bit1;
+  wire dyn_exc_fast      = ex_valid_i && (fp_fs_exc || fp_rm_exc || cbo_illegal || illegal_priv || csr_illegal);
+  wire ma_pipe_stall_f   = ex_has_ma_i && !ma_accept_rdy;
+  wire ma_serial_stall_f = ex_is_serial_ma_i && ma_drain_busy;
+  wire csr_stall_f       = ex_is_csr_i && !csr_done_q;
+  wire non_ma_wait_f     = (ex_waits_ma_i || dyn_exc_fast || br_misal_fast || (ex_valid_i && interrupt_pending_i)) && ma_busy;
+  wire sys_ma_stall_f    = (ex_sys_or_id_exc_i || dyn_exc_fast || br_misal_fast) && sys_drain_busy;
+  wire irq_drain_stall_f = ex_valid_i && interrupt_pending_i && ex_irq_wait;
+
+  // Keep sys_ma_stall alias for csr_done_q / irq_ready / sys_valid_q internal logic
+  wire sys_ma_stall      = sys_ma_stall_f;
+  assign non_eu_stall    = wb_hold || non_ma_wait_f || ma_pipe_stall_f || ma_serial_stall_f ||
+                           irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
   wire other_ex_stall    = fp_busy || non_eu_stall;
 
-  assign ex_stall_o = int_busy || other_ex_stall;
-  assign int_freeze = !int_busy && other_ex_stall;
-  assign ex_freeze  = int_busy || other_ex_stall;
+  wire stall_grp_a = int_busy || fp_busy || wb_hold || non_ma_wait_f || ma_pipe_stall_f;
+  wire stall_grp_b = ma_serial_stall_f || irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
+  (* keep = "true", max_fanout = 64 *) wire ex_stall_n_int = !(stall_grp_a || stall_grp_b);
+
+  assign ex_stall_o   = stall_grp_a || stall_grp_b;
+  assign ex_stall_n_o = ex_stall_n_int;
+  assign int_freeze   = !int_busy && other_ex_stall;
+  assign ex_freeze    = int_busy || other_ex_stall;
 
   // --------------------------------------------------------------------------
   // Pipeline Registers to WB Stage (Lane 0: INT/CSR/FP, Lane 1: MA)
@@ -1117,13 +1132,46 @@ module sukuna_stage_ex #(
 
 `ifndef SYNTHESIS
   wire [4:0] wb_seq_abs = wb_seq_diff[4] ? (~wb_seq_diff + 5'd1) : wb_seq_diff;
-  always @(posedge clk_i) begin
-    if (rst_ni && ma_out_valid && int_wb_valid && !wb_hold) begin
-      if (wb_seq_diff == 5'd0 || wb_seq_abs >= 5'd16) begin
-        $display("ERROR [stage_ex]: invalid 5-bit issue_seq diff=%0d (int=%0d ma=%0d)",
-                 wb_seq_diff, int_wb_seq, ma_out_seq);
-        $fatal(1, "stage_ex 5-bit issue_seq range violated");
+  wire orig_ma_amo_cbo  = (ma_op[7:4] != `AMO_NONE) && (ma_op[7:4] != `AMO_FP);
+  wire orig_ex_ma_only  = m_valid && m_ma_en && !other_valid && !priv_has_exc && !l0_op_is_sys && !l0_op_is_fp;
+  wire orig_non_ma_wait = m_valid && !orig_ex_ma_only && !l0_overlap_ok && ma_busy;
+  wire orig_ma_pipe     = ma_valid && !ma_accept_rdy;
+  wire orig_ma_serial   = ma_valid && orig_ma_amo_cbo && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
+  wire orig_sys_ma      = m_valid && (l0_op_is_sys || priv_has_exc || br_misal_pre) &&
+                          (ma_busy || ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q);
+  wire orig_cbo_drain   = is_cbo_any && (ma_busy || ma_out_valid || !l1d_sbuf_empty_i);
+  wire orig_ex_stall    = int_busy || fp_busy || wb_hold || orig_non_ma_wait || orig_ma_pipe ||
+                          orig_ma_serial || irq_ma_drain_stall || orig_sys_ma || orig_cbo_drain || csr_stall;
+  reg [63:0] eq_ex_stall_chk_q;
+  reg [63:0] eq_ex_stall_ext_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_ex_stall_chk_q <= 64'd0;
+      eq_ex_stall_ext_q <= 64'd0;
+    end else begin
+      eq_ex_stall_chk_q <= eq_ex_stall_chk_q + 64'd1;
+      if (orig_ex_stall && !ex_stall_o) begin
+        $display("ERROR [stage_ex]: missed ex_stall_o (orig=1 new=0)");
+        $fatal(1, "stage_ex ex_stall_o equivalence failed");
       end
+      if (ex_stall_n_o !== !ex_stall_o) begin
+        $fatal(1, "stage_ex: ex_stall_n_o mismatch with !ex_stall_o");
+      end
+      if (ex_stall_o && !orig_ex_stall) begin
+        eq_ex_stall_ext_q <= eq_ex_stall_ext_q + 64'd1;
+      end
+      if (ma_out_valid && int_wb_valid && !wb_hold) begin
+        if (wb_seq_diff == 5'd0 || wb_seq_abs >= 5'd16) begin
+          $display("ERROR [stage_ex]: invalid 5-bit issue_seq diff=%0d (int=%0d ma=%0d)",
+                   wb_seq_diff, int_wb_seq, ma_out_seq);
+          $fatal(1, "stage_ex 5-bit issue_seq range violated");
+        end
+      end
+    end
+  end
+  final begin
+    if (eq_ex_stall_chk_q != 64'd0) begin
+      $display("EQ_MON [ex_stall]: checks=%0d extra=%0d", eq_ex_stall_chk_q, eq_ex_stall_ext_q);
     end
   end
 `endif
