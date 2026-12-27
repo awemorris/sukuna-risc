@@ -18,6 +18,8 @@ module sukuna_stage_id #(
   input  wire             flush_i,
   output wire             id_can_pair_inv_o,
   output wire             id_load_use_stall_o,
+  output wire             id_lu_nos2b_o,
+  output wire             id_lu_s2b_o,
 
   // Inputs from IF2
   input  wire             if2_valid0_i,
@@ -508,12 +510,13 @@ module sukuna_stage_id #(
 
   wire older_valid = if2_slot1_is_older_i ? eff_s1_valid : eff_s0_valid;
 
-  wire lu_stall_nos2b = lu_s0_r1_ns || lu_s0_r2_ns || lu_s1_r1_ns || lu_s1_r2_ns ||
-                        lu_s0_f3_ns || lu_s1_f3_ns;
-  wire lu_stall_s2b   = lu_s0_r1_2b || lu_s0_r2_2b || lu_s1_r1_2b || lu_s1_r2_2b ||
-                        lu_s0_f3_2b || lu_s1_f3_2b;
-  wire id_load_use_stall_int = lu_stall_nos2b || (lu_stall_s2b && !ma_s2b_resp_ok_i);
-  assign id_load_use_stall_o = id_load_use_stall_int;
+  (* keep = "true" *) wire lu_stall_nos2b = lu_s0_r1_ns || lu_s0_r2_ns || lu_s1_r1_ns || lu_s1_r2_ns ||
+                                            lu_s0_f3_ns || lu_s1_f3_ns;
+  (* keep = "true" *) wire lu_stall_s2b   = lu_s0_r1_2b || lu_s0_r2_2b || lu_s1_r1_2b || lu_s1_r2_2b ||
+                                            lu_s0_f3_2b || lu_s1_f3_2b;
+  assign id_lu_nos2b_o       = lu_stall_nos2b;
+  assign id_lu_s2b_o         = lu_stall_s2b;
+  assign id_load_use_stall_o = lu_stall_nos2b || (lu_stall_s2b && !ma_s2b_resp_ok_i);
 
   wire _unused_id = &{1'b0, ma_s0_valid_i, ma_s1_valid_i, ma_s2a_valid_i, ma_s2b_valid_i,
                       d0_is_int, d1_is_int, d0_dual_alu, d0_ld_int, d1_dual_ma, d1_ld_int, d1_st_int,
