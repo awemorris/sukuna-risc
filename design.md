@@ -1,12 +1,12 @@
 # Sukuna-RISC アーキテクチャ詳細設計書 (design.md)
 
-本ドキュメントは、Sukuna-RISC の基本コンセプト（RV64G, 2-Hart SMT, 非対称デュアルイシュー, L1/L2キャッシュ, Sv39 MMU）に基づき、RTL実装に必要となる詳細ブロック、制御シグナル、データパス結線、パイプライン制御アルゴリズム、ストール・バブル挙動、およびシステム全体の統合ブロック図を定義します。
+本ドキュメントは、Sukuna-RISC の基本コンセプト（RV64G, multi-core（1 core に 1 hart）, 共有 FPU, 非対称デュアルイシュー, L1/L2キャッシュ, Sv39 MMU）に基づき、RTL実装に必要となる詳細ブロック、制御シグナル、データパス結線、パイプライン制御アルゴリズム、ストール・バブル挙動、およびシステム全体の統合ブロック図を定義します。
 
 ---
 
 ## 1. 全体アーキテクチャ概要
 
-Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T3）構成のインオーダー 3-SMT プロセッサです。
+Sukuna-RISC は、3-core（1 core に 1 hart、mp1 の実装は 2 core）、共有 FPU のインオーダープロセッサです。パイプライン、レジスタ、CSR、整数の演算器、AGU、L1I・L1D、L1 の TLB は hart ごとに持ち、FPU、L2 TLB、Page Table Walker、L2 キャッシュを全 hart で共有します。
 
 ### 主要パラメータ
 - **ISA**: RISC-V RV64G (RV64I, M, A, F, D, Zicsr, Zifencei, 32-bit fixed-length)
@@ -14,12 +14,12 @@ Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T
     - 圧縮命令は命令キャッシュへの圧力を緩める技術であり、その効果は主に高性能なプロセッサで活きると捉えています。インオーダー 2 命令発行の本設計では、命令キャッシュへの圧力は比較的小さいと考えました。
     - 対応するにはフェッチ段またはデコード段に可変長の命令の切り出しと展開が必要で、段数の増加や動作周波数の低下を招く可能性があります。
     - 以上から、消費電力と規模を抑えることを重視する本設計には、固定長の命令の方が合うと判断しました。
-- **Harts (Threads)**: 3 Harts
-  - **Hart 0 (T1: Kernel)**: OSカーネル、ドライバ、外部割り込み処理
-  - **Hart 1 (T2: Foreground)**: アプリケーションメインスレッド
-  - **Hart 2 (T3: Background)**: バックグラウンドサービス、ワーカースレッド
+- **Cores / Harts**: 3 cores（1 core に 1 hart、計 3 Harts）
+  - **Hart 0 (Kernel)**: OSカーネル、ドライバ、外部割り込み処理
+  - **Hart 1 (Foreground)**: アプリケーションメインスレッド
+  - **Hart 2 (Background)**: バックグラウンドサービス、ワーカースレッド
   - ※mp1 の実装は 2 hart（L1D は 16 KB × 2）。
-- **パイプライン段数**: 7段インオーダー（各スレッド独立フロントエンド〜EX）
+- **パイプライン段数**: 7段インオーダー（各 core 独立のフロントエンド〜EX）
   - `IF1` $\to$ `IF2` $\to$ `ID1` $\to$ `ID2` $\to$ `ID3` $\to$ `EX` $\to$ `WB`
   - ※`IF1b` の `IF2` への統合は未実装。
 - **イシュー方式**: レーン固定型 非対称デュアルイシュー (In-order Dual-Lane with EX Enable Control)
@@ -30,20 +30,20 @@ Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T
   - ※`MA` $\to$ `INT` の同時発行は未実装。
 - **キャッシュ階層**:
   - パラメータ化 N-way セットアソシアティブ ($2 \le N \le 32$)
-  - L1I: 48KB (各スレッド専用 16KB × 3, デフォルト 4-way)
-  - L1D: 48KB (各スレッド専用 16KB × 3, デフォルト 4-way, 8-bit バイトイネーブル対応)
+  - L1I: 48KB (各 core 専用 16KB × 3, デフォルト 4-way)
+  - L1D: 48KB (各 core 専用 16KB × 3, デフォルト 4-way, 8-bit バイトイネーブル対応)
   - L2: 256KB (共有, デフォルト 8-way)
   - 物理アドレス幅 (`PADDR_WIDTH`): `config.mk` で 32〜40 bit を設定可能。タグ幅は動的計算 ($\text{TAG\_WIDTH} = \text{PADDR\_WIDTH} - \text{INDEX\_BITS} - 6$)
   - モジュール間アドレス配線: 下位2ビット削り（`[PADDR_WIDTH-1:2]` ワードアドレス）の全面採用
 - **MMU**:
-  - L1-ITLB: 8エントリ (各スレッド専用, 1-cycle, ワードアドレス変換)
-  - L1-DTLB: 8エントリ (各スレッド専用, 1-cycle, ワードアドレス変換)
+  - L1-ITLB: 8エントリ (各 core 専用, 1-cycle, ワードアドレス変換)
+  - L1-DTLB: 8エントリ (各 core 専用, 1-cycle, ワードアドレス変換)
   - Shared L2-TLB: 256エントリ (共有)
   - Shared PTW: ハードウェアページテーブルウォーカー (共有)
 
 ---
 
-## 2. スレッドパイプライン詳細設計 (Pipeline Stages & Dual-Lane Control)
+## 2. core のパイプライン詳細設計 (Pipeline Stages & Dual-Lane Control)
 
 高周波動作（FPGA 500MHz / ASIC 1.5GHz）を達成するため、パイプラインは `IF1 -> IF2 -> ID1 -> ID2 -> ID3 -> EX -> WB` の7段構成とし、各段の責務を厳密に分離します。
 
@@ -279,9 +279,9 @@ EX メモリストール   Load-Use ハザード       単一イシュー片肺 
 - **原因**: MA-EU が L1D キャッシュミス、L2 リフィル待ち、または TLB ミスを起こした時。
 - **制御挙動**:
   - MA-EU が `ex_stall` をアサート。
-  - **上流全段ストール (Hold)**: 同一スレッド内の **`ID3, ID2, ID1, IF2, IF1` をすべてホールド（クロックイネーブル停止、PC更新停止）**。
+  - **上流全段ストール (Hold)**: 同一 core 内の **`ID3, ID2, ID1, IF2, IF1` をすべてホールド（クロックイネーブル停止、PC更新停止）**。
   - **WB段**: すでに完了済みの命令は排出し、未完了のEX段が解決するまでパイプラインを完全凍結。
-  - ※他スレッド（SMT）の独立パイプラインには一切波及しない。
+  - ※他の core の独立パイプラインには一切波及しない。
 
 #### パターン 2：ロード直後のデータ依存 (Load-Use Hazard) による 1サイクルバブル
 - **原因**: MA（Load命令）の直後の命令が、ロードされたレジスタ `rd` を参照する場合（README: `1-bubble follows ld`）。
@@ -315,11 +315,11 @@ EX メモリストール   Load-Use ハザード       単一イシュー片肺 
   - ※今の実装（`wb_hold`）では MA が `S0` $\to$ `S1` $\to$ `S2A` / `S2B` $\to$ `BUF`（キャッシュヒット時 4 サイクル）を要するため、完了済み INT 結果は 1 エントリ保持バッファ（`wb_hold`）に先行 MA の 3-bit 発行順序番号（`wb_l0_wait_seq_q`）と共に保持され、先行 MA の例外（Address Misaligned、DTLB Page/Access Fault、L1D/L2 バスエラー）有無が `S2B` / 応答確定で決まるまで WB コミットを待機する（キャッシュヒット時、MA と同サイクルに発行された INT は 3 サイクル待機、MA の 1 サイクル後に発行された INT は EX で 2 サイクル待機；キャッシュミス・TLB リプレイ時は例外確定まで待機）。先行 MA が例外を確定させた場合は `wb_hold` および後続命令を即座に無効化（スクワッシュ）する。
 
 #### パターン 5：共有 EX (FP / SIMD) のビジーストール
-- **原因**: 他スレッドが共有 FP/SIMD ユニットを使用中、または CFP-EU1（除算 FDIV / 平方根 FSQRT 等の可変長多サイクル）が演算中の場合。
+- **原因**: 他の core が共有 FP/SIMD ユニットを使用中、または CFP-EU1（除算 FDIV / 平方根 FSQRT 等の可変長多サイクル）が演算中の場合。
   - ※RVV / SIMD は未実装。
 - **制御挙動**:
   - 共有アービターがビジーを通知。
-  - 当該スレッドの **ID1/ID2/ID3 でイシュー保留ストール**をかけ、共有ユニットが空くまで待機（専用INT/MAには波及しない）。
+  - 当該 core の **ID1/ID2/ID3 でイシュー保留ストール**をかけ、共有ユニットが空くまで待機（専用INT/MAには波及しない）。
 
 #### パターン 6：分岐予測ミス / トラップによる「全段フラッシュ (Pipeline Clear)」
 - **原因**: 分岐命令の予測失敗、または ECALL / 外部割り込みの発生。
@@ -360,8 +360,8 @@ flowchart TB
         CLINT -->|"MTIP / MSIP (Hart 0/1/2)"| CSR_ALL["CSR Units (0/1/2)"]
     end
 
-    subgraph Thread_Pipes ["各スレッド専用パイプライン (Hart 0 / 1 / 2)"]
-        subgraph FrontEnd ["Front-End (各スレッド独立)"]
+    subgraph Core_Pipes ["各 core 専用パイプライン (Hart 0 / 1 / 2)"]
+        subgraph FrontEnd ["Front-End (各 core 独立)"]
             PC_BPU["PC Gen & BPU<br/>(BTB/BHT/RAS)"] --> IF1_IF2["IF1 / IF2<br/>(L1I Fetch)"]
         end
 
@@ -382,7 +382,7 @@ flowchart TB
             ID3 -->|"Lane 1 バス (inst1)"| MA_EU
         end
 
-        subgraph Thread_WB ["Writeback & Commit"]
+        subgraph Core_WB ["Writeback & Commit"]
             INT_EU --> WB["WB段 (Commit / GPR更新)<br/>Lane 0(先行) 例外時に Lane 1(後続) をスクワッシュ"]
             MA_EU --> WB
         end
@@ -397,8 +397,8 @@ flowchart TB
 
     subgraph Shared_EX_Units ["共有実行ユニット (Shared EX Blocks)"]
         ARBITER_FP["FP/SIMD Request Arbiter<br/>(調停 & スケジューラ)"]
-        ID3 -.->|"Lane 1: FP要求 (T1/T2/T3)"| ARBITER_FP
-        ID3 -.->|"Lane 1: SIMD要求 (T1/T2/T3)"| ARBITER_FP
+        ID3 -.->|"Lane 1: FP要求 (Hart 0/1/2)"| ARBITER_FP
+        ID3 -.->|"Lane 1: SIMD要求 (Hart 0/1/2)"| ARBITER_FP
 
         ARBITER_FP --> FP_EU1["FP-EU1 (単精度/倍精度 FADD/FMUL)<br/>[固定レイテンシ]"]
         ARBITER_FP --> FMA_EU1["FMA-EU1 (積和演算 FMA)<br/>[固定レイテンシ]"]
@@ -461,10 +461,10 @@ flowchart TB
 | **ID2段** | **EX段 (INT/MA)** | `int_en_l0/l1`, `ma_en_l0/l1` | 制御 | **EXユニットのレーン選択駆動イネーブル信号** |
 | **ID1段** | **RegFile** | `raddr_inst0_rs1/rs2`, `raddr_inst1_rs1/rs2` | アドレス | **命令固定ビット直結（MUXなし）の読み出しアドレス** |
 | **ID1段** | **Shared FP/SIMD Arbiter** | `req_valid`, `hart_id[1:0]`, `op_type`, `operands` | データ/制御 | FP/SIMDユニット利用要求とオペランド |
-| **Shared FP/SIMD** | **Hazard Unit** | `unit_busy`, `stall_thread[2:0]` | 制御 | ユニットビジー通知による該当スレッドのイシューストール |
-| **Shared FP/SIMD** | **WB段 (Commit)** | `resp_valid`, `hart_id[1:0]`, `dest_reg`, `res_data` | データ/制御 | 演算完了結果の各スレッドWriteback段への返却 |
+| **Shared FP/SIMD** | **Hazard Unit** | `unit_busy`, `stall_thread[2:0]` | 制御 | ユニットビジー通知による該当 core のイシューストール |
+| **Shared FP/SIMD** | **WB段 (Commit)** | `resp_valid`, `hart_id[1:0]`, `dest_reg`, `res_data` | データ/制御 | 演算完了結果の各 core の Writeback段への返却 |
 | **MA段 (AGU)** | **L1-DTLB / L1D** | `req_valid`, `vaddr[63:0]`, `wdata[63:0]`, `mem_op` | データ/制御 | ロード・ストア要求 |
-| **L1D Cache** | **Coherence Unit** | `snoop_req`, `snoop_resp`, `invalidate_line` | 制御 | スレッド間キャッシュ一貫性維持信号 |
+| **L1D Cache** | **Coherence Unit** | `snoop_req`, `snoop_resp`, `invalidate_line` | 制御 | core 間キャッシュ一貫性維持信号 |
 | **TLB / PTW** | **L2 Cache Arbiter** | `ptw_req_addr`, `ptw_data_resp` | データ/制御 | ページテーブルエントリ（PTE）フェッチ要求 |
 | **L1I / L1D** | **L2 Cache Arbiter** | `l2_req_valid`, `l2_req_type`, `line_addr`, `wline` | データ/制御 | キャッシュライン（64Byte）のリフィルおよびライトバック |
 
@@ -482,7 +482,7 @@ flowchart TB
 4. **共有ユニット調停 & MMU統合 (Phase 4)**:
    - FP/SIMD 調停器、L1/L2 TLB、およびハードウェアPTWの接続。
 5. **コヒーレンシ & L2キャッシュ統合 (Phase 5)**:
-   - 3スレッド間の一貫性制御と共有L2キャッシュの統合検証。
+   - 3 core 間の一貫性制御と共有L2キャッシュの統合検証。
 
 ---
 
@@ -516,7 +516,7 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 
 ### 7.2 CSR (Control and Status Register) レジスタマップ
 
-各Hart（スレッドパイプライン）は独立した `sukuna_csr_unit` を保持します。
+各Hart（core）は独立した `sukuna_csr_unit` を保持します。
 
 | アドレス | レジスタ名 | 権限 | 説明 |
 | :--- | :--- | :--- | :--- |
@@ -533,7 +533,7 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 | `0x342` | `mcause` | M (RW) | マシントラップ原因コード (MSB=割り込みフラグ, [4:0]=Cause) |
 | `0x343` | `mtval` | M (RW) | マシントラップ付加情報 (不正アドレス / 不正命令コード) |
 | `0x344` | `mip` | M (RO/W) | マシン割り込み保留 (外部PLIC/CLINT入力およびソフトウェア割り込み) |
-| `0xF14` | `mhartid` | M (RO) | ハードウェアスレッドID (`0`, `1`, `2`) |
+| `0xF14` | `mhartid` | M (RO) | ハードウェア hart ID (`0`, `1`, `2`) |
 | `0x100` | `sstatus` | S (RW) | `mstatus` のS-mode射影マスクビュー (`SIE, SPIE, SPP, FS, SUM, MXR`) |
 | `0x104` | `sie` | S (RW) | `mideleg` で委譲されたS-mode割り込みイネーブル (`SEIE, STIE, SSIE`) |
 | `0x105` | `stvec` | S (RW) | スーパーバイザトラップベクタ基底アドレス |

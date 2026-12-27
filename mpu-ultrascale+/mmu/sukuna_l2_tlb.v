@@ -1,7 +1,7 @@
 // ============================================================================
 // Shared L2-TLB (256 Entries, 4-Way Set Associative) (Verilog 2005)
 // Complies with design-rule.md
-// Multi-cycle shared TLB servicing misses from all threads' L1-TLBs
+// Multi-cycle shared TLB servicing misses from all harts' L1-TLBs
 // Target: Distributed RAM (am_ram_dist) for 4 ways x 64 sets
 // ============================================================================
 

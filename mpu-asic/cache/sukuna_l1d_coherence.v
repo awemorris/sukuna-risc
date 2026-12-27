@@ -1,7 +1,7 @@
 // ============================================================================
 // L1D Coherence / Invalidation Controller (Verilog 2005)
 // Complies with design-rule.md & style.md
-// Maintains memory coherence across the 3 SMT threads' L1 data caches
+// Maintains memory coherence across the 3 cores' L1 data caches
 // Broadcasts invalidation requests when any Hart executes a store
 // ============================================================================
 

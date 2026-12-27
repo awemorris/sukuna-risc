@@ -55,7 +55,7 @@ module sukuna_hazard_unit (
   // Global Stall: EX memory stall or Shared EU wait freezes all upstream stages
   wire upstream_freeze = ex_stall_i || shared_eu_stall_i;
 
-  // L1I is decoupled via IF2 fetch queue; only halt on WFI in thread pipe
+  // L1I is decoupled via IF2 fetch queue; only halt on WFI in the core pipeline
   // upstream_freeze and ID1 slot-1 hold are decoupled from IF1 via IF2 skid buffer (Rule 5)
   assign stall_l1i_o = 1'b0;
   assign stall_if1_o = l1i_miss_i || if2_stall_req_i;

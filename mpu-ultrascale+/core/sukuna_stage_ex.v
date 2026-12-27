@@ -404,7 +404,7 @@ module sukuna_stage_ex #(
                        (fp_state_q == FP_HOLD);
   wire fp_busy = is_fp_op && !fp_resp_ready;
 
-  // Decouple fp_req_valid_o from flush_i (breaks cross-thread trap -> shared FPU arbiter path!)
+  // Decouple fp_req_valid_o from flush_i (breaks cross-core trap -> shared FPU arbiter path!)
   assign fp_req_valid_o  = (fp_state_q == FP_REQ);
   assign fp_req_rd_o     = fp_req_rd_q;
   assign fp_req_funct7_o = fp_req_funct7_q;

@@ -1,5 +1,5 @@
 // ============================================================================
-// Single Thread Pipeline (Hart) Wrapper (Verilog 2005)
+// Single-Hart Core Pipeline Wrapper (Verilog 2005)
 // UltraScale+ 5-Stage Pipeline: IF1 -> IF2 -> ID -> EX -> WB
 // Features:
 //   - In-order Dual-Lane architecture (Lane 0: INT/BR/SYS/FP/MA, Lane 1: MA)
