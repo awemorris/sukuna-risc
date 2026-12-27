@@ -10,9 +10,9 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run agu-lr-snoop retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run fp-check agu-lr-snoop retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
 
-all: run
+all: run fp-check
 
 MPU_SRCS := $(MPU)/../sukuna_top.v $(shell find $(MPU) -name '*.v' -o -name '*.vh')
 LIB_SRCS := $(shell find $(LIB) -name '*.v' -o -name '*.vh')
@@ -89,6 +89,13 @@ $(WORK)/obj_agu_lr_snoop/Vtb_agu_lr_snoop: tb_agu_lr_snoop.v $(DUT_SRCS)
 	  -I$(MPU)/include -y $(MPU)/core $(LIBY) \
 	  --top-module tb_agu_lr_snoop --Mdir $(WORK)/obj_agu_lr_snoop \
 	  tb_agu_lr_snoop.v
+
+# Every RV64FD instruction (all rounding modes, flags) and random FP streams
+# against qemu-riscv64-static.  Run it after every change of the CPU.
+FP_FIRST ?= 1
+FP_LAST  ?= 10
+fp-check: $(WORK)/obj_audit/Vsukuna_top
+	bash fp/run_fp.sh $< $(WORK)/fp $(FP_FIRST) $(FP_LAST)
 
 agu-lr-snoop: $(WORK)/obj_agu_lr_snoop/Vtb_agu_lr_snoop
 	$(WORK)/obj_agu_lr_snoop/Vtb_agu_lr_snoop
