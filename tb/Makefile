@@ -86,7 +86,7 @@ run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_
 clean:
 	rm -rf $(WORK)
 
-BASE_REV ?= 9f16a353
+BASE_REV ?= eafd52f3
 BASE_SHA := $(shell git -C $(ROOT) rev-parse --short=12 $(BASE_REV)^{commit} 2>/dev/null || echo $(BASE_REV) | tr '/: ' '___')
 BASE_DIR := $(WORK)/base_$(BASE_SHA)
 BASE_MPU := $(BASE_DIR)/rtl/soc/mp1/mpu/mpu-ultrascale+
