@@ -786,23 +786,58 @@ module sukuna_stage_id #(
                        (issue_s1 && (l1_rs1_hit_s2b || l1_rs2_hit_s2b)) ||
                        (older_valid && ((uses_fpr1 && fpr1_hit_s2b) || (uses_fpr2 && fpr2_hit_s2b) || (uses_fpr3 && fpr3_hit_s2b)));
   wire orig_lu_stall = orig_lu_nos2b || (orig_lu_s2b && !ma_s2b_resp_ok_i);
+
+  wire [6:0] chk_op0 = if2_inst0_i[6:0], chk_op1 = if2_inst1_i[6:0];
+  wire [2:0] chk_f3_0 = if2_inst0_i[14:12], chk_f3_1 = if2_inst1_i[14:12];
+  wire [4:0] chk_f5_0 = if2_inst0_i[31:27], chk_f5_1 = if2_inst1_i[31:27];
+  wire chk_no_flt0 = !if2_fault0_i && !if2_acc_fault0_i;
+  wire chk_no_flt1 = !if2_fault1_i && !if2_acc_fault1_i;
+  wire chk_old_ug1_0 = chk_no_flt0 && (raw_rs1_0 != 5'd0) && !((chk_op0 == 7'b0110111) || (chk_op0 == 7'b0010111) || (chk_op0 == 7'b1101111) || ((chk_op0 == 7'b0001111) && (chk_f3_0 != 3'b010)) || ((chk_op0[6:4] == 3'b100) && (chk_op0[1:0] == 2'b11)) || ((chk_op0 == 7'b1110011) && ((chk_f3_0 == 3'b000) || chk_f3_0[2])));
+  wire chk_old_ug2_0 = chk_no_flt0 && (raw_rs2_0 != 5'd0) && !((chk_op0 == 7'b0110111) || (chk_op0 == 7'b0010111) || (chk_op0 == 7'b1101111) || (chk_op0 == 7'b1100111) || (chk_op0 == 7'b0000011) || (chk_op0 == 7'b0000111) || (chk_op0 == 7'b0010011) || (chk_op0 == 7'b0011011) || (chk_op0 == 7'b1110011) || (chk_op0 == 7'b0001111) || ((chk_op0[6:4] == 3'b100) && (chk_op0[1:0] == 2'b11)) || ((chk_op0 == 7'b0101111) && (chk_f5_0 == 5'b00010)));
+  wire chk_old_ug1_1 = chk_no_flt1 && (raw_rs1_1 != 5'd0) && !((chk_op1 == 7'b0110111) || (chk_op1 == 7'b0010111) || (chk_op1 == 7'b1101111) || ((chk_op1 == 7'b0001111) && (chk_f3_1 != 3'b010)) || ((chk_op1[6:4] == 3'b100) && (chk_op1[1:0] == 2'b11)) || ((chk_op1 == 7'b1110011) && ((chk_f3_1 == 3'b000) || chk_f3_1[2])));
+  wire chk_old_ug2_1 = chk_no_flt1 && (raw_rs2_1 != 5'd0) && !((chk_op1 == 7'b0110111) || (chk_op1 == 7'b0010111) || (chk_op1 == 7'b1101111) || (chk_op1 == 7'b1100111) || (chk_op1 == 7'b0000011) || (chk_op1 == 7'b0000111) || (chk_op1 == 7'b0010011) || (chk_op1 == 7'b0011011) || (chk_op1 == 7'b1110011) || (chk_op1 == 7'b0001111) || ((chk_op1[6:4] == 3'b100) && (chk_op1[1:0] == 2'b11)) || ((chk_op1 == 7'b0101111) && (chk_f5_1 == 5'b00010)));
+  wire chk_old_s0_r1_ns = (lu_en_s0 && chk_old_ug1_0) && ((ex_l0_lu_gpr_q && (ex_l0_rd_o == raw_rs1_0)) || (ex_l1_lu_gpr_q && (ex_l1_rd_o == raw_rs1_0)) || (ma_s0_has_gpr_rd_i && (ma_s0_rd_i == raw_rs1_0)) || (ma_s1_has_gpr_rd_i && (ma_s1_rd_i == raw_rs1_0)) || (ma_s2a_has_gpr_rd_i && (ma_s2a_rd_i == raw_rs1_0)));
+  wire chk_old_s0_r2_ns = (lu_en_s0 && chk_old_ug2_0) && ((ex_l0_lu_gpr_q && (ex_l0_rd_o == raw_rs2_0)) || (ex_l1_lu_gpr_q && (ex_l1_rd_o == raw_rs2_0)) || (ma_s0_has_gpr_rd_i && (ma_s0_rd_i == raw_rs2_0)) || (ma_s1_has_gpr_rd_i && (ma_s1_rd_i == raw_rs2_0)) || (ma_s2a_has_gpr_rd_i && (ma_s2a_rd_i == raw_rs2_0)));
+  wire chk_old_s1_r1_ns = (lu_en_s1 && chk_old_ug1_1) && ((ex_l0_lu_gpr_q && (ex_l0_rd_o == raw_rs1_1)) || (ex_l1_lu_gpr_q && (ex_l1_rd_o == raw_rs1_1)) || (ma_s0_has_gpr_rd_i && (ma_s0_rd_i == raw_rs1_1)) || (ma_s1_has_gpr_rd_i && (ma_s1_rd_i == raw_rs1_1)) || (ma_s2a_has_gpr_rd_i && (ma_s2a_rd_i == raw_rs1_1)));
+  wire chk_old_s1_r2_ns = (lu_en_s1 && chk_old_ug2_1) && ((ex_l0_lu_gpr_q && (ex_l0_rd_o == raw_rs2_1)) || (ex_l1_lu_gpr_q && (ex_l1_rd_o == raw_rs2_1)) || (ma_s0_has_gpr_rd_i && (ma_s0_rd_i == raw_rs2_1)) || (ma_s1_has_gpr_rd_i && (ma_s1_rd_i == raw_rs2_1)) || (ma_s2a_has_gpr_rd_i && (ma_s2a_rd_i == raw_rs2_1)));
+  wire chk_old_s0_r1_2b = (lu_en_s0 && chk_old_ug1_0) && ma_s2b_has_gpr_rd_i && (ma_s2b_rd_i == raw_rs1_0);
+  wire chk_old_s0_r2_2b = (lu_en_s0 && chk_old_ug2_0) && ma_s2b_has_gpr_rd_i && (ma_s2b_rd_i == raw_rs2_0);
+  wire chk_old_s1_r1_2b = (lu_en_s1 && chk_old_ug1_1) && ma_s2b_has_gpr_rd_i && (ma_s2b_rd_i == raw_rs1_1);
+  wire chk_old_s1_r2_2b = (lu_en_s1 && chk_old_ug2_1) && ma_s2b_has_gpr_rd_i && (ma_s2b_rd_i == raw_rs2_1);
+  wire old_ugpr_stall = (chk_old_s0_r1_ns || chk_old_s0_r2_ns || chk_old_s1_r1_ns || chk_old_s1_r2_ns || ref_f1_ns || ref_f2_ns || ref_f3_ns) ||
+                        ((chk_old_s0_r1_2b || chk_old_s0_r2_2b || chk_old_s1_r1_2b || chk_old_s1_r2_2b || ref_f1_2b || ref_f2_2b || ref_f3_2b) && !ma_s2b_resp_ok_i);
+
   reg [63:0] eq_lu_checks_q;
   reg [63:0] eq_lu_extra_q;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       eq_lu_checks_q <= 64'd0;
       eq_lu_extra_q  <= 64'd0;
-    end else if (!flush_i && !stall_i) begin
-      eq_lu_checks_q <= eq_lu_checks_q + 64'd1;
-      if (id_load_use_stall_o !== ref_14_stall) begin
-        $fatal(1, "stage_id: shared GPR/FPR load-use stall mismatch");
+    end else begin
+      if ((if2_s0_ugpr1_i && if2_s0_ufpr1_i) || (if2_s0_ugpr2_i && if2_s0_ufpr2_i) ||
+          (if2_s1_ugpr1_i && if2_s1_ufpr1_i) || (if2_s1_ugpr2_i && if2_s1_ufpr2_i)) begin
+        $fatal(1, "stage_id: source ugpr and ufpr both asserted");
       end
-      if (orig_lu_stall && !id_load_use_stall_o) begin
-        $display("ERROR [stage_id]: missed load-use stall (orig=1 new=0)");
-        $fatal(1, "stage_id load-use stall equivalence failed");
+      if ((ex_l0_lu_gpr_q && ex_l0_lu_fpr_q) || (ex_l1_lu_gpr_q && ex_l1_lu_fpr_q) ||
+          (ma_s0_has_gpr_rd_i && ma_s0_is_fp_i) || (ma_s1_has_gpr_rd_i && ma_s1_is_fp_i) ||
+          (ma_s2a_has_gpr_rd_i && ma_s2a_is_fp_i) || (ma_s2b_has_gpr_rd_i && ma_s2b_is_fp_i)) begin
+        $fatal(1, "stage_id: producer gpr and fpr load both asserted");
       end
-      if (id_load_use_stall_o && !orig_lu_stall) begin
-        eq_lu_extra_q <= eq_lu_extra_q + 64'd1;
+      if (!flush_i && !stall_i) begin
+        eq_lu_checks_q <= eq_lu_checks_q + 64'd1;
+        if (id_load_use_stall_o !== ref_14_stall) begin
+          $fatal(1, "stage_id: shared GPR/FPR load-use stall mismatch");
+        end
+        if (orig_lu_stall && !id_load_use_stall_o) begin
+          $display("ERROR [stage_id]: missed load-use stall (orig=1 new=0)");
+          $fatal(1, "stage_id load-use stall equivalence failed");
+        end
+        if (id_load_use_stall_o && !old_ugpr_stall) begin
+          $fatal(1, "stage_id: new stall asserted where old ugpr stall was 0");
+        end
+        if (id_load_use_stall_o && !orig_lu_stall) begin
+          eq_lu_extra_q <= eq_lu_extra_q + 64'd1;
+        end
       end
     end
   end
