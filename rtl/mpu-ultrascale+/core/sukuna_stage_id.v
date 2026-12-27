@@ -306,9 +306,20 @@ module sukuna_stage_id #(
   wire [4:0] raw_rs1_1 = if2_inst1_i[19:15];
   wire [4:0] raw_rs2_1 = if2_inst1_i[24:20];
 
+  // The destinations are compared with the raw register numbers, and whether
+  // the instruction reads the register comes from the flags decoded when the
+  // L1I line was filled. A destination that matters is never x0. Only an
+  // instruction with a fetch fault, which never uses its operands, can select
+  // differently from a compare with the decoded numbers
+  wire lu_l0_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_0);
+  wire lu_l0_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_0);
+  wire lu_l1_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_1);
+  wire lu_l1_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_1);
+  wire al_gpr_rd_nz      = ma_al_has_gpr_rd_i && (ma_al_rd_i != 5'd0);
+
   // Slot 0 RS1
-  wire l0_rs1_hit_int   = ex_int_is_gpr && (ex_m_rd == d0_eff_rs1);
-  wire l0_rs1_hit_al    = (d0_eff_rs1 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d0_eff_rs1);
+  wire l0_rs1_hit_int   = lu_l0_rs1_hit_int && if2_s0_ugpr1_i;
+  wire l0_rs1_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs1_0) && if2_s0_ugpr1_i;
   (* max_fanout = 16 *) wire l0_rs1_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs1_0);
   (* max_fanout = 16 *) wire l0_rs1_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs1_0);
   wire [6:0] wait_entry;
@@ -321,8 +332,8 @@ module sukuna_stage_id #(
                                       rf_rdata_l0_rs1_i;
 
   // Slot 0 RS2
-  wire l0_rs2_hit_int   = ex_int_is_gpr && (ex_m_rd == d0_eff_rs2);
-  wire l0_rs2_hit_al    = (d0_eff_rs2 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d0_eff_rs2);
+  wire l0_rs2_hit_int   = lu_l0_rs2_hit_int && if2_s0_ugpr2_i;
+  wire l0_rs2_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs2_0) && if2_s0_ugpr2_i;
   (* max_fanout = 16 *) wire l0_rs2_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs2_0);
   (* max_fanout = 16 *) wire l0_rs2_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs2_0);
   wire [1:0] sel_l0_rs2_comb = l0_rs2_hit_int ? FWD_INT_WB : (wait_entry[1] || l0_rs2_hit_al) ? FWD_MA_WB : FWD_NONE;
@@ -334,8 +345,8 @@ module sukuna_stage_id #(
                                       rf_rdata_l0_rs2_i;
 
   // Slot 1 RS1
-  wire l1_rs1_hit_int   = ex_int_is_gpr && (ex_m_rd == d1_eff_rs1);
-  wire l1_rs1_hit_al    = (d1_eff_rs1 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d1_eff_rs1);
+  wire l1_rs1_hit_int   = lu_l1_rs1_hit_int && if2_s1_ugpr1_i;
+  wire l1_rs1_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs1_1) && if2_s1_ugpr1_i;
   (* max_fanout = 16 *) wire l1_rs1_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs1_1);
   (* max_fanout = 16 *) wire l1_rs1_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs1_1);
   wire [1:0] sel_l1_rs1_comb = l1_rs1_hit_int ? FWD_INT_WB : (wait_entry[2] || l1_rs1_hit_al) ? FWD_MA_WB : FWD_NONE;
@@ -347,8 +358,8 @@ module sukuna_stage_id #(
                                       rf_rdata_l1_rs1_i;
 
   // Slot 1 RS2
-  wire l1_rs2_hit_int   = ex_int_is_gpr && (ex_m_rd == d1_eff_rs2);
-  wire l1_rs2_hit_al    = (d1_eff_rs2 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d1_eff_rs2);
+  wire l1_rs2_hit_int   = lu_l1_rs2_hit_int && if2_s1_ugpr2_i;
+  wire l1_rs2_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs2_1) && if2_s1_ugpr2_i;
   (* max_fanout = 16 *) wire l1_rs2_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs2_1);
   (* max_fanout = 16 *) wire l1_rs2_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs2_1);
   wire [1:0] sel_l1_rs2_comb = l1_rs2_hit_int ? FWD_INT_WB : (wait_entry[3] || l1_rs2_hit_al) ? FWD_MA_WB : FWD_NONE;
@@ -451,11 +462,6 @@ module sukuna_stage_id #(
                       (ex_l1_lu_fpr_q && (ex_l1_rd_o == raw_rs3_1)) ||
                       (ma_s1_is_fp_i  && (ma_s1_rd_i == raw_rs3_1)) ||
                       (ma_s2_is_fp_i  && (ma_s2_rd_i == raw_rs3_1)));
-
-  wire lu_l0_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_0);
-  wire lu_l0_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_0);
-  wire lu_l1_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_1);
-  wire lu_l1_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_1);
 
   assign wait_entry[0] = lu_s0_r1_en && lu_s0_r1_raw && !lu_l0_rs1_hit_int;
   assign wait_entry[1] = lu_s0_r2_en && lu_s0_r2_raw && !lu_l0_rs2_hit_int;
@@ -792,6 +798,26 @@ module sukuna_stage_id #(
                           sel_l1_rs1_comb  == FWD_MA_WB, sel_l0_rs2_comb  == FWD_MA_WB,
                           sel_l0_rs1_comb  == FWD_MA_WB};
 
+  // The EX bypass matches against compares of the decoded source numbers.
+  // They may differ only for a slot whose instruction has a fetch fault
+  wire [3:0] src_int = {l1_rs2_hit_int, l1_rs1_hit_int, l0_rs2_hit_int, l0_rs1_hit_int};
+  wire [3:0] src_al  = {l1_rs2_hit_al,  l1_rs1_hit_al,  l0_rs2_hit_al,  l0_rs1_hit_al};
+  wire [4:0] chk_rs [0:3];
+  assign chk_rs[0] = d0_eff_rs1;
+  assign chk_rs[1] = d0_eff_rs2;
+  assign chk_rs[2] = d1_eff_rs1;
+  assign chk_rs[3] = d1_eff_rs2;
+  wire [3:0] chk_int, chk_al;
+  genvar cs;
+  generate
+    for (cs = 0; cs < 4; cs = cs + 1) begin : gen_chk_src
+      assign chk_int[cs] = ex_int_is_gpr && (ex_m_rd == chk_rs[cs]);
+      assign chk_al[cs]  = (chk_rs[cs] != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == chk_rs[cs]);
+    end
+  endgenerate
+  wire [3:0] chk_skip = {{2{if2_fault1_i || if2_acc_fault1_i || !eff_s1_valid}},
+                        {2{if2_fault0_i || if2_acc_fault0_i || !eff_s0_valid}}};
+
   reg [63:0] eq_lu_checks_q;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -804,6 +830,11 @@ module sukuna_stage_id #(
       if ((ex_l0_lu_gpr_q && ex_l0_lu_fpr_q) || (ex_l1_lu_gpr_q && ex_l1_lu_fpr_q) ||
           (ma_s1_has_gpr_rd_i && ma_s1_is_fp_i) || (ma_s2_has_gpr_rd_i && ma_s2_is_fp_i)) begin
         $fatal(1, "stage_id: producer gpr and fpr load both asserted");
+      end
+      if ((((src_int ^ chk_int) | (src_al ^ chk_al)) & ~chk_skip) != 4'd0) begin
+        $display("ERROR [stage_id]: bypass match int=%b exp=%b al=%b exp=%b valid=%b%b miss=%b%b",
+                 src_int, chk_int, src_al, chk_al, if2_valid1_i, if2_valid0_i, if2_s1_miss_i, if2_s0_miss_i);
+        $fatal(1, "stage_id bypass match equivalence failed");
       end
       if (!flush_i && !stall_i) begin
         eq_lu_checks_q <= eq_lu_checks_q + 64'd1;
