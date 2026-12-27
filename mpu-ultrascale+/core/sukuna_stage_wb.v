@@ -18,6 +18,9 @@ module sukuna_stage_wb #(
   input  wire             l0_hold_i,
   input  wire [XLEN-1:0]  l0_pc_i,
   input  wire [4:0]       l0_rd_i,
+  input  wire             l0_hold_cap_i,
+  input  wire [4:0]       l0_rd_hold_i,
+  input  wire [4:0]       l0_rd_nonhold_i,
   input  wire [XLEN-1:0]  l0_data_i,
   input  wire             l0_exc_i,
   input  wire [5:0]       l0_cause_i,
@@ -133,9 +136,12 @@ module sukuna_stage_wb #(
   assign fp_fflags_wen_o = l0_can_commit && l0_fp_fflags_wen_i;
   assign fp_fflags_o     = l0_fp_fflags_i;
 
-  // Port 1: Lane 1 Commit (suppressed if instruction wrote to FPR, OR same-rd WAW when Lane 1 is older — Condition 5)
+  // Port 1: Lane 1 Commit (parallel same-rd compare for hold and non-hold rd)
+  wire same_rd_hold     = (l0_rd_hold_i == l1_rd_i);
+  wire same_rd_nonhold  = (l0_rd_nonhold_i == l1_rd_i);
+  wire same_rd_match    = l0_hold_cap_i ? same_rd_hold : same_rd_nonhold;
   wire same_rd_l1_older = l0_can_commit && l1_can_commit && older_is_l1 &&
-                          !l0_writes_fpr_i && !l1_writes_fpr_i && (l0_rd_i == l1_rd_i);
+                          !l0_writes_fpr_i && !l1_writes_fpr_i && same_rd_match;
   assign rf_wen_p1_o   = l1_can_commit && !l1_writes_fpr_i && (l1_rd_i != 5'd0) && !same_rd_l1_older;
   assign rf_waddr_p1_o = l1_rd_i;
   assign rf_wdata_p1_o = l1_data_i;

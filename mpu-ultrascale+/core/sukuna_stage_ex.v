@@ -205,6 +205,9 @@ module sukuna_stage_ex #(
   output wire [XLEN-1:0]        ex_wb_l0_pc_o,
   output wire [XLEN-1:0]        ex_wb_l0_pc_plus4_o,
   output wire [4:0]             ex_wb_l0_rd_o,
+  output wire                   ex_wb_l0_hold_cap_o,
+  output wire [4:0]             ex_wb_l0_rd_hold_o,
+  output wire [4:0]             ex_wb_l0_rd_nonhold_o,
   output wire [XLEN-1:0]        ex_wb_l0_data_o,
   output wire                   ex_wb_l0_exc_o,
   output wire [5:0]             ex_wb_l0_cause_o,
@@ -1092,10 +1095,13 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_hold_o            = wb_hold;
   assign ex_wb_l0_pc_o              = wb_hold_cap_q ? wb_hold_pc_q : int_pc_q;
   assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
-  assign ex_wb_l0_rd_o              = wb_hold_cap_q ? wb_hold_rd_q :
-                                      sys_was_l0_q  ? sys_rd_q     :
-                                      is_fp_op_q    ? fp_out_rd_q  :
-                                                      int_out_rd;
+  wire [4:0] l0_rd_nonhold = sys_was_l0_q ? sys_rd_q    :
+                             is_fp_op_q   ? fp_out_rd_q :
+                                            int_out_rd;
+  assign ex_wb_l0_rd_o              = wb_hold_cap_q ? wb_hold_rd_q : l0_rd_nonhold;
+  assign ex_wb_l0_hold_cap_o        = wb_hold_cap_q;
+  assign ex_wb_l0_rd_hold_o         = wb_hold_rd_q;
+  assign ex_wb_l0_rd_nonhold_o      = l0_rd_nonhold;
   assign ex_wb_l0_data_o            = int_wb_data;
   assign ex_wb_l0_exc_o             = sys_exc_q || br_misal_q;
   assign ex_wb_l0_cause_o           = sys_cause_q;
@@ -1117,8 +1123,9 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_force_irq_cause_o = l0_force_irq_cause_q;
   assign ex_wb_l0_force_irq_deleg_o = l0_force_irq_deleg_q;
 
-  wire [4:0] int_wb_seq  = wb_hold_cap_q ? wb_hold_seq_q : int_wb_seq_q;
-  wire [4:0] wb_seq_diff = int_wb_seq - ma_out_seq;
+  // Valid while MA has a single output buffer whose safe sequence advances on the capture edge;
+  // restore full sequence comparison if a lane-0 queue is added.
+  wire [4:0] wb_seq_diff_nohold = int_wb_seq_q - ma_out_seq;
 
   assign ex_wb_l1_valid_o      = ma_out_valid;
   assign ex_wb_l1_pc_o         = ma_out_pc;
@@ -1128,10 +1135,14 @@ module sukuna_stage_ex #(
   assign ex_wb_l1_cause_o      = ma_out_cause;
   assign ex_wb_l1_tval_o       = ma_out_tval;
   assign ex_wb_l1_writes_fpr_o = ma_out_writes_fpr;
-  assign ex_wb_slot1_older_o   = ma_out_valid && (!int_wb_valid || ((wb_seq_diff != 5'd0) && !wb_seq_diff[4]));
+  assign ex_wb_slot1_older_o   = ma_out_valid && (!int_wb_valid || wb_hold_cap_q ||
+                                 ((wb_seq_diff_nohold != 5'd0) && !wb_seq_diff_nohold[4]));
 
 `ifndef SYNTHESIS
-  wire [4:0] wb_seq_abs = wb_seq_diff[4] ? (~wb_seq_diff + 5'd1) : wb_seq_diff;
+  wire [4:0] int_wb_seq       = wb_hold_cap_q ? wb_hold_seq_q : int_wb_seq_q;
+  wire [4:0] wb_seq_diff      = int_wb_seq - ma_out_seq;
+  wire       orig_slot1_older = ma_out_valid && (!int_wb_valid || ((wb_seq_diff != 5'd0) && !wb_seq_diff[4]));
+  wire [4:0] wb_seq_abs       = wb_seq_diff[4] ? (~wb_seq_diff + 5'd1) : wb_seq_diff;
   wire orig_ma_amo_cbo  = (ma_op[7:4] != `AMO_NONE) && (ma_op[7:4] != `AMO_FP);
   wire orig_ex_ma_only  = m_valid && m_ma_en && !other_valid && !priv_has_exc && !l0_op_is_sys && !l0_op_is_fp;
   wire orig_non_ma_wait = m_valid && !orig_ex_ma_only && !l0_overlap_ok && ma_busy;
@@ -1159,6 +1170,18 @@ module sukuna_stage_ex #(
       end
       if (ex_stall_o && !orig_ex_stall) begin
         eq_ex_stall_ext_q <= eq_ex_stall_ext_q + 64'd1;
+      end
+      if (wb_hold_cap_q && ma_out_valid) begin
+        if (wb_seq_diff == 5'd0 || wb_seq_diff[4]) begin
+          $display("ERROR [stage_ex]: wb_hold_cap_q=1 but MA not older (diff=%0d int=%0d ma=%0d)",
+                   wb_seq_diff, int_wb_seq, ma_out_seq);
+          $fatal(1, "stage_ex wb_hold_cap_q MA-older invariant violated");
+        end
+      end
+      if (ex_wb_slot1_older_o !== orig_slot1_older) begin
+        $display("ERROR [stage_ex]: ex_wb_slot1_older_o mismatch got=%b exp=%b",
+                 ex_wb_slot1_older_o, orig_slot1_older);
+        $fatal(1, "stage_ex ex_wb_slot1_older_o equivalence failed");
       end
       if (ma_out_valid && int_wb_valid && !wb_hold) begin
         if (wb_seq_diff == 5'd0 || wb_seq_abs >= 5'd16) begin

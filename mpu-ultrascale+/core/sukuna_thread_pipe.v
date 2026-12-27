@@ -281,6 +281,8 @@ module sukuna_thread_pipe #(
   wire            ex_wb_l0_valid, ex_wb_l0_hold, ex_wb_l1_valid;
   wire [XLEN-1:0] ex_wb_l0_pc, ex_wb_l0_pc_plus4, ex_wb_l1_pc;
   wire [4:0]      ex_wb_l0_rd, ex_wb_l1_rd;
+  wire            ex_wb_l0_hold_cap;
+  wire [4:0]      ex_wb_l0_rd_hold, ex_wb_l0_rd_nonhold;
   wire [XLEN-1:0] ex_wb_l0_data, ex_wb_l1_data;
   wire            ex_wb_l0_exc, ex_wb_l1_exc;
   wire [5:0]      ex_wb_l0_cause, ex_wb_l1_cause;
@@ -774,6 +776,9 @@ module sukuna_thread_pipe #(
     .ex_wb_l0_pc_o         (ex_wb_l0_pc),
     .ex_wb_l0_pc_plus4_o   (ex_wb_l0_pc_plus4),
     .ex_wb_l0_rd_o         (ex_wb_l0_rd),
+    .ex_wb_l0_hold_cap_o   (ex_wb_l0_hold_cap),
+    .ex_wb_l0_rd_hold_o    (ex_wb_l0_rd_hold),
+    .ex_wb_l0_rd_nonhold_o (ex_wb_l0_rd_nonhold),
     .ex_wb_l0_data_o       (ex_wb_l0_data),
     .ex_wb_l0_exc_o        (ex_wb_l0_exc),
     .ex_wb_l0_cause_o      (ex_wb_l0_cause),
@@ -841,6 +846,9 @@ module sukuna_thread_pipe #(
     .l0_hold_i          (ex_wb_l0_hold),
     .l0_pc_i            (ex_wb_l0_pc),
     .l0_rd_i            (ex_wb_l0_rd),
+    .l0_hold_cap_i      (ex_wb_l0_hold_cap),
+    .l0_rd_hold_i       (ex_wb_l0_rd_hold),
+    .l0_rd_nonhold_i    (ex_wb_l0_rd_nonhold),
     .l0_data_i          (ex_wb_l0_data),
     .l0_exc_i           (ex_wb_l0_exc),
     .l0_cause_i         (ex_wb_l0_cause),
