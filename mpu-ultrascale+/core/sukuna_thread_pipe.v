@@ -208,27 +208,29 @@ module sukuna_thread_pipe #(
   // ID -> EX
   wire            ex_l0_valid, ex_l1_valid;
   wire [XLEN-1:0] ex_l0_pc, ex_l1_pc;
-  wire [31:0]     ex_l0_inst;
+  wire [31:0]     ex_l0_inst, ex_l1_inst;
   wire            ex_l0_fetch_fault, ex_l0_acc_fault, ex_l0_illegal, ex_l0_is_fp_mem;
+  wire            ex_l1_fetch_fault, ex_l1_acc_fault, ex_l1_illegal, ex_l1_is_fp_mem;
   wire [4:0]      ex_l0_rd, ex_l1_rd;
   wire [XLEN-1:0] ex_l0_src1, ex_l1_src1;
   wire [XLEN-1:0] ex_l0_src2, ex_l1_src2;
   wire [XLEN-1:0] ex_l0_imm, ex_l1_imm;
-  wire [4:0]      ex_l0_alu_op;
+  wire [4:0]      ex_l0_alu_op, ex_l1_alu_op;
   wire [7:0]      ex_l0_mem_op, ex_l1_mem_op;
-  wire [2:0]      ex_l0_sys_op;
-  wire [2:0]      ex_l0_priv_op;
-  wire [11:0]     ex_l0_csr_addr;
-  wire            ex_l0_csr_is_imm;
-  wire [2:0]      ex_l0_br_type;
-  wire [1:0]      ex_l0_jump_type;
-  wire            ex_l0_is_word;
+  wire [2:0]      ex_l0_sys_op, ex_l1_sys_op;
+  wire [2:0]      ex_l0_priv_op, ex_l1_priv_op;
+  wire [11:0]     ex_l0_csr_addr, ex_l1_csr_addr;
+  wire            ex_l0_csr_is_imm, ex_l1_csr_is_imm;
+  wire [2:0]      ex_l0_br_type, ex_l1_br_type;
+  wire [1:0]      ex_l0_jump_type, ex_l1_jump_type;
+  wire            ex_l0_is_word, ex_l1_is_word;
   wire            ex_l0_use_imm;
   wire            ex_l0_use_pc;
   wire [XLEN-1:0] ex_l0_fpr_src1, ex_l0_fpr_src2, ex_l0_fpr_src3;
-  wire            ex_l0_fp_uses_rm;
-  wire            ex_int_en_l0, ex_ma_en_l0, ex_ma_en_l1;
-  wire            ex_l0_is_fp, ex_l0_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
+  wire            ex_l0_fp_uses_rm, ex_l1_fp_uses_rm;
+  wire            ex_slot1_is_older;
+  wire            ex_int_en_l0, ex_int_en_l1, ex_ma_en_l0, ex_ma_en_l1;
+  wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
@@ -516,16 +518,34 @@ module sukuna_thread_pipe #(
     .ex_l0_fp_uses_rm_o   (ex_l0_fp_uses_rm),
     .ex_l1_valid_o        (ex_l1_valid),
     .ex_l1_pc_o           (ex_l1_pc),
+    .ex_l1_inst_o         (ex_l1_inst),
+    .ex_l1_fetch_fault_o  (ex_l1_fetch_fault),
+    .ex_l1_acc_fault_o    (ex_l1_acc_fault),
+    .ex_l1_illegal_o      (ex_l1_illegal),
+    .ex_l1_is_fp_mem_o    (ex_l1_is_fp_mem),
     .ex_l1_rd_o           (ex_l1_rd),
     .ex_l1_src1_o         (ex_l1_src1),
     .ex_l1_src2_o         (ex_l1_src2),
     .ex_l1_imm_o          (ex_l1_imm),
+    .ex_l1_alu_op_o       (ex_l1_alu_op),
     .ex_l1_mem_op_o       (ex_l1_mem_op),
+    .ex_l1_sys_op_o       (ex_l1_sys_op),
+    .ex_l1_priv_op_o      (ex_l1_priv_op),
+    .ex_l1_csr_addr_o     (ex_l1_csr_addr),
+    .ex_l1_csr_is_imm_o   (ex_l1_csr_is_imm),
+    .ex_l1_br_type_o      (ex_l1_br_type),
+    .ex_l1_jump_type_o    (ex_l1_jump_type),
+    .ex_l1_is_word_o      (ex_l1_is_word),
+    .ex_l1_fp_uses_rm_o   (ex_l1_fp_uses_rm),
+    .ex_slot1_is_older_o  (ex_slot1_is_older),
     .ex_int_en_l0_o       (ex_int_en_l0),
+    .ex_int_en_l1_o       (ex_int_en_l1),
     .ex_ma_en_l0_o        (ex_ma_en_l0),
     .ex_ma_en_l1_o        (ex_ma_en_l1),
     .ex_l0_is_fp_o        (ex_l0_is_fp),
     .ex_l0_is_sys_o       (ex_l0_is_sys),
+    .ex_l1_is_fp_o        (ex_l1_is_fp),
+    .ex_l1_is_sys_o       (ex_l1_is_sys),
     .ex_l0_uses_gpr_rs2_o (ex_l0_uses_gpr_rs2),
     .ex_l0_writes_gpr_o   (ex_l0_writes_gpr),
     .ex_l0_rs1_o          (ex_l0_rs1),
@@ -579,20 +599,38 @@ module sukuna_thread_pipe #(
     .l0_use_pc_i           (ex_l0_use_pc),
     .l1_valid_i            (ex_l1_valid),
     .l1_pc_i               (ex_l1_pc),
+    .l1_inst_i             (ex_l1_inst),
+    .l1_fetch_fault_i      (ex_l1_fetch_fault),
+    .l1_acc_fault_i        (ex_l1_acc_fault),
+    .l1_illegal_i          (ex_l1_illegal),
+    .l1_is_fp_mem_i        (ex_l1_is_fp_mem),
     .l1_rd_i               (ex_l1_rd),
     .l1_src1_i             (ex_l1_src1),
     .l1_src2_i             (ex_l1_src2),
     .l1_imm_i              (ex_l1_imm),
+    .l1_alu_op_i           (ex_l1_alu_op),
     .l1_mem_op_i           (ex_l1_mem_op),
+    .l1_sys_op_i           (ex_l1_sys_op),
+    .l1_priv_op_i          (ex_l1_priv_op),
+    .l1_csr_addr_i         (ex_l1_csr_addr),
+    .l1_csr_is_imm_i       (ex_l1_csr_is_imm),
+    .l1_br_type_i          (ex_l1_br_type),
+    .l1_jump_type_i        (ex_l1_jump_type),
+    .l1_is_word_i          (ex_l1_is_word),
+    .l1_fp_uses_rm_i       (ex_l1_fp_uses_rm),
     .l0_rs1_i              (ex_l0_rs1),
     .l0_rs2_i              (ex_l0_rs2),
     .l1_rs1_i              (ex_l1_rs1),
     .l1_rs2_i              (ex_l1_rs2),
+    .slot1_is_older_i      (ex_slot1_is_older),
     .int_en_l0_i           (ex_int_en_l0),
+    .int_en_l1_i           (ex_int_en_l1),
     .ma_en_l0_i            (ex_ma_en_l0),
     .ma_en_l1_i            (ex_ma_en_l1),
     .l0_is_fp_i            (ex_l0_is_fp),
     .l0_is_sys_i           (ex_l0_is_sys),
+    .l1_is_fp_i            (ex_l1_is_fp),
+    .l1_is_sys_i           (ex_l1_is_sys),
     .l0_uses_gpr_rs2_i     (ex_l0_uses_gpr_rs2),
     .l0_writes_gpr_i       (ex_l0_writes_gpr),
     .fpr_src1_i            (ex_l0_fpr_src1),
