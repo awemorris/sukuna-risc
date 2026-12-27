@@ -419,7 +419,10 @@ module sukuna_fp_pipe #(
   wire [6:0] div_len = is_fsqrt ? (is_sp ? 7'd33 : 7'd62) : (is_sp ? 7'd34 : 7'd63);
 
   // Cycles from the current one to the response; 0 when the divider is free.
+  // div_fin_q marks the cycle, four before the response, in which the quotient
+  // or the root is complete and is written to the rounder's input register.
   reg [6:0] div_cnt_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg       div_fin_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   wire [6:0] div_cnt_d = div_fire ? (div_len - 7'd1) :
                          (div_cnt_q != 7'd0) ? (div_cnt_q - 7'd1) : 7'd0;
   always @(posedge clk_i or negedge rst_ni) begin
@@ -427,19 +430,23 @@ module sukuna_fp_pipe #(
       div_cnt_q   <= 7'd0;
       div_busy_q  <= 1'b0;
       div_claim_q <= 1'b0;
+      div_fin_q   <= 1'b0;
     end else begin
       div_cnt_q   <= div_cnt_d;
       div_busy_q  <= (div_cnt_d != 7'd0);
       div_claim_q <= (div_cnt_d == 7'd17);
+      div_fin_q   <= (div_cnt_d == 7'd4);
     end
   end
 
-  // Where the response of the division goes.
+  // Where the response of the division goes, and which operation it is.
+  reg             d_sqrt_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [1:0]       d_hart_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [4:0]       d_rd_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [TAG_W-1:0] d_tag_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   always @(posedge clk_i) begin
     if (div_fire) begin
+      d_sqrt_q <= is_fsqrt;
       d_hart_q <= w_hart;
       d_rd_q   <= w_rd;
       d_tag_q  <= w_tag;
@@ -1394,6 +1401,158 @@ module sukuna_fp_pipe #(
   wire signed [12:0] i2f_nexp_c  = 13'sd63 - $signed({7'd0, i2f_lzc});
 
   // --------------------------------------------------------------------------
+  // Division and square root: restoring iterations beside the pipeline
+  // --------------------------------------------------------------------------
+  // The operands go through E, s0 and s1 (normalization) and are loaded here at
+  // the end of the third cycle.  The registers then iterate in every cycle; the
+  // result is read in the one cycle marked by div_fin_q: after 26 (.S) or 55
+  // (.D) quotient bits, or 25 (.S) or 54 (.D) root bits.
+  reg e_dv_q, s0_dv_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg s1_dv0_q, s1_dv1_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      e_dv_q   <= 1'b0;
+      s0_dv_q  <= 1'b0;
+      s1_dv0_q <= 1'b0;
+      s1_dv1_q <= 1'b0;
+    end else begin
+      e_dv_q   <= div_fire;
+      s0_dv_q  <= e_dv_q;
+      s1_dv0_q <= s0_dv_q;
+      s1_dv1_q <= s0_dv_q;
+    end
+  end
+
+  // Special cases, decided from the operand flags while the operands are loaded.
+  wire s1_sa = s1_fl_q[FL_SA];
+  wire s1_sb = s1_fl_q[FL_SB];
+  reg [2:0] dv_kind_c;
+  reg       dv_ksign_c, dv_nv_c, dv_dz_c;
+  always @(*) begin
+    dv_kind_c  = K_NONE;
+    dv_ksign_c = 1'b0;
+    dv_nv_c    = 1'b0;
+    dv_dz_c    = 1'b0;
+    if (d_sqrt_q) begin
+      if (s1_fl_q[FL_ANAN]) begin
+        dv_kind_c = K_QNAN;
+        dv_nv_c   = s1_fl_q[FL_ASNAN];
+      end else if (s1_fl_q[FL_AZ]) begin
+        dv_kind_c  = K_ZERO;
+        dv_ksign_c = s1_sa;
+      end else if (s1_sa) begin
+        dv_kind_c = K_QNAN;
+        dv_nv_c   = 1'b1;
+      end else if (s1_fl_q[FL_AINF]) begin
+        dv_kind_c = K_INF;
+      end
+    end else begin
+      dv_ksign_c = s1_sa ^ s1_sb;
+      if (s1_fl_q[FL_ANAN] || s1_fl_q[FL_BNAN]) begin
+        dv_kind_c = K_QNAN;
+        dv_nv_c   = s1_fl_q[FL_ASNAN] || s1_fl_q[FL_BSNAN];
+      end else if ((s1_fl_q[FL_AINF] && s1_fl_q[FL_BINF]) || (s1_fl_q[FL_AZ] && s1_fl_q[FL_BZ])) begin
+        dv_kind_c = K_QNAN;
+        dv_nv_c   = 1'b1;
+      end else if (s1_fl_q[FL_AINF]) begin
+        dv_kind_c = K_INF;
+      end else if (s1_fl_q[FL_BZ]) begin
+        dv_kind_c = K_INF;
+        dv_dz_c   = 1'b1;
+      end else if (s1_fl_q[FL_BINF] || s1_fl_q[FL_AZ]) begin
+        dv_kind_c = K_ZERO;
+      end
+    end
+  end
+
+  // Exponent of the quotient, or of the root (half that of the operand).
+  wire signed [12:0] dv_exp_ini = d_sqrt_q ? $signed({s1_ea_q[12], s1_ea_q[12:1]}) : (s1_ea_q - s1_eb_q);
+
+  reg signed [12:0] dv_exp_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               dv_sign_q, dv_is_sp_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         dv_kind_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg               dv_ksign_q, dv_nv_q, dv_dz_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]         dv_rm_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  always @(posedge clk_i) begin
+    if (s1_dv0_q) begin
+      dv_exp_q   <= dv_exp_ini;
+      dv_sign_q  <= !d_sqrt_q && (s1_sa ^ s1_sb);
+      dv_is_sp_q <= s1_is_sp_q;
+      dv_kind_q  <= dv_kind_c;
+      dv_ksign_q <= dv_ksign_c;
+      dv_nv_q    <= dv_nv_c;
+      dv_dz_q    <= dv_dz_c;
+      dv_rm_q    <= s1_rm_q;
+    end
+  end
+
+  // Division: one quotient bit per cycle.
+  reg [53:0] div_rem_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [53:0] div_den_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [54:0] div_quo_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  wire [54:0] div_sub = {1'b0, div_rem_q} - {1'b0, div_den_q};
+  wire        div_ge  = !div_sub[54];
+
+  always @(posedge clk_i) begin
+    if (s1_dv0_q) begin
+      div_rem_q <= {1'b0, s1_ma_q};
+      div_den_q <= {1'b0, s1_mb_q};
+      div_quo_q <= 55'd0;
+    end else begin
+      div_rem_q <= div_ge ? {div_sub[52:0], 1'b0} : {div_rem_q[52:0], 1'b0};
+      div_quo_q <= {div_quo_q[53:0], div_ge};
+    end
+  end
+
+  // Square root: one root bit per cycle.
+  reg [56:0] sqrt_rem_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [54:0] sqrt_root_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [55:0] sqrt_rad_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+
+  wire [56:0] sqrt_rem_next = {sqrt_rem_q[54:0], sqrt_rad_q[55:54]};
+  wire [56:0] sqrt_trial    = {sqrt_root_q, 2'b01};
+  wire [57:0] sqrt_diff     = {1'b0, sqrt_rem_next} - {1'b0, sqrt_trial};
+  wire        sqrt_ge       = !sqrt_diff[57];
+
+  always @(posedge clk_i) begin
+    if (s1_dv1_q) begin
+      sqrt_rem_q  <= 57'd0;
+      sqrt_root_q <= 55'd0;
+      sqrt_rad_q  <= s1_ea_q[0] ? {s1_ma_q, 3'b000} : {1'b0, s1_ma_q, 2'b00};
+    end else begin
+      sqrt_rem_q  <= sqrt_ge ? sqrt_diff[56:0] : sqrt_rem_next;
+      sqrt_root_q <= {sqrt_root_q[53:0], sqrt_ge};
+      sqrt_rad_q  <= {sqrt_rad_q[53:0], 2'b00};
+    end
+  end
+
+  // The result in the form of the rounder.
+  wire               div_rem_nz = (div_rem_q != 54'd0);
+  wire               div_msb    = dv_is_sp_q ? div_quo_q[25] : div_quo_q[54];
+  wire signed [12:0] dv_emin    = dv_is_sp_q ? -13'sd126 : -13'sd1022;
+  wire signed [12:0] div_nexp   = div_msb ? dv_exp_q : (dv_exp_q - 13'sd1);
+  wire               div_is_sub = (div_nexp < dv_emin);
+  wire signed [12:0] div_sub_diff = dv_emin - div_nexp;
+  wire [5:0]         div_sub_sh = (!div_is_sub) ? 6'd0 :
+                                  (div_sub_diff >= 13'sd55) ? 6'd55 : div_sub_diff[5:0];
+
+  wire [52:0] div_sig = dv_is_sp_q ? (div_msb ? {29'd0, div_quo_q[25:2]} : {29'd0, div_quo_q[24:1]}) :
+                                     (div_msb ? div_quo_q[54:2] : div_quo_q[53:1]);
+  wire        div_g   = div_msb ? div_quo_q[1] : div_quo_q[0];
+  wire        div_st  = div_msb ? (div_quo_q[0] || div_rem_nz) : div_rem_nz;
+
+  wire [52:0] sqrt_sig = dv_is_sp_q ? {29'd0, sqrt_root_q[24:1]} : sqrt_root_q[53:1];
+  wire        sqrt_st  = (sqrt_rem_q != 57'd0);
+
+  wire [52:0]        dvr_sig    = d_sqrt_q ? sqrt_sig : div_sig;
+  wire               dvr_g      = d_sqrt_q ? sqrt_root_q[0] : div_g;
+  wire               dvr_st     = d_sqrt_q ? sqrt_st : div_st;
+  wire signed [12:0] dvr_nexp   = d_sqrt_q ? dv_exp_q : div_nexp;
+  wire               dvr_is_sub = !d_sqrt_q && div_is_sub;
+  wire [5:0]         dvr_sub_sh = d_sqrt_q ? 6'd0 : div_sub_sh;
+
+  // --------------------------------------------------------------------------
   // The rounder's input register of the paths beside the pipeline
   // --------------------------------------------------------------------------
   // Written at the end of cycle L-4; no two instructions use it in one cycle.
@@ -1421,6 +1580,20 @@ module sukuna_fp_pipe #(
       rin_dz_q     <= 1'b0;
       rin_is_sp_q  <= sd_is_sp_q;
       rin_rm_q     <= sd_rm_q;
+    end else if (div_fin_q) begin
+      rin_sig_q    <= dvr_sig;
+      rin_g_q      <= dvr_g;
+      rin_st_q     <= dvr_st;
+      rin_nexp_q   <= dvr_nexp;
+      rin_is_sub_q <= dvr_is_sub;
+      rin_sub_sh_q <= dvr_sub_sh;
+      rin_sign_q   <= dv_sign_q;
+      rin_kind_q   <= dv_kind_q;
+      rin_ksign_q  <= dv_ksign_q;
+      rin_nv_q     <= dv_nv_q;
+      rin_dz_q     <= dv_dz_q;
+      rin_is_sp_q  <= dv_is_sp_q;
+      rin_rm_q     <= dv_rm_q;
     end else begin
       rin_sig_q    <= i2f_sig53_c;
       rin_g_q      <= i2f_g_c;
@@ -1438,7 +1611,7 @@ module sukuna_fp_pipe #(
     end
   end
 
-  wire rin_wr = sd_v_q || i2f1_v_q;
+  wire rin_wr = sd_v_q || i2f1_v_q || div_fin_q;
   always @(posedge clk_i) begin
     rin_sel0_q <= rin_wr;
     rin_sel1_q <= rin_wr;

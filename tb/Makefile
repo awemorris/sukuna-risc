@@ -402,7 +402,7 @@ FP_PIPE_PER    ?= 500
 FP_PIPE_COUNT  ?= 200000
 FP_PIPE_SEED   ?= 1
 # Extra options of tb_fp_pipe for the pipelined unit.
-FP_PIPE_ARGS   ?= +classes=0x7f
+FP_PIPE_ARGS   ?=
 VINC           := -isystem /usr/share/verilator/include -isystem /usr/share/verilator/include/vltstd
 
 $(WORK)/obj_fp_ref/Vfp_ref__ALL.a: $(DUT_SRCS)
