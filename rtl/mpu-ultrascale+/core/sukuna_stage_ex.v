@@ -107,6 +107,13 @@ module sukuna_stage_ex #(
   input  wire                   ex_waits_ma_i,
   input  wire                   ex_br_or_jal_imm1_i,
   input  wire                   ex_is_jalr_i,
+  input  wire                   ex_is_jump_i,
+  input  wire                   ex_is_jump_lo_i,
+  input  wire                   ex_is_jump_hi_i,
+  input  wire                   ex_ext_wb_stat_i,
+  input  wire                   ex_addsub_lo_stat_i,
+  input  wire                   ex_addsub_hi_stat_i,
+  input  wire                   ex_addw_hi_stat_i,
 
   // Floating-Point Register File Inputs
   input  wire [XLEN-1:0]        fpr_src1_i,
@@ -542,8 +549,7 @@ module sukuna_stage_ex #(
   // Cycle 2: Commit csr_rdata_q to result_o & csr_calc_wdata to sys_csr_wdata_q
   // RISC-V Spec §9.1: CSRRS/CSRRC suppresses write iff rs1==x0 (or uimm==0), NOT runtime value!
   // --------------------------------------------------------------------------
-  wire is_csr_op  = m_valid && !m_fetch_fault && !m_acc_fault && !m_illegal &&
-                    (m_sys_op == `SYS_CSRRW || m_sys_op == `SYS_CSRRS || m_sys_op == `SYS_CSRRC);
+  wire is_csr_op  = ex_is_csr_i;
   wire is_priv_op = m_valid && !m_fetch_fault && !m_acc_fault && !m_illegal && (m_sys_op == `SYS_PRIV);
 
   wire csr_w_is_zero     = m_csr_is_imm ? (m_imm[4:0] == 5'd0) : (m_rs1 == 5'd0);
@@ -642,7 +648,7 @@ module sukuna_stage_ex #(
   // parallel with the 64-bit subtractor so cmp_ltu hits only 1 final LUT4!
   // --------------------------------------------------------------------------
   wire is_branch0 = m_valid && (m_br_type != `BR_NONE);
-  wire is_jump0   = m_valid && (m_jump_type != `JUMP_NONE);
+  wire is_jump0   = ex_is_jump_i;
 
   wire cmp_eq, cmp_lt, cmp_ltu;
   wire br_s1 = m_src1[XLEN-1];
@@ -695,12 +701,12 @@ module sukuna_stage_ex #(
   // Decouple ext_wb_valid from cmp_ltu (is_jump0 is always taken -> only check fast 1-LUT4 br_target_bit1!)
   wire br_target_bit1;
   wire            ext_wb_valid = (!ex_freeze && ((is_csr_op && !csr_illegal) || (is_jump0 && !br_target_bit1 && !interrupt_pending_i))) || fp_commit_now;
-  // Data-mux select decoupled from ex_freeze AND fp_resp_valid_i (uses registered csr_rdata_q!)
+  // Data-mux select decoupled from ex_freeze and fp_resp_valid_i
   wire            fp_in_ex     = (fp_state_q == FP_WAIT) || (fp_state_q == FP_HOLD);
-  wire            ext_wb_sel   = is_csr_op || is_jump0 || fp_in_ex;
   wire [4:0]      ext_wb_rd    = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_out_rd_q   : fp_resp_rd_i)   : m_rd;
   wire [XLEN-1:0] ext_wb_data  = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_unit_res_q : fp_resp_data_i) :
-                                 is_jump0 ? jump_link_pc : csr_rdata_q;
+                                 {ex_is_jump_hi_i ? jump_link_pc[XLEN-1:32] : csr_rdata_q[XLEN-1:32],
+                                  ex_is_jump_lo_i ? jump_link_pc[31:0]      : csr_rdata_q[31:0]};
 
   wire            int_out_valid;
   wire [4:0]      int_out_rd;
@@ -712,23 +718,27 @@ module sukuna_stage_ex #(
     .XLEN   (XLEN),
     .MUL_LAT(MUL_LAT)
   ) u_int_eu (
-    .clk_i         (clk_i),
-    .rst_ni        (rst_ni),
-    .flush_i       (flush_i),
-    .stall_i       (int_freeze),
-    .valid_i       (int_valid),
-    .alu_op_i      (m_alu_op),
-    .is_sub_i      (int_is_sub),
-    .is_word_i     (int_is_word),
-    .src1_i        (int_src1),
-    .src2_i        (int_src2),
-    .src1_b_i      (int_src1_b),
-    .src2_b_i      (int_src2_b),
-    .rd_i          (m_rd),
-    .ext_wb_valid_i(ext_wb_valid),
-    .ext_wb_sel_i  (ext_wb_sel),
-    .ext_wb_rd_i   (ext_wb_rd),
-    .ext_wb_data_i (ext_wb_data),
+    .clk_i           (clk_i),
+    .rst_ni          (rst_ni),
+    .flush_i         (flush_i),
+    .stall_i         (int_freeze),
+    .valid_i         (int_valid),
+    .alu_op_i        (m_alu_op),
+    .is_sub_i        (int_is_sub),
+    .is_word_i       (int_is_word),
+    .src1_i          (int_src1),
+    .src2_i          (int_src2),
+    .src1_b_i        (int_src1_b),
+    .src2_b_i        (int_src2_b),
+    .rd_i            (m_rd),
+    .ext_wb_valid_i  (ext_wb_valid),
+    .ext_wb_stat_i   (ex_ext_wb_stat_i),
+    .fp_in_ex_i      (fp_in_ex),
+    .addsub_lo_stat_i(ex_addsub_lo_stat_i),
+    .addsub_hi_stat_i(ex_addsub_hi_stat_i),
+    .addw_hi_stat_i  (ex_addw_hi_stat_i),
+    .ext_wb_rd_i     (ext_wb_rd),
+    .ext_wb_data_i   (ext_wb_data),
     .busy_o        (int_busy),
     .valid_o       (int_out_valid),
     .rd_o          (int_out_rd),
@@ -1326,8 +1336,33 @@ module sukuna_stage_ex #(
       orig_l0_tval_dc_q <= orig_tval_is_target;
     end
   end
+  wire orig_is_csr_op = m_valid && !m_fetch_fault && !m_acc_fault && !m_illegal &&
+                        (m_sys_op == `SYS_CSRRW || m_sys_op == `SYS_CSRRS || m_sys_op == `SYS_CSRRC);
+  wire orig_is_jump0  = m_valid && (m_jump_type != `JUMP_NONE);
+  wire orig_ext_wb_stat = orig_is_csr_op || orig_is_jump0;
+  wire [XLEN-1:0] orig_ext_wb_data = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_unit_res_q : fp_resp_data_i) :
+                                     orig_is_jump0 ? jump_link_pc : csr_rdata_q;
+
   always @(posedge clk_i) begin
     if (rst_ni) begin
+      if (is_csr_op !== orig_is_csr_op) begin
+        $display("ERROR [stage_ex]: is_csr_op=%b exp=%b", is_csr_op, orig_is_csr_op);
+        $fatal(1, "stage_ex is_csr_op equivalence failed");
+      end
+      if ((is_jump0 !== orig_is_jump0) || (ex_is_jump_lo_i !== orig_is_jump0) ||
+          (ex_is_jump_hi_i !== orig_is_jump0)) begin
+        $display("ERROR [stage_ex]: is_jump=%b/%b/%b exp=%b",
+                 is_jump0, ex_is_jump_lo_i, ex_is_jump_hi_i, orig_is_jump0);
+        $fatal(1, "stage_ex is_jump equivalence failed");
+      end
+      if (ex_ext_wb_stat_i !== orig_ext_wb_stat) begin
+        $display("ERROR [stage_ex]: ext_wb_stat=%b exp=%b", ex_ext_wb_stat_i, orig_ext_wb_stat);
+        $fatal(1, "stage_ex ext_wb_stat equivalence failed");
+      end
+      if (ext_wb_data !== orig_ext_wb_data) begin
+        $display("ERROR [stage_ex]: ext_wb_data=%016h exp=%016h", ext_wb_data, orig_ext_wb_data);
+        $fatal(1, "stage_ex ext_wb_data equivalence failed");
+      end
       if ((wb_rd_q !== orig_l0_rd) || (wb_rd_id_q !== orig_l0_rd)) begin
         $display("ERROR [stage_ex]: wb rd mismatch got=%0d/%0d exp=%0d", wb_rd_q, wb_rd_id_q, orig_l0_rd);
         $fatal(1, "stage_ex wb_rd_q equivalence failed");

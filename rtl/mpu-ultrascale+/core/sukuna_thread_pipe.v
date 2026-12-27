@@ -243,6 +243,8 @@ module sukuna_thread_pipe #(
   wire [4:0]      ex_fpr_rs1, ex_fpr_rs2, ex_fpr_rs3;
   wire [4:0]      ex_l0_seq, ex_l1_seq;
   wire            ex_valid, ex_has_ma, ex_is_serial_ma, ex_is_csr, ex_sys_or_id_exc, ex_waits_ma, ex_br_or_jal_imm1, ex_is_jalr;
+  wire            ex_is_jump, ex_is_jump_lo, ex_is_jump_hi, ex_ext_wb_stat;
+  wire            ex_addsub_lo_stat, ex_addsub_hi_stat, ex_addw_hi_stat;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
   wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
@@ -615,7 +617,14 @@ module sukuna_thread_pipe #(
     .ex_sys_or_id_exc_o   (ex_sys_or_id_exc),
     .ex_waits_ma_o        (ex_waits_ma),
     .ex_br_or_jal_imm1_o  (ex_br_or_jal_imm1),
-    .ex_is_jalr_o         (ex_is_jalr)
+    .ex_is_jalr_o         (ex_is_jalr),
+    .ex_is_jump_o         (ex_is_jump),
+    .ex_is_jump_lo_o      (ex_is_jump_lo),
+    .ex_is_jump_hi_o      (ex_is_jump_hi),
+    .ex_ext_wb_stat_o     (ex_ext_wb_stat),
+    .ex_addsub_lo_stat_o  (ex_addsub_lo_stat),
+    .ex_addsub_hi_stat_o  (ex_addsub_hi_stat),
+    .ex_addw_hi_stat_o    (ex_addw_hi_stat)
   );
 
   // --------------------------------------------------------------------------
@@ -710,6 +719,13 @@ module sukuna_thread_pipe #(
     .ex_waits_ma_i         (ex_waits_ma),
     .ex_br_or_jal_imm1_i   (ex_br_or_jal_imm1),
     .ex_is_jalr_i          (ex_is_jalr),
+    .ex_is_jump_i          (ex_is_jump),
+    .ex_is_jump_lo_i       (ex_is_jump_lo),
+    .ex_is_jump_hi_i       (ex_is_jump_hi),
+    .ex_ext_wb_stat_i      (ex_ext_wb_stat),
+    .ex_addsub_lo_stat_i   (ex_addsub_lo_stat),
+    .ex_addsub_hi_stat_i   (ex_addsub_hi_stat),
+    .ex_addw_hi_stat_i     (ex_addw_hi_stat),
     .fpr_src1_i            (ex_l0_fpr_src1),
     .fpr_src2_i            (ex_l0_fpr_src2),
     .fpr_src3_i            (ex_l0_fpr_src3),

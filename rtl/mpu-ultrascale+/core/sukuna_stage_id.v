@@ -189,7 +189,14 @@ module sukuna_stage_id #(
   output reg              ex_sys_or_id_exc_o,
   output reg              ex_waits_ma_o,
   output reg              ex_br_or_jal_imm1_o,
-  output reg              ex_is_jalr_o
+  output reg              ex_is_jalr_o,
+  (* dont_touch = "true" *) output reg ex_is_jump_o,
+  (* dont_touch = "true" *) output reg ex_is_jump_lo_o,
+  (* dont_touch = "true" *) output reg ex_is_jump_hi_o,
+  output reg              ex_ext_wb_stat_o,
+  output reg              ex_addsub_lo_stat_o,
+  output reg              ex_addsub_hi_stat_o,
+  output reg              ex_addw_hi_stat_o
 );
 
   // GPR Read Addresses (straight from IF2 FFs)
@@ -504,6 +511,8 @@ module sukuna_stage_id #(
   wire       d1_br_or_jal_imm1 = !d1_has_exc && ((d1_br_type != `BR_NONE) || (d1_jump_type == `JUMP_JAL)) && d1_imm[1];
   wire       d0_is_jalr        = !d0_has_exc && (d0_jump_type == `JUMP_JALR);
   wire       d1_is_jalr        = !d1_has_exc && (d1_jump_type == `JUMP_JALR);
+  wire       d0_is_jump        = (d0_jump_type != `JUMP_NONE);
+  wire       d1_is_jump        = (d1_jump_type != `JUMP_NONE);
   wire       d0_ma_only   = issue_s0 && d0_is_ma && !issue_s1 && !d0_is_sys && !d0_is_fp;
   wire       d1_ma_only   = issue_s1 && d1_is_ma && !issue_s0 && !d1_is_sys && !d1_is_fp;
   wire       d0_ovl_stat  = issue_s0 && d0_int_en && !d0_is_fp && !d0_is_sys && !d0_has_exc && !d0_slow_int;
@@ -517,6 +526,19 @@ module sukuna_stage_id #(
   wire next_ex_waits_ma        = next_ex_valid && (if2_slot1_is_older_i ? (!d1_ma_only && !d1_ovl_stat) : (!d0_ma_only && !d0_ovl_stat));
   wire next_ex_br_or_jal_imm1  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jal_imm1 : d0_br_or_jal_imm1);
   wire next_ex_is_jalr         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jalr : d0_is_jalr);
+  wire next_ex_is_jump         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jump : d0_is_jump);
+  wire next_ex_ext_wb          = next_ex_is_csr || next_ex_is_jump;
+
+  // Main-pipe ALU result-mux select bits decoded before the EX boundary
+  wire [4:0] next_m_alu_op     = if2_slot1_is_older_i ? d1_alu_op  : d0_alu_op;
+  wire       next_m_is_word    = if2_slot1_is_older_i ? d1_is_word : d0_is_word;
+  wire       next_m_is_addsub  = !((next_m_alu_op == `ALU_XOR) || (next_m_alu_op == `ALU_OR) ||
+                                   (next_m_alu_op == `ALU_AND) || (next_m_alu_op == `ALU_SLT) ||
+                                   (next_m_alu_op == `ALU_SLTU));
+  wire       next_m_addsub_hi  = next_m_is_addsub && !next_m_is_word;
+  wire       next_m_addw_hi    = next_m_is_addsub &&  next_m_is_word;
+  reg        ex_m_is_addsub_q;
+  reg        ex_m_is_word_q;
 
   reg [4:0] issue_seq_q;
   wire [4:0] seq_p1 = issue_seq_q + 5'd1;
@@ -621,6 +643,15 @@ module sukuna_stage_id #(
       ex_waits_ma_o        <= 1'b0;
       ex_br_or_jal_imm1_o  <= 1'b0;
       ex_is_jalr_o         <= 1'b0;
+      ex_is_jump_o         <= 1'b0;
+      ex_is_jump_lo_o      <= 1'b0;
+      ex_is_jump_hi_o      <= 1'b0;
+      ex_ext_wb_stat_o     <= 1'b0;
+      ex_m_is_addsub_q     <= 1'b1;
+      ex_m_is_word_q       <= 1'b0;
+      ex_addsub_lo_stat_o  <= 1'b1;
+      ex_addsub_hi_stat_o  <= 1'b1;
+      ex_addw_hi_stat_o    <= 1'b0;
     end else begin
       ex_l0_lu_gpr_q      <= !flush_i && (stall_i ? ex_l0_lu_gpr_q      : next_l0_lu_gpr);
       ex_l1_lu_gpr_q      <= !flush_i && (stall_i ? ex_l1_lu_gpr_q      : next_l1_lu_gpr);
@@ -634,6 +665,16 @@ module sukuna_stage_id #(
       ex_waits_ma_o       <= !flush_i && (stall_i ? ex_waits_ma_o       : next_ex_waits_ma);
       ex_br_or_jal_imm1_o <= !flush_i && (stall_i ? ex_br_or_jal_imm1_o : next_ex_br_or_jal_imm1);
       ex_is_jalr_o        <= !flush_i && (stall_i ? ex_is_jalr_o        : next_ex_is_jalr);
+      ex_is_jump_o        <= !flush_i && (stall_i ? ex_is_jump_o        : next_ex_is_jump);
+      ex_is_jump_lo_o     <= !flush_i && (stall_i ? ex_is_jump_lo_o     : next_ex_is_jump);
+      ex_is_jump_hi_o     <= !flush_i && (stall_i ? ex_is_jump_hi_o     : next_ex_is_jump);
+      ex_ext_wb_stat_o    <= !flush_i && (stall_i ? ex_ext_wb_stat_o    : next_ex_ext_wb);
+      ex_addsub_lo_stat_o <= stall_i ? (flush_i ? ex_m_is_addsub_q                      : ex_addsub_lo_stat_o)
+                                     : ((flush_i || !next_ex_ext_wb) && next_m_is_addsub);
+      ex_addsub_hi_stat_o <= stall_i ? (flush_i ? (ex_m_is_addsub_q && !ex_m_is_word_q) : ex_addsub_hi_stat_o)
+                                     : ((flush_i || !next_ex_ext_wb) && next_m_addsub_hi);
+      ex_addw_hi_stat_o   <= stall_i ? (flush_i ? (ex_m_is_addsub_q &&  ex_m_is_word_q) : ex_addw_hi_stat_o)
+                                     : ((flush_i || !next_ex_ext_wb) && next_m_addw_hi);
       if (fire_s0 && fire_s1) begin
         issue_seq_q <= seq_p2;
       end else if (fire_s0 || fire_s1) begin
@@ -648,6 +689,8 @@ module sukuna_stage_id #(
 
       if (stall_n_i) begin
         ex_slot1_is_older_o  <= if2_slot1_is_older_i;
+        ex_m_is_addsub_q     <= next_m_is_addsub;
+        ex_m_is_word_q       <= next_m_is_word;
         ex_m_pc4_o           <= (if2_slot1_is_older_i ? if2_pc1_i : if2_pc0_i) + 64'd4;
         ex_s1_older_s1_lo_o  <= if2_slot1_is_older_i;
         ex_s1_older_s1_hi_o  <= if2_slot1_is_older_i;

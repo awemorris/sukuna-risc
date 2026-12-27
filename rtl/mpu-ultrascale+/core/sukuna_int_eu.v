@@ -35,7 +35,11 @@ module sukuna_int_eu #(
 
   // Unified Lane-0 external writeback injection (CSR / JAL / Shared FPU -> single result_o FF)
   input  wire            ext_wb_valid_i,
-  input  wire            ext_wb_sel_i,
+  input  wire            ext_wb_stat_i,
+  input  wire            fp_in_ex_i,
+  input  wire            addsub_lo_stat_i,
+  input  wire            addsub_hi_stat_i,
+  input  wire            addw_hi_stat_i,
   input  wire [4:0]      ext_wb_rd_i,
   input  wire [XLEN-1:0] ext_wb_data_i,
 
@@ -479,8 +483,10 @@ module sukuna_int_eu #(
 
   wire mul_done_now = (MUL_LAT > 0) && mul_pipe_vld_q[MUL_LAT-1];
   wire alu_done_now = accept_new && !is_mul_any && !is_div_op && !is_shift_op;
-  // Data-mux select decoupled from ex_freeze (ext_wb_sel_i has 0 hazard/stall dependency!)
-  (* max_fanout = 16 *) wire use_slow_wb = sh_busy_q || div_done_eff || mul_done_now || ext_wb_sel_i;
+  // Result-mux select split into dynamic EX flags and ID-registered static flags
+  wire ext_wb_sel  = ext_wb_stat_i || fp_in_ex_i;
+  wire dyn_slow_wb = sh_busy_q || div_done_eff || mul_done_now || fp_in_ex_i;
+  (* max_fanout = 16 *) wire use_slow_wb = dyn_slow_wb || ext_wb_stat_i;
 
   // Priority: multi-cycle INT (sh/div/mul) > ext_wb (ext_wb_valid_i is always 0 while int_busy==1!)
   wire [XLEN-1:0] slow_wb_res =
@@ -490,15 +496,15 @@ module sukuna_int_eu #(
                    ext_wb_data_i;
 
   wire [XLEN-1:0] non_add_res = use_slow_wb ? slow_wb_res : logic_res;
-  (* max_fanout = 16 *) wire use_addsub_hi = !use_slow_wb && is_addsub_op && !is_word_i;
-  (* max_fanout = 16 *) wire use_addw_hi   = !use_slow_wb && is_addsub_op &&  is_word_i;
-  (* max_fanout = 16 *) wire use_addsub_lo = !use_slow_wb && is_addsub_op;
+  (* max_fanout = 16 *) wire use_addsub_hi = !dyn_slow_wb && addsub_hi_stat_i;
+  (* max_fanout = 16 *) wire use_addw_hi   = !dyn_slow_wb && addw_hi_stat_i;
+  (* max_fanout = 16 *) wire use_addsub_lo = !dyn_slow_wb && addsub_lo_stat_i;
 
   wire [4:0] next_rd =
     sh_busy_q    ? sh_rd_q  :
     div_done_eff ? div_rd_q :
     mul_done_now ? ((MUL_LAT > 1) ? mul_rd_q : rd_i) :
-    ext_wb_sel_i ? ext_wb_rd_i :
+    ext_wb_sel   ? ext_wb_rd_i :
                    rd_i;
 
   wire res_wb_en = ext_wb_valid_i || (!stall_i && (sh_busy_q || div_done_eff || mul_done_now || alu_done_now));
@@ -527,6 +533,24 @@ module sukuna_int_eu #(
       end
     end
   end
+
+`ifndef SYNTHESIS
+  wire orig_use_slow_wb   = sh_busy_q || div_done_eff || mul_done_now || ext_wb_sel;
+  wire orig_use_addsub_hi = !orig_use_slow_wb && is_addsub_op && !is_word_i;
+  wire orig_use_addw_hi   = !orig_use_slow_wb && is_addsub_op &&  is_word_i;
+  wire orig_use_addsub_lo = !orig_use_slow_wb && is_addsub_op;
+  always @(posedge clk_i) begin
+    if (rst_ni) begin
+      if ((use_slow_wb !== orig_use_slow_wb) || (use_addsub_hi !== orig_use_addsub_hi) ||
+          (use_addw_hi !== orig_use_addw_hi) || (use_addsub_lo !== orig_use_addsub_lo)) begin
+        $display("ERROR [int_eu]: result mux select mismatch slow=%b/%b hi=%b/%b w=%b/%b lo=%b/%b",
+                 use_slow_wb, orig_use_slow_wb, use_addsub_hi, orig_use_addsub_hi,
+                 use_addw_hi, orig_use_addw_hi, use_addsub_lo, orig_use_addsub_lo);
+        $fatal(1, "int_eu result mux select equivalence failed");
+      end
+    end
+  end
+`endif
 
   // Avoid unused variable warnings
   wire _unused = &{1'b0, div_busy, 1'b0};
