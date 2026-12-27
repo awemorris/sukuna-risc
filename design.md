@@ -10,6 +10,10 @@ Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T
 
 ### 主要パラメータ
 - **ISA**: RISC-V RV64G (RV64I, M, A, F, D, Zicsr, Zifencei, 32-bit fixed-length)
+  - **命令長は 32 bit 固定**: 圧縮命令（C 拡張）には、設計上の判断として対応しません。
+    - 圧縮命令は命令キャッシュへの圧力を緩める技術であり、その効果は主に高性能なプロセッサで活きると捉えています。インオーダー 2 命令発行の本設計では、命令キャッシュへの圧力は比較的小さいと考えました。
+    - 対応するにはフェッチ段またはデコード段に可変長の命令の切り出しと展開が必要で、段数の増加や動作周波数の低下を招く可能性があります。
+    - 以上から、消費電力と規模を抑えることを重視する本設計には、固定長の命令の方が合うと判断しました。
 - **Harts (Threads)**: 3 Harts
   - **Hart 0 (T1: Kernel)**: OSカーネル、ドライバ、外部割り込み処理
   - **Hart 1 (T2: Foreground)**: アプリケーションメインスレッド
@@ -83,9 +87,8 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
   - ※`IF1b` の `IF2` への統合は未実装。
 
 #### ② IF2 (Instruction Fetch 2)
-- **Fetch Buffer & RVC Expansion**: 
+- **Fetch Buffer**:
   - L1I から返された命令データ（64bitまたは32bit）を受信。
-  - RV64C 圧縮命令（16bit）を 32bit 基本命令へインライン展開。
   - プログラム順序における先行命令 `inst0` と後続命令 `inst1` を抽出。
 
 #### ③ ID1 (Instruction Decode 1) — 高速レジスタ要求 & 基本デコード
@@ -359,7 +362,7 @@ flowchart TB
 
     subgraph Thread_Pipes ["各スレッド専用パイプライン (Hart 0 / 1 / 2)"]
         subgraph FrontEnd ["Front-End (各スレッド独立)"]
-            PC_BPU["PC Gen & BPU<br/>(BTB/BHT/RAS)"] --> IF1_IF2["IF1 / IF2<br/>(L1I Fetch & RVC Expander)"]
+            PC_BPU["PC Gen & BPU<br/>(BTB/BHT/RAS)"] --> IF1_IF2["IF1 / IF2<br/>(L1I Fetch)"]
         end
 
         subgraph Decode_RF ["Decode & Operand Preparation (ID1, ID2, ID3)"]
@@ -518,7 +521,7 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 | アドレス | レジスタ名 | 権限 | 説明 |
 | :--- | :--- | :--- | :--- |
 | `0x300` | `mstatus` | M (RW) | マシンステータス (MIE, MPIE, MPP, FS, SUM, MXR, TVM, TW, TSR) |
-| `0x301` | `misa` | M (RO) | アーキテクチャ構成 (`RV64IMAFDCSU`, 64'h80000000_0014112D) |
+| `0x301` | `misa` | M (RO) | アーキテクチャ構成 (`RV64IMAFDSU`, 64'h80000000_00141129) |
 | `0x302` | `medeleg` | M (RW) | 例外委譲レジスタ (16-bit, S-modeへ委譲する例外ビット) |
 | `0x303` | `mideleg` | M (RW) | 割り込み委譲レジスタ (16-bit, S-modeへ委譲する割り込みビット) |
 | `0x304` | `mie` | M (RW) | マシン割り込みイネーブル (MEIE, MTIE, MSIE) |

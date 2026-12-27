@@ -311,7 +311,7 @@ retire-livelock: $(WORK)/obj_retire/Vretire_top
 
 $(WORK)/retire_cnt.bin: livelock/cnt.S sw/link.ld
 	@mkdir -p $(WORK)
-	$(GCC) -march=rv64gc_zicbom -Wa,-march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d \
+	$(GCC) -march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d \
 	  -nostdlib -nostartfiles -static -Wl,--build-id=none -Wl,-Ttext=0x80000000 \
 	  -o $(WORK)/retire_cnt.elf livelock/cnt.S
 	$(OBJC) -O binary $(WORK)/retire_cnt.elf $(WORK)/retire_cnt.bin
