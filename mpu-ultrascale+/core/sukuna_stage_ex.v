@@ -257,7 +257,7 @@ module sukuna_stage_ex #(
   input  wire [1:0]             fwd_sel_fpr_rs2_i,
   input  wire [1:0]             fwd_sel_fpr_rs3_i,
 
-  // In-flight MA0 / MA1 / MA2A / MA2B destination specifiers to ID
+  // In-flight MA1 / MA2 / ALN destination specifiers to ID
   output wire                   ma_s1_valid_o,
   output wire [4:0]             ma_s1_rd_o,
   output wire                   ma_s1_is_fp_o,
@@ -265,7 +265,11 @@ module sukuna_stage_ex #(
   output wire                   ma_s2_valid_o,
   output wire [4:0]             ma_s2_rd_o,
   output wire                   ma_s2_is_fp_o,
-  output wire                   ma_s2_has_gpr_rd_o
+  output wire                   ma_s2_has_gpr_rd_o,
+  output wire                   ma_al_valid_o,
+  output wire [4:0]             ma_al_rd_o,
+  output wire                   ma_al_is_fp_o,
+  output wire                   ma_al_has_gpr_rd_o
 );
 
   // --------------------------------------------------------------------------
@@ -278,21 +282,30 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] int_wb_data;
   wire [XLEN-1:0] ma_wb_data;
 
+  reg [6:0]      ma_cap_vld_q;
   reg [XLEN-1:0] ma_cap_data_q [0:6];
+  wire [XLEN-1:0] eff_ma_wb_0 = ma_cap_vld_q[0] ? ma_cap_data_q[0] : ma_wb_data;
+  wire [XLEN-1:0] eff_ma_wb_1 = ma_cap_vld_q[1] ? ma_cap_data_q[1] : ma_wb_data;
+  wire [XLEN-1:0] eff_ma_wb_2 = ma_cap_vld_q[2] ? ma_cap_data_q[2] : ma_wb_data;
+  wire [XLEN-1:0] eff_ma_wb_3 = ma_cap_vld_q[3] ? ma_cap_data_q[3] : ma_wb_data;
+  wire [XLEN-1:0] eff_ma_wb_4 = ma_cap_vld_q[4] ? ma_cap_data_q[4] : ma_wb_data;
+  wire [XLEN-1:0] eff_ma_wb_5 = ma_cap_vld_q[5] ? ma_cap_data_q[5] : ma_wb_data;
+  wire [XLEN-1:0] eff_ma_wb_6 = ma_cap_vld_q[6] ? ma_cap_data_q[6] : ma_wb_data;
+
   wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? ma_cap_data_q[0] :
+                                (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb_0 :
                                 l0_src1_i;
 
   wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? ma_cap_data_q[1] :
+                                (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb_1 :
                                 l0_src2_i;
 
   wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? ma_cap_data_q[2] :
+                                (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb_2 :
                                 l1_src1_i;
 
   wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? ma_cap_data_q[3] :
+                                (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb_3 :
                                 l1_src2_i;
 
   // EX-entry main-pipe selection driven by FF slot1_is_older_i
@@ -359,13 +372,13 @@ module sukuna_stage_ex #(
   reg [4:0]      fp_fflags_q;
 
   wire [XLEN-1:0] fwd_fpr_src1 = (fwd_sel_fpr_rs1_i == FWD_INT_WB) ? fp_unit_res_q :
-                                 (fwd_sel_fpr_rs1_i == FWD_MA_WB)  ? ma_cap_data_q[4] :
+                                 (fwd_sel_fpr_rs1_i == FWD_MA_WB)  ? eff_ma_wb_4   :
                                  fpr_src1_i;
   wire [XLEN-1:0] fwd_fpr_src2 = (fwd_sel_fpr_rs2_i == FWD_INT_WB) ? fp_unit_res_q :
-                                 (fwd_sel_fpr_rs2_i == FWD_MA_WB)  ? ma_cap_data_q[5] :
+                                 (fwd_sel_fpr_rs2_i == FWD_MA_WB)  ? eff_ma_wb_5   :
                                  fpr_src2_i;
   wire [XLEN-1:0] fwd_fpr_src3 = (fwd_sel_fpr_rs3_i == FWD_INT_WB) ? fp_unit_res_q :
-                                 (fwd_sel_fpr_rs3_i == FWD_MA_WB)  ? ma_cap_data_q[6] :
+                                 (fwd_sel_fpr_rs3_i == FWD_MA_WB)  ? eff_ma_wb_6   :
                                  fpr_src3_i;
 
   // Forward declarations for stall control
@@ -741,6 +754,8 @@ module sukuna_stage_ex #(
   wire [4:0]      ma_s1_rd;
   wire            ma_s2_valid, ma_s2_is_fp, ma_s2_has_gpr_rd;
   wire [4:0]      ma_s2_rd;
+  wire            ma_al_valid, ma_al_is_fp, ma_al_has_gpr_rd;
+  wire [4:0]      ma_al_rd;
 
   wire            ma_out_valid, ma_out_writes_fpr, ma_out_exc;
   wire [XLEN-1:0] ma_out_pc, ma_out_rdata, ma_out_tval;
@@ -779,6 +794,10 @@ module sukuna_stage_ex #(
     .s2_rd_o               (ma_s2_rd),
     .s2_is_fp_o            (ma_s2_is_fp),
     .s2_has_gpr_rd_o       (ma_s2_has_gpr_rd),
+    .al_valid_o            (ma_al_valid),
+    .al_rd_o               (ma_al_rd),
+    .al_is_fp_o            (ma_al_is_fp),
+    .al_has_gpr_rd_o       (ma_al_has_gpr_rd),
     .ma_issue_seq_o        (ma_issue_seq),
     .ma_safe_seq_o         (ma_safe_seq),
     .snoop_inv_valid_i     (snoop_inv_valid_i),
@@ -838,6 +857,10 @@ module sukuna_stage_ex #(
   assign ma_s2_rd_o          = ma_s2_rd;
   assign ma_s2_is_fp_o       = ma_s2_is_fp;
   assign ma_s2_has_gpr_rd_o  = ma_s2_has_gpr_rd;
+  assign ma_al_valid_o       = ma_al_valid;
+  assign ma_al_rd_o          = ma_al_rd;
+  assign ma_al_is_fp_o       = ma_al_is_fp;
+  assign ma_al_has_gpr_rd_o  = ma_al_has_gpr_rd;
   assign ma_wb_data          = ma_out_rdata;
   assign ma_busy_o           = ma_busy;
 
@@ -896,13 +919,22 @@ module sukuna_stage_ex #(
     ma_s2_has_gpr_rd && (ma_s2_rd  == l0_rs1_i)
   };
 
+  // Sources whose load is aligning now; it is in BUF in the next cycle
+  wire [6:0] lu_m_al = {
+    ma_al_is_fp      && (ma_al_rd  == fpr_rs3_i),
+    ma_al_is_fp      && (ma_al_rd  == fpr_rs2_i),
+    ma_al_is_fp      && (ma_al_rd  == fpr_rs1_i),
+    ma_al_has_gpr_rd && (ma_al_rd  == l1_rs2_i),
+    ma_al_has_gpr_rd && (ma_al_rd  == l1_rs1_i),
+    ma_al_has_gpr_rd && (ma_al_rd  == l0_rs2_i),
+    ma_al_has_gpr_rd && (ma_al_rd  == l0_rs1_i)
+  };
+
   // A waiting or replaying access keeps every wait bit set
   wire [6:0] lu_wait_next  = lu_wait_q & (lu_m_s1 | lu_m_s2 | {7{ma_hold}});
   wire       lu_wait_next_any = |lu_wait_next;
   wire       id_wait_entry_any = |id_wait_entry_i;
 
-  wire ma_gpr_wb         = ma_out_valid && !ma_out_writes_fpr && (ma_out_rd != 5'd0);
-  wire ma_fpr_wb         = ma_out_valid &&  ma_out_writes_fpr;
   wire sys_ma_stall      = sys_ma_stall_f;
   assign non_eu_stall    = lu_wait_any_q || wb_hold || non_ma_wait_f || ma_pipe_stall_f || ma_serial_stall_f ||
                            irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
@@ -953,6 +985,7 @@ module sukuna_stage_ex #(
       wb_hold_data_q       <= {XLEN{1'b0}};
       lu_wait_q            <= 7'd0;
       lu_wait_any_q        <= 1'b0;
+      ma_cap_vld_q         <= 7'd0;
       ma_cap_data_q[0]     <= {XLEN{1'b0}};
       ma_cap_data_q[1]     <= {XLEN{1'b0}};
       ma_cap_data_q[2]     <= {XLEN{1'b0}};
@@ -1014,15 +1047,20 @@ module sukuna_stage_ex #(
       lu_wait_q     <= flush_i ? 7'd0 : (ex_freeze ? lu_wait_next : id_wait_entry_i);
       lu_wait_any_q <= !flush_i && (ex_freeze ? lu_wait_next_any : id_wait_entry_any);
 
-      // Keep the result of each awaited source; a younger load to the same
-      // register writes it again
-      if (lu_wait_q[0] && ma_gpr_wb && (ma_out_rd == l0_rs1_i))  ma_cap_data_q[0] <= ma_wb_data;
-      if (lu_wait_q[1] && ma_gpr_wb && (ma_out_rd == l0_rs2_i))  ma_cap_data_q[1] <= ma_wb_data;
-      if (lu_wait_q[2] && ma_gpr_wb && (ma_out_rd == l1_rs1_i))  ma_cap_data_q[2] <= ma_wb_data;
-      if (lu_wait_q[3] && ma_gpr_wb && (ma_out_rd == l1_rs2_i))  ma_cap_data_q[3] <= ma_wb_data;
-      if (lu_wait_q[4] && ma_fpr_wb && (ma_out_rd == fpr_rs1_i)) ma_cap_data_q[4] <= ma_wb_data;
-      if (lu_wait_q[5] && ma_fpr_wb && (ma_out_rd == fpr_rs2_i)) ma_cap_data_q[5] <= ma_wb_data;
-      if (lu_wait_q[6] && ma_fpr_wb && (ma_out_rd == fpr_rs3_i)) ma_cap_data_q[6] <= ma_wb_data;
+      // ma_cap_vld_q[k] = 0: this cycle's BUF holds the newest value of source k.
+      // A matching load in ALN is in BUF next cycle, so it is taken again
+      if (flush_i || !ex_freeze) begin
+        ma_cap_vld_q <= 7'd0;
+      end else begin
+        ma_cap_vld_q <= ~lu_m_al;
+      end
+      if (!ma_cap_vld_q[0] && (fwd_sel_l0_rs1_i  == FWD_MA_WB)) ma_cap_data_q[0] <= ma_wb_data;
+      if (!ma_cap_vld_q[1] && (fwd_sel_l0_rs2_i  == FWD_MA_WB)) ma_cap_data_q[1] <= ma_wb_data;
+      if (!ma_cap_vld_q[2] && (fwd_sel_l1_rs1_i  == FWD_MA_WB)) ma_cap_data_q[2] <= ma_wb_data;
+      if (!ma_cap_vld_q[3] && (fwd_sel_l1_rs2_i  == FWD_MA_WB)) ma_cap_data_q[3] <= ma_wb_data;
+      if (!ma_cap_vld_q[4] && (fwd_sel_fpr_rs1_i == FWD_MA_WB)) ma_cap_data_q[4] <= ma_wb_data;
+      if (!ma_cap_vld_q[5] && (fwd_sel_fpr_rs2_i == FWD_MA_WB)) ma_cap_data_q[5] <= ma_wb_data;
+      if (!ma_cap_vld_q[6] && (fwd_sel_fpr_rs3_i == FWD_MA_WB)) ma_cap_data_q[6] <= ma_wb_data;
 
       if (flush_i || !ex_freeze) begin
         jalr_chk_q <= 1'b0;
@@ -1184,15 +1222,17 @@ module sukuna_stage_ex #(
       end
     end
   end
-  // Every MA_WB source must have taken its value before it is used
-  wire [6:0] cap_wr = {
-    lu_wait_q[6] && ma_fpr_wb && (ma_out_rd == fpr_rs3_i),
-    lu_wait_q[5] && ma_fpr_wb && (ma_out_rd == fpr_rs2_i),
-    lu_wait_q[4] && ma_fpr_wb && (ma_out_rd == fpr_rs1_i),
-    lu_wait_q[3] && ma_gpr_wb && (ma_out_rd == l1_rs2_i),
-    lu_wait_q[2] && ma_gpr_wb && (ma_out_rd == l1_rs1_i),
-    lu_wait_q[1] && ma_gpr_wb && (ma_out_rd == l0_rs2_i),
-    lu_wait_q[0] && ma_gpr_wb && (ma_out_rd == l0_rs1_i)
+  // Every used MA_WB source reads the BUF cycle of its load, now or captured
+  wire ma_gpr_out = ma_out_valid && !ma_out_writes_fpr;
+  wire ma_fpr_out = ma_out_valid &&  ma_out_writes_fpr;
+  wire [6:0] buf_m = {
+    ma_fpr_out && (ma_out_rd == fpr_rs3_i),
+    ma_fpr_out && (ma_out_rd == fpr_rs2_i),
+    ma_fpr_out && (ma_out_rd == fpr_rs1_i),
+    ma_gpr_out && (ma_out_rd == l1_rs2_i),
+    ma_gpr_out && (ma_out_rd == l1_rs1_i),
+    ma_gpr_out && (ma_out_rd == l0_rs2_i),
+    ma_gpr_out && (ma_out_rd == l0_rs1_i)
   };
   wire [6:0] sel_ma_wb = {
     fwd_sel_fpr_rs3_i == FWD_MA_WB,
@@ -1203,25 +1243,21 @@ module sukuna_stage_ex #(
     fwd_sel_l0_rs2_i  == FWD_MA_WB,
     fwd_sel_l0_rs1_i  == FWD_MA_WB
   };
+  wire [6:0] src_live = {{3{m_valid}}, {2{l1_valid_i}}, {2{l0_valid_i}}};
   reg [6:0] cap_seen_q;
+  wire [6:0] cap_seen = (ma_cap_vld_q & cap_seen_q) | (~ma_cap_vld_q & buf_m);
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       cap_seen_q <= 7'd0;
     end else begin
-      if (flush_i || !ex_freeze) begin
-        cap_seen_q <= 7'd0;
-      end else begin
-        cap_seen_q <= cap_seen_q | cap_wr;
-      end
-      if (!flush_i && ex_freeze && ((lu_wait_q & ~lu_wait_next & ~(cap_seen_q | cap_wr)) != 7'd0)) begin
-        $display("ERROR [stage_ex]: wait ended without a value wait=%b next=%b seen=%b",
-                 lu_wait_q, lu_wait_next, cap_seen_q | cap_wr);
-        $fatal(1, "stage_ex load-use value not captured");
-      end
-      if (ex_valid_i && !flush_i && !ex_freeze && ((sel_ma_wb & ~cap_seen_q) != 7'd0)) begin
-        $display("ERROR [stage_ex]: MA_WB operand used without a captured value sel=%b seen=%b",
-                 sel_ma_wb, cap_seen_q);
+      cap_seen_q <= (flush_i || !ex_freeze) ? 7'd0 : cap_seen;
+      if (!flush_i && !ex_freeze && ((sel_ma_wb & src_live & ~cap_seen) != 7'd0)) begin
+        $display("ERROR [stage_ex]: MA_WB operand used without the load value sel=%b live=%b seen=%b",
+                 sel_ma_wb, src_live, cap_seen);
         $fatal(1, "stage_ex MA_WB operand not captured");
+      end
+      if (ma_hold && !ex_stall_o) begin
+        $fatal(1, "stage_ex: MA holds but EX advances");
       end
     end
   end

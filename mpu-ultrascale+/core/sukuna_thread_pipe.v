@@ -251,6 +251,8 @@ module sukuna_thread_pipe #(
   wire [4:0]      ma_s1_rd;
   wire            ma_s2_valid, ma_s2_is_fp, ma_s2_has_gpr_rd;
   wire [4:0]      ma_s2_rd;
+  wire            ma_al_valid, ma_al_is_fp, ma_al_has_gpr_rd;
+  wire [4:0]      ma_al_rd;
 
   // EX <-> CSR Unit
   wire            csr_req_valid;
@@ -520,6 +522,10 @@ module sukuna_thread_pipe #(
     .ma_s2_rd_i           (ma_s2_rd),
     .ma_s2_is_fp_i        (ma_s2_is_fp),
     .ma_s2_has_gpr_rd_i   (ma_s2_has_gpr_rd),
+    .ma_al_valid_i        (ma_al_valid),
+    .ma_al_rd_i           (ma_al_rd),
+    .ma_al_is_fp_i        (ma_al_is_fp),
+    .ma_al_has_gpr_rd_i   (ma_al_has_gpr_rd),
     .ex_l0_valid_o        (ex_l0_valid),
     .ex_l0_pc_o           (ex_l0_pc),
     .ex_l0_inst_o         (ex_l0_inst),
@@ -831,7 +837,11 @@ module sukuna_thread_pipe #(
     .ma_s2_valid_o         (ma_s2_valid),
     .ma_s2_rd_o            (ma_s2_rd),
     .ma_s2_is_fp_o         (ma_s2_is_fp),
-    .ma_s2_has_gpr_rd_o    (ma_s2_has_gpr_rd)
+    .ma_s2_has_gpr_rd_o    (ma_s2_has_gpr_rd),
+    .ma_al_valid_o         (ma_al_valid),
+    .ma_al_rd_o            (ma_al_rd),
+    .ma_al_is_fp_o         (ma_al_is_fp),
+    .ma_al_has_gpr_rd_o    (ma_al_has_gpr_rd)
   );
 
   // --------------------------------------------------------------------------

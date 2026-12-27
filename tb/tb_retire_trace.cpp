@@ -229,7 +229,7 @@ int main(int argc, char **argv) {
         uint8_t wq = ex->u_agu_eu__DOT__wq_valid_q;
         agu_inflight = (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
                        (ex->u_agu_eu__DOT__s2_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__hold_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__al_valid_q ? 1 : 0) +
                        (wq & 1) + ((wq >> 1) & 1) +
                        (agu_resp ? 1 : 0);
       }
@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
         uint8_t wq = ex->u_agu_eu__DOT__wq_valid_q;
         agu_inflight = (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
                        (ex->u_agu_eu__DOT__s2_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__hold_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__al_valid_q ? 1 : 0) +
                        (wq & 1) + ((wq >> 1) & 1) +
                        (agu_resp ? 1 : 0);
       }
@@ -552,7 +552,7 @@ int main(int argc, char **argv) {
     uint8_t wq = ex->u_agu_eu__DOT__wq_valid_q;
     exit_inflight[h] = (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
                        (ex->u_agu_eu__DOT__s2_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__hold_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__al_valid_q ? 1 : 0) +
                        (wq & 1) + ((wq >> 1) & 1) +
                        (ex->u_agu_eu__DOT__resp_valid_o ? 1 : 0);
   }

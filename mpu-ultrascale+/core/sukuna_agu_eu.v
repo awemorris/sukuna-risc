@@ -40,7 +40,7 @@ module sukuna_agu_eu #(
   output wire                   ma_hold_o,
   output wire                   l1d_cancel_req_o,
 
-  // In-Flight Destination Specifiers to ID (S1 and S2)
+  // In-Flight Destination Specifiers to ID (S1, S2 and ALN)
   output wire                   s1_valid_o,
   output wire [4:0]             s1_rd_o,
   output wire                   s1_is_fp_o,
@@ -49,6 +49,10 @@ module sukuna_agu_eu #(
   output wire [4:0]             s2_rd_o,
   output wire                   s2_is_fp_o,
   output wire                   s2_has_gpr_rd_o,
+  output wire                   al_valid_o,
+  output wire [4:0]             al_rd_o,
+  output wire                   al_is_fp_o,
+  output wire                   al_has_gpr_rd_o,
 
   // 3-Bit Age Sequence Counters (Condition 4, ready for Stage C)
   output wire [2:0]             ma_issue_seq_o,
@@ -248,23 +252,24 @@ module sukuna_agu_eu #(
   reg                     wq_rptr_q;
   reg [PL_W-1:0]          wq_pl_q [0:1];
 
-  // MA2/WB information registers, shared with the waiting stage
-  reg [XLEN-1:0]          wb_pc_q;
-  reg [4:0]               wb_seq_q;
-  reg [4:0]               wb_rd_q;
-  reg                     wb_writes_fpr_q;
-  reg [5:0]               wb_cause_q;
-  reg [XLEN-1:0]          wb_tval_q;
-  reg [2:0]               wb_sign_byte_idx_q;
-  reg [1:0]               wb_lsb_lo_q;
-  reg [1:0]               wb_b0_sel_q;
-  reg [1:0]               wb_b1_sel_q;
-  reg [1:0]               wb_h1_sel_q;
-  reg [1:0]               wb_w1_sel_q;
-  reg [1:0]               wb_b1_hi_sel_q;
-  reg [1:0]               wb_h1_hi_sel_q;
-  reg                     wb_w1_one_q;
-  reg                     wb_alt_q;          // result comes from amo_rdata_q
+  // MA2/ALN information registers, shared with the waiting stage
+  reg [XLEN-1:0]          al_pc_q;
+  reg [4:0]               al_seq_q;
+  reg [4:0]               al_rd_q;
+  reg                     al_rd_gpr_nz_q;
+  reg                     al_writes_fpr_q;
+  reg [5:0]               al_cause_q;
+  reg [XLEN-1:0]          al_tval_q;
+  reg [2:0]               al_sign_byte_idx_q;
+  reg [1:0]               al_lsb_lo_q;
+  reg [1:0]               al_b0_sel_q;
+  reg [1:0]               al_b1_sel_q;
+  reg [1:0]               al_h1_sel_q;
+  reg [1:0]               al_w1_sel_q;
+  reg [1:0]               al_b1_hi_sel_q;
+  reg [1:0]               al_h1_hi_sel_q;
+  reg                     al_w1_one_q;
+  reg                     al_alt_q;          // result comes from amo_rdata_q
   reg [7:0]               hd_op_q;
   reg [7:0]               hd_byte_en_q;
   reg [1:0]               hd_cbo_op_q;
@@ -276,9 +281,20 @@ module sukuna_agu_eu #(
   reg                     hd_is_lr_q;
   reg                     hd_is_store_q;
   reg                     hd_is_cbo_q;
-  reg                     wb_val_q;          // completion not carried by the L1D response
-  reg                     wb_exc_q;
+  reg                     al_valid_q;        // the access is waiting or aligning
+  reg                     al_exc_q;
   reg                     unc_sent_q;
+
+  // ALN/WB registers (BUF): the aligned result or exception, written every cycle
+  reg                     buf_valid_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [XLEN-1:0]          buf_pc_q;          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0]               buf_seq_q;
+  (* max_fanout = 8 *) reg [63:0] buf_raw_data_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [4:0]               buf_rd_q;          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg                     buf_writes_fpr_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg                     buf_exc_q;
+  reg [5:0]               buf_cause_q;
+  reg [XLEN-1:0]          buf_tval_q;
 
   // --------------------------------------------------------------------------
   // AMO / Reservation / CBO / Kill / Age State
@@ -385,6 +401,7 @@ module sukuna_agu_eu #(
   wire hold_l1d_fin = hold_q && l1d_done_i && !(hd_is_alu_amo_q && agu_idle_q);
   wire hold_fin     = hold_l1d_fin || unc_fin || sc_fail || cbo_done;
   wire kill_next    = s2_exc || l1d_err_next_i || unc_err_now;
+  wire al_go        = al_valid_q && !hold_q;  // the alignment cycle
 
   wire wq_push = s2_valid_q && (s2_void || s2_replay);
 
@@ -396,7 +413,9 @@ module sukuna_agu_eu #(
   wire ex_accept_now = req_valid_i && accept_rdy && !kill_next;
   assign ma_accept_rdy_o = accept_rdy;
   assign ma_hold_o       = hold_q || (|wq_valid_q);
-  assign busy_o          = s1_valid_q || s2_valid_q || hold_q || (|wq_valid_q) || agu_kill_hold_q;
+  // An access still aligning has not advanced ma_safe_seq yet; BUF is seen
+  // through resp_valid_o
+  assign busy_o          = s1_valid_q || s2_valid_q || al_valid_q || (|wq_valid_q) || agu_kill_hold_q;
 
   // --------------------------------------------------------------------------
   // L1D Request Driving (S1 issues without a DTLB gate)
@@ -420,7 +439,7 @@ module sukuna_agu_eu #(
   assign uncached_req_wdata_o   = amo_wdata_q;
 
   // --------------------------------------------------------------------------
-  // Alignment controls: computed from S2, applied in WB
+  // Alignment controls: computed from S2, applied in ALN
   // --------------------------------------------------------------------------
   // SC results and AMO old values are already formatted: pass all 64 bits
   wire        s2_full    = s2_is_sc_q || s2_is_alu_amo_q;
@@ -451,100 +470,100 @@ module sukuna_agu_eu #(
   wire [1:0] s2_h1_hi_sel  = (s2_h1_keep && s2_aln_lsb[2])  ? s2_aln_lsb[1:0] : 2'd3;
 
   // --------------------------------------------------------------------------
-  // WB Alignment & Sign Extension
+  // ALN: Alignment & Sign Extension
   // --------------------------------------------------------------------------
-  wire [63:0] wb_raw = wb_alt_q ? amo_rdata_q : l1d_rdata_i;
+  wire [63:0] al_raw = al_alt_q ? amo_rdata_q : l1d_rdata_i;
 
-  reg wb_sign_bit_r;
+  reg al_sign_bit_r;
   always @(*) begin
-    case (wb_sign_byte_idx_q)
-      3'd0: wb_sign_bit_r = wb_raw[7];
-      3'd1: wb_sign_bit_r = wb_raw[15];
-      3'd2: wb_sign_bit_r = wb_raw[23];
-      3'd3: wb_sign_bit_r = wb_raw[31];
-      3'd4: wb_sign_bit_r = wb_raw[39];
-      3'd5: wb_sign_bit_r = wb_raw[47];
-      3'd6: wb_sign_bit_r = wb_raw[55];
-      3'd7: wb_sign_bit_r = wb_raw[63];
+    case (al_sign_byte_idx_q)
+      3'd0: al_sign_bit_r = al_raw[7];
+      3'd1: al_sign_bit_r = al_raw[15];
+      3'd2: al_sign_bit_r = al_raw[23];
+      3'd3: al_sign_bit_r = al_raw[31];
+      3'd4: al_sign_bit_r = al_raw[39];
+      3'd5: al_sign_bit_r = al_raw[47];
+      3'd6: al_sign_bit_r = al_raw[55];
+      3'd7: al_sign_bit_r = al_raw[63];
     endcase
   end
-  (* max_fanout = 16 *) wire wb_sign_bit = wb_sign_bit_r;
+  (* max_fanout = 16 *) wire al_sign_bit = al_sign_bit_r;
 
-  wire [7:0] wb_align_b0_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[7:0]   :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[15:8]  :
-    (wb_lsb_lo_q == 2'd2) ? wb_raw[23:16] : wb_raw[31:24];
-  wire [7:0] wb_align_b0_hi =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[39:32] :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[47:40] :
-    (wb_lsb_lo_q == 2'd2) ? wb_raw[55:48] : wb_raw[63:56];
-  wire [7:0] wb_align_b1_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[15:8]  :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[23:16] :
-    (wb_lsb_lo_q == 2'd2) ? wb_raw[31:24] : wb_raw[39:32];
-  wire [7:0] wb_align_b2_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[23:16] :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[31:24] :
-    (wb_lsb_lo_q == 2'd2) ? wb_raw[39:32] : wb_raw[47:40];
-  wire [7:0] wb_align_b3_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[31:24] :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[39:32] :
-    (wb_lsb_lo_q == 2'd2) ? wb_raw[47:40] : wb_raw[55:48];
-  wire [7:0] wb_align_b4_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[39:32] :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[47:40] :
-    (wb_lsb_lo_q == 2'd2) ? wb_raw[55:48] : wb_raw[63:56];
-  wire [7:0] wb_align_b5_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[47:40] :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[55:48] :
-    (wb_lsb_lo_q == 2'd2) ? wb_raw[63:56] : 8'd0;
-  wire [7:0] wb_align_b6_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[55:48] :
-    (wb_lsb_lo_q == 2'd1) ? wb_raw[63:56] : 8'd0;
-  wire [7:0] wb_align_b7_lo =
-    (wb_lsb_lo_q == 2'd0) ? wb_raw[63:56] : 8'd0;
+  wire [7:0] al_align_b0_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[7:0]   :
+    (al_lsb_lo_q == 2'd1) ? al_raw[15:8]  :
+    (al_lsb_lo_q == 2'd2) ? al_raw[23:16] : al_raw[31:24];
+  wire [7:0] al_align_b0_hi =
+    (al_lsb_lo_q == 2'd0) ? al_raw[39:32] :
+    (al_lsb_lo_q == 2'd1) ? al_raw[47:40] :
+    (al_lsb_lo_q == 2'd2) ? al_raw[55:48] : al_raw[63:56];
+  wire [7:0] al_align_b1_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[15:8]  :
+    (al_lsb_lo_q == 2'd1) ? al_raw[23:16] :
+    (al_lsb_lo_q == 2'd2) ? al_raw[31:24] : al_raw[39:32];
+  wire [7:0] al_align_b2_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[23:16] :
+    (al_lsb_lo_q == 2'd1) ? al_raw[31:24] :
+    (al_lsb_lo_q == 2'd2) ? al_raw[39:32] : al_raw[47:40];
+  wire [7:0] al_align_b3_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[31:24] :
+    (al_lsb_lo_q == 2'd1) ? al_raw[39:32] :
+    (al_lsb_lo_q == 2'd2) ? al_raw[47:40] : al_raw[55:48];
+  wire [7:0] al_align_b4_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[39:32] :
+    (al_lsb_lo_q == 2'd1) ? al_raw[47:40] :
+    (al_lsb_lo_q == 2'd2) ? al_raw[55:48] : al_raw[63:56];
+  wire [7:0] al_align_b5_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[47:40] :
+    (al_lsb_lo_q == 2'd1) ? al_raw[55:48] :
+    (al_lsb_lo_q == 2'd2) ? al_raw[63:56] : 8'd0;
+  wire [7:0] al_align_b6_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[55:48] :
+    (al_lsb_lo_q == 2'd1) ? al_raw[63:56] : 8'd0;
+  wire [7:0] al_align_b7_lo =
+    (al_lsb_lo_q == 2'd0) ? al_raw[63:56] : 8'd0;
 
-  // Bytes not taken from wb_raw: ones above an FLW result, zero otherwise
-  wire [63:0] wb_const_fill = {{32{wb_w1_one_q}}, 32'd0};
+  // Bytes not taken from al_raw: ones above an FLW result, zero otherwise
+  wire [63:0] al_const_fill = {{32{al_w1_one_q}}, 32'd0};
 
-  wire [7:0] wb_align_b1_hi =
-    (wb_b1_hi_sel_q == 2'd0) ? wb_raw[47:40] :
-    (wb_b1_hi_sel_q == 2'd1) ? wb_raw[55:48] :
-    (wb_b1_hi_sel_q == 2'd2) ? wb_raw[63:56] :
-                               wb_const_fill[15:8];
-  wire [7:0] wb_align_b2_hi =
-    (wb_h1_hi_sel_q == 2'd0) ? wb_raw[55:48] :
-    (wb_h1_hi_sel_q == 2'd1) ? wb_raw[63:56] :
-                               wb_const_fill[23:16];
-  wire [7:0] wb_align_b3_hi =
-    (wb_h1_hi_sel_q == 2'd0) ? wb_raw[63:56] :
-                               wb_const_fill[31:24];
+  wire [7:0] al_align_b1_hi =
+    (al_b1_hi_sel_q == 2'd0) ? al_raw[47:40] :
+    (al_b1_hi_sel_q == 2'd1) ? al_raw[55:48] :
+    (al_b1_hi_sel_q == 2'd2) ? al_raw[63:56] :
+                               al_const_fill[15:8];
+  wire [7:0] al_align_b2_hi =
+    (al_h1_hi_sel_q == 2'd0) ? al_raw[55:48] :
+    (al_h1_hi_sel_q == 2'd1) ? al_raw[63:56] :
+                               al_const_fill[23:16];
+  wire [7:0] al_align_b3_hi =
+    (al_h1_hi_sel_q == 2'd0) ? al_raw[63:56] :
+                               al_const_fill[31:24];
 
-  wire [63:0] wb_data;
-  assign wb_data[7:0]   = (wb_b0_sel_q == 2'b01) ? wb_align_b0_lo :
-                          (wb_b0_sel_q == 2'b10) ? wb_align_b0_hi :
-                                                   wb_const_fill[7:0];
-  assign wb_data[15:8]  = (wb_b1_sel_q == 2'b01) ? wb_align_b1_lo :
-                          (wb_b1_sel_q == 2'b10) ? {8{wb_sign_bit}} :
-                                                   wb_align_b1_hi;
-  assign wb_data[23:16] = (wb_h1_sel_q == 2'b01) ? wb_align_b2_lo :
-                          (wb_h1_sel_q == 2'b10) ? {8{wb_sign_bit}} :
-                                                   wb_align_b2_hi;
-  assign wb_data[31:24] = (wb_h1_sel_q == 2'b01) ? wb_align_b3_lo :
-                          (wb_h1_sel_q == 2'b10) ? {8{wb_sign_bit}} :
-                                                   wb_align_b3_hi;
-  assign wb_data[39:32] = (wb_w1_sel_q == 2'b01) ? wb_align_b4_lo :
-                          (wb_w1_sel_q == 2'b10) ? {8{wb_sign_bit}} :
-                                                   wb_const_fill[39:32];
-  assign wb_data[47:40] = (wb_w1_sel_q == 2'b01) ? wb_align_b5_lo :
-                          (wb_w1_sel_q == 2'b10) ? {8{wb_sign_bit}} :
-                                                   wb_const_fill[47:40];
-  assign wb_data[55:48] = (wb_w1_sel_q == 2'b01) ? wb_align_b6_lo :
-                          (wb_w1_sel_q == 2'b10) ? {8{wb_sign_bit}} :
-                                                   wb_const_fill[55:48];
-  assign wb_data[63:56] = (wb_w1_sel_q == 2'b01) ? wb_align_b7_lo :
-                          (wb_w1_sel_q == 2'b10) ? {8{wb_sign_bit}} :
-                                                   wb_const_fill[63:56];
+  wire [63:0] aln_data;
+  assign aln_data[7:0]   = (al_b0_sel_q == 2'b01) ? al_align_b0_lo :
+                          (al_b0_sel_q == 2'b10) ? al_align_b0_hi :
+                                                   al_const_fill[7:0];
+  assign aln_data[15:8]  = (al_b1_sel_q == 2'b01) ? al_align_b1_lo :
+                          (al_b1_sel_q == 2'b10) ? {8{al_sign_bit}} :
+                                                   al_align_b1_hi;
+  assign aln_data[23:16] = (al_h1_sel_q == 2'b01) ? al_align_b2_lo :
+                          (al_h1_sel_q == 2'b10) ? {8{al_sign_bit}} :
+                                                   al_align_b2_hi;
+  assign aln_data[31:24] = (al_h1_sel_q == 2'b01) ? al_align_b3_lo :
+                          (al_h1_sel_q == 2'b10) ? {8{al_sign_bit}} :
+                                                   al_align_b3_hi;
+  assign aln_data[39:32] = (al_w1_sel_q == 2'b01) ? al_align_b4_lo :
+                          (al_w1_sel_q == 2'b10) ? {8{al_sign_bit}} :
+                                                   al_const_fill[39:32];
+  assign aln_data[47:40] = (al_w1_sel_q == 2'b01) ? al_align_b5_lo :
+                          (al_w1_sel_q == 2'b10) ? {8{al_sign_bit}} :
+                                                   al_const_fill[47:40];
+  assign aln_data[55:48] = (al_w1_sel_q == 2'b01) ? al_align_b6_lo :
+                          (al_w1_sel_q == 2'b10) ? {8{al_sign_bit}} :
+                                                   al_const_fill[55:48];
+  assign aln_data[63:56] = (al_w1_sel_q == 2'b01) ? al_align_b7_lo :
+                          (al_w1_sel_q == 2'b10) ? {8{al_sign_bit}} :
+                                                   al_const_fill[63:56];
 
   // --------------------------------------------------------------------------
   // AMO ALU
@@ -588,16 +607,15 @@ module sukuna_agu_eu #(
   // --------------------------------------------------------------------------
   // Response Signals to WB
   // --------------------------------------------------------------------------
-  // While M waits, the only L1D response is an AMO's read, which is not a completion
-  assign resp_valid_o      = wb_val_q || (l1d_resp_valid_i && !hold_q);
-  assign resp_exc_o        = wb_exc_q;
-  assign resp_writes_fpr_o = wb_writes_fpr_q && resp_valid_o && !resp_exc_o;
-  assign resp_pc_o         = wb_pc_q;
-  assign resp_seq_o        = wb_seq_q;
-  assign resp_rd_o         = wb_rd_q;
-  assign resp_rdata_o      = wb_data;
-  assign resp_cause_o      = wb_cause_q;
-  assign resp_tval_o       = wb_tval_q;
+  assign resp_valid_o      = buf_valid_q;
+  assign resp_writes_fpr_o = buf_writes_fpr_q;
+  assign resp_pc_o         = buf_pc_q;
+  assign resp_seq_o        = buf_seq_q;
+  assign resp_rd_o         = buf_rd_q;
+  assign resp_rdata_o      = buf_raw_data_q;
+  assign resp_exc_o        = buf_exc_q;
+  assign resp_cause_o      = buf_cause_q;
+  assign resp_tval_o       = buf_tval_q;
 
   wire [5:0] s2_exc_cause =
     s2_tlb_exc_q ? ((s2_tlb_acc_fault_q || (!s2_tlb_fault_q && s2_tlb_unc_q && s2_is_amo_any_q))
@@ -621,13 +639,18 @@ module sukuna_agu_eu #(
   assign s2_is_fp_o      = s2_valid_q && s2_writes_fpr_q;
   assign s2_has_gpr_rd_o = s2_valid_q && s2_rd_gpr_nz_q;
 
+  assign al_valid_o      = al_go;
+  assign al_rd_o         = al_rd_q;
+  assign al_is_fp_o      = al_go && al_writes_fpr_q;
+  assign al_has_gpr_rd_o = al_go && al_rd_gpr_nz_q;
+
   assign ma_issue_seq_o  = ma_issue_seq_q;
   assign ma_safe_seq_o   = ma_safe_seq_q;
 
   // Reservation update terms
   wire res_keep = res_valid_q && !snoop_res_hit;
-  wire lr_at_wb = resp_valid_o && !resp_exc_o && hd_is_lr_q;
-  wire st_at_wb = resp_valid_o && (hd_is_store_q || hd_is_alu_amo_q);
+  wire lr_at_al = al_go && !al_exc_q && hd_is_lr_q;
+  wire st_at_al = al_go && !al_exc_q && (hd_is_store_q || hd_is_alu_amo_q);
 
   wire amo_wdata_en = !hold_q || (agu_state_q == S_AGU_ALU);
   wire amo_rdata_en = hold_q && (hd_is_uncached_q || (agu_state_q == S_AGU_SC) || agu_idle_q);
@@ -681,22 +704,23 @@ module sukuna_agu_eu #(
       wq_pl_q[0]          <= {PL_W{1'b0}};
       wq_pl_q[1]          <= {PL_W{1'b0}};
 
-      wb_pc_q             <= {XLEN{1'b0}};
-      wb_seq_q            <= 5'd0;
-      wb_rd_q             <= 5'd0;
-      wb_writes_fpr_q     <= 1'b0;
-      wb_cause_q          <= 6'd0;
-      wb_tval_q           <= {XLEN{1'b0}};
-      wb_sign_byte_idx_q  <= 3'd0;
-      wb_lsb_lo_q         <= 2'd0;
-      wb_b0_sel_q         <= 2'd0;
-      wb_b1_sel_q         <= 2'd0;
-      wb_h1_sel_q         <= 2'd0;
-      wb_w1_sel_q         <= 2'd0;
-      wb_b1_hi_sel_q      <= 2'd0;
-      wb_h1_hi_sel_q      <= 2'd0;
-      wb_w1_one_q         <= 1'b0;
-      wb_alt_q            <= 1'b0;
+      al_pc_q             <= {XLEN{1'b0}};
+      al_seq_q            <= 5'd0;
+      al_rd_q             <= 5'd0;
+      al_rd_gpr_nz_q      <= 1'b0;
+      al_writes_fpr_q     <= 1'b0;
+      al_cause_q          <= 6'd0;
+      al_tval_q           <= {XLEN{1'b0}};
+      al_sign_byte_idx_q  <= 3'd0;
+      al_lsb_lo_q         <= 2'd0;
+      al_b0_sel_q         <= 2'd0;
+      al_b1_sel_q         <= 2'd0;
+      al_h1_sel_q         <= 2'd0;
+      al_w1_sel_q         <= 2'd0;
+      al_b1_hi_sel_q      <= 2'd0;
+      al_h1_hi_sel_q      <= 2'd0;
+      al_w1_one_q         <= 1'b0;
+      al_alt_q            <= 1'b0;
       hd_op_q             <= 8'd0;
       hd_byte_en_q        <= 8'd0;
       hd_cbo_op_q         <= `CBO_NONE;
@@ -708,8 +732,17 @@ module sukuna_agu_eu #(
       hd_is_lr_q          <= 1'b0;
       hd_is_store_q       <= 1'b0;
       hd_is_cbo_q         <= 1'b0;
-      wb_val_q            <= 1'b0;
-      wb_exc_q            <= 1'b0;
+      al_valid_q          <= 1'b0;
+      al_exc_q            <= 1'b0;
+      buf_valid_q         <= 1'b0;
+      buf_pc_q            <= {XLEN{1'b0}};
+      buf_seq_q           <= 5'd0;
+      buf_raw_data_q      <= {XLEN{1'b0}};
+      buf_rd_q            <= 5'd0;
+      buf_writes_fpr_q    <= 1'b0;
+      buf_exc_q           <= 1'b0;
+      buf_cause_q         <= 6'd0;
+      buf_tval_q          <= {XLEN{1'b0}};
       unc_sent_q          <= 1'b0;
 
       agu_state_q         <= S_AGU_IDLE;
@@ -743,8 +776,7 @@ module sukuna_agu_eu #(
       end else if (ex_accept_now) begin
         ma_issue_seq_q <= ma_issue_seq_q + 3'd1;
       end
-      if ((((s2_l1d_wait || hold_l1d_fin) && l1d_done_i) || unc_fin || sc_fail || cbo_done) &&
-          !l1d_err_next_i && !unc_err_now) begin
+      if (al_go && !al_exc_q) begin
         ma_safe_seq_q <= ma_safe_seq_q + 3'd1;
       end
 
@@ -797,24 +829,25 @@ module sukuna_agu_eu #(
       // Waiting stage
       hold_q <= !kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) || (hold_q && !hold_fin));
 
-      // MA2/WB information
+      // MA2/ALN information
       if (!hold_q) begin
-        wb_pc_q            <= s2_pc_q;
-        wb_seq_q           <= s2_seq_q;
-        wb_rd_q            <= s2_is_cbo_q ? 5'd0 : s2_rd_q;
-        wb_writes_fpr_q    <= s2_writes_fpr_q;
-        wb_cause_q         <= s2_wb_cause;
-        wb_tval_q          <= {s2_vaddr_w_q, s2_addr_lsb_q[1:0]};
-        wb_sign_byte_idx_q <= s2_sign_byte_idx;
-        wb_lsb_lo_q        <= s2_aln_lsb[1:0];
-        wb_b0_sel_q        <= s2_b0_sel;
-        wb_b1_sel_q        <= s2_b1_sel;
-        wb_h1_sel_q        <= s2_h1_sel;
-        wb_w1_sel_q        <= s2_w1_sel;
-        wb_b1_hi_sel_q     <= s2_b1_hi_sel;
-        wb_h1_hi_sel_q     <= s2_h1_hi_sel;
-        wb_w1_one_q        <= s2_w1_one;
-        wb_alt_q           <= s2_is_sc_q || s2_is_alu_amo_q || (s2_tlb_hit_q && s2_tlb_unc_q);
+        al_pc_q            <= s2_pc_q;
+        al_seq_q           <= s2_seq_q;
+        al_rd_q            <= s2_is_cbo_q ? 5'd0 : s2_rd_q;
+        al_rd_gpr_nz_q     <= s2_rd_gpr_nz_q;
+        al_writes_fpr_q    <= s2_writes_fpr_q;
+        al_cause_q         <= s2_wb_cause;
+        al_tval_q          <= {s2_vaddr_w_q, s2_addr_lsb_q[1:0]};
+        al_sign_byte_idx_q <= s2_sign_byte_idx;
+        al_lsb_lo_q        <= s2_aln_lsb[1:0];
+        al_b0_sel_q        <= s2_b0_sel;
+        al_b1_sel_q        <= s2_b1_sel;
+        al_h1_sel_q        <= s2_h1_sel;
+        al_w1_sel_q        <= s2_w1_sel;
+        al_b1_hi_sel_q     <= s2_b1_hi_sel;
+        al_h1_hi_sel_q     <= s2_h1_hi_sel;
+        al_w1_one_q        <= s2_w1_one;
+        al_alt_q           <= s2_is_sc_q || s2_is_alu_amo_q || (s2_tlb_hit_q && s2_tlb_unc_q);
         hd_op_q            <= s2_op_q;
         hd_byte_en_q       <= s2_byte_en_q;
         hd_cbo_op_q        <= s2_cbo_op_q;
@@ -824,7 +857,7 @@ module sukuna_agu_eu #(
         hd_is_sc_q         <= s2_is_sc_q;
         hd_is_alu_amo_q    <= s2_is_alu_amo_q;
         hd_is_lr_q         <= s2_is_lr_q;
-        hd_is_store_q      <= s2_op_q[3] && !s2_is_alu_amo_q && !s2_is_cbo_q;
+        hd_is_store_q      <= s2_op_q[3] && !s2_is_alu_amo_q && !s2_is_sc_q && !s2_is_cbo_q;
         hd_is_cbo_q        <= s2_is_cbo_q;
         store_paddr_w_q    <= s2_paddr_w_q;
       end
@@ -836,9 +869,22 @@ module sukuna_agu_eu #(
                        (agu_state_q == S_AGU_SC) ? {{(XLEN-1){1'b0}}, !sc_match} : amo_cap_fmt;
       end
 
-      // Completion
-      wb_val_q <= s2_exc || unc_fin || sc_fail || cbo_done;
-      wb_exc_q <= kill_next;
+      // The access of the ALN registers: waiting or aligning next cycle. The
+      // one that caused a kill is kept and reports the exception
+      al_valid_q <= hold_q || (s2_act && !s2_replay);
+      al_exc_q   <= kill_next;
+
+      // ALN/WB: nothing behind holds it
+      buf_valid_q      <= al_go;
+      buf_exc_q        <= al_exc_q;
+      buf_writes_fpr_q <= al_go && !al_exc_q && al_writes_fpr_q;
+      buf_raw_data_q   <= aln_data;
+      buf_pc_q         <= al_pc_q;
+      buf_seq_q        <= al_seq_q;
+      buf_rd_q         <= al_rd_q;
+      buf_cause_q      <= al_cause_q;
+      buf_tval_q       <= al_tval_q;
+
       unc_sent_q <= hold_q && !hold_fin &&
                     (unc_sent_q || (uncached_req_valid_o && uncached_req_ready_i));
 
@@ -873,9 +919,9 @@ module sukuna_agu_eu #(
         res_valid_q <= (sc_match && (sc_wait_q || !l1d_req_ready_i)) ? res_keep : 1'b0;
       end else if (s2_act && s2_is_lr_q) begin
         res_valid_q <= 1'b0;
-      end else if (lr_at_wb) begin
+      end else if (lr_at_al) begin
         res_valid_q <= !(lr_snoop_q || snoop_res_hit);
-      end else if (st_at_wb) begin
+      end else if (st_at_al) begin
         res_valid_q <= 1'b0;
       end else begin
         res_valid_q <= res_keep;
@@ -940,7 +986,7 @@ module sukuna_agu_eu #(
   // order, one side effect per access, one access per cycle on a hit stream
   localparam PL_SEQ_LSB = XLEN + 8 + 3 + (VADDR_WIDTH-2) + 1 + 5 + 8;
 
-  wire [2:0] ma_inflight_cnt = {2'd0, s1_valid_q} + {2'd0, s2_valid_q} + {2'd0, hold_q} +
+  wire [2:0] ma_inflight_cnt = {2'd0, s1_valid_q} + {2'd0, s2_valid_q} + {2'd0, al_valid_q} +
                                {2'd0, wq_valid_q[0]} + {2'd0, wq_valid_q[1]};
   wire [2:0] ma_seq_diff     = ma_issue_seq_q - ma_safe_seq_q;
   wire [4:0] age_s1_s2       = s1_seq_q - s2_seq_q;   // negative: S1 is not younger than S2
@@ -951,6 +997,9 @@ module sukuna_agu_eu #(
   reg [4:0]  mon_s1_seq_q;
   reg        mon_s2_v_q;
   reg [4:0]  mon_s2_seq_q;
+  reg        mon_al_v_q;
+  reg [4:0]  mon_al_seq_q;
+  reg        mon_al_ev_q;     // previous cycle: an exception or a non-L1D completion
   reg        mon_hit_q;       // previous cycle: a hit completed while S1 advanced
 
   // Accepted accesses in program order, with a "side effect taken" bit each
@@ -963,8 +1012,10 @@ module sukuna_agu_eu #(
   wire [2:0] mon_s2_places =
     {2'd0, wq_valid_q[0] && (wq_pl_q[0][PL_SEQ_LSB +: 5] == mon_s2_seq_q)} +
     {2'd0, wq_valid_q[1] && (wq_pl_q[1][PL_SEQ_LSB +: 5] == mon_s2_seq_q)} +
-    {2'd0, hold_q && (wb_seq_q == mon_s2_seq_q)} +
-    {2'd0, resp_valid_o && (resp_seq_o == mon_s2_seq_q)};
+    {2'd0, al_valid_q && (al_seq_q == mon_s2_seq_q)};
+
+  // The entry of the waiting or aligning access (the one before it may be in BUF)
+  wire [2:0] mon_al_idx = ord_head_q + {2'd0, resp_valid_o};
 
   reg [63:0] eq_agu_checks_q;
 
@@ -975,6 +1026,9 @@ module sukuna_agu_eu #(
       mon_s1_seq_q    <= 5'd0;
       mon_s2_v_q      <= 1'b0;
       mon_s2_seq_q    <= 5'd0;
+      mon_al_v_q      <= 1'b0;
+      mon_al_seq_q    <= 5'd0;
+      mon_al_ev_q     <= 1'b0;
       mon_hit_q       <= 1'b0;
       ord_done_q      <= 8'd0;
       ord_head_q      <= 3'd0;
@@ -1008,16 +1062,24 @@ module sukuna_agu_eu #(
       if (mon_s2_v_q && (mon_s2_places != 3'd1))
         $fatal(1, "agu_eu: an access leaving S2 is in %0d places (seq=%0d)", mon_s2_places, mon_s2_seq_q);
 
+      // The aligned access is in BUF in the next cycle
+      mon_al_v_q   <= al_go;
+      mon_al_seq_q <= al_seq_q;
+      if (mon_al_v_q && !(buf_valid_q && (buf_seq_q == mon_al_seq_q)))
+        $fatal(1, "agu_eu: an aligned access did not reach BUF");
+
       // At most three in flight
       if (ma_inflight_cnt > 3'd3) begin
         $display("ERROR [agu_eu] in-flight=%0d > 3 (s1=%b s2=%b hold=%b ring=%b)",
                  ma_inflight_cnt, s1_valid_q, s2_valid_q, hold_q, wq_valid_q);
         $fatal(1, "agu_eu ma_inflight_cnt > 3");
       end
-      if (!agu_kill_hold_q && (ma_seq_diff > 3'd3)) begin
-        $display("ERROR [agu_eu] ma_seq_diff=%0d > 3 (issue=%0d safe=%0d)",
-                 ma_seq_diff, ma_issue_seq_q, ma_safe_seq_q);
-        $fatal(1, "agu_eu ma_seq_diff > 3");
+      if (hold_q && !al_valid_q)
+        $fatal(1, "agu_eu: waiting stage without an access");
+      if (!agu_kill_hold_q && (ma_seq_diff != ma_inflight_cnt)) begin
+        $display("ERROR [agu_eu] ma_seq_diff=%0d != %0d (issue=%0d safe=%0d)",
+                 ma_seq_diff, ma_inflight_cnt, ma_issue_seq_q, ma_safe_seq_q);
+        $fatal(1, "agu_eu ma_seq_diff mismatch");
       end
 
       // Ring, acceptance and waiting stage
@@ -1038,11 +1100,11 @@ module sukuna_agu_eu #(
         $fatal(1, "agu_eu: completion out of order (seq=%0d expected=%0d)",
                resp_seq_o, ord_seq_q[ord_head_q]);
       if (side_effect) begin
-        if (ord_done_q[ord_head_q])
+        if (ord_done_q[mon_al_idx])
           $fatal(1, "agu_eu: second side effect for one access");
-        ord_done_q[ord_head_q] <= 1'b1;
+        ord_done_q[mon_al_idx] <= 1'b1;
       end
-      if (resp_valid_o && hd_is_uncached_q && !ord_done_q[ord_head_q])
+      if (al_go && hd_is_uncached_q && !ord_done_q[mon_al_idx])
         $fatal(1, "agu_eu: uncached access completed without a request");
       if (ex_accept_now) begin
         ord_seq_q[ord_tail_q]  <= req_seq_i;
@@ -1063,15 +1125,20 @@ module sukuna_agu_eu #(
       if (s1_valid_q && !s1_void && s2_act && ((age_s1_s2 == 5'd0) || age_s1_s2[4]))
         $fatal(1, "agu_eu: S1 (seq=%0d) is not younger than S2 (seq=%0d)", s1_seq_q, s2_seq_q);
 
-      // Response consistency
+      // Completion: an L1D response or another end of the access, exactly once
+      mon_al_ev_q <= s2_exc || unc_fin || sc_fail || cbo_done;
+      if (al_go !== (mon_al_ev_q || (l1d_resp_valid_i && !hold_q)))
+        $fatal(1, "agu_eu: completion and L1D response disagree");
+      if (mon_al_ev_q && l1d_resp_valid_i && !hold_q)
+        $fatal(1, "agu_eu: two completions in one cycle");
+      if (al_exc_q && !al_go)
+        $fatal(1, "agu_eu: exception without an aligning access");
       if (resp_exc_o && !resp_valid_o)
         $fatal(1, "agu_eu: exception without a response");
-      if (l1d_resp_err_i && !resp_exc_o)
+      if (l1d_resp_err_i && !(al_exc_q && !hold_q))
         $fatal(1, "agu_eu: L1D error without an exception");
-      if (wb_val_q && l1d_resp_valid_i && !hold_q)
-        $fatal(1, "agu_eu: two completions in one cycle");
-      if (l1d_resp_err_i && hold_q)
-        $fatal(1, "agu_eu: L1D error while M still waits");
+      if (resp_exc_o && (s1_valid_q || s2_valid_q || al_valid_q || (|wq_valid_q)))
+        $fatal(1, "agu_eu: an access survived an exception");
 
       // Accepted L1D requests of discarded accesses, and the AMO write
       if (s2_valid_q && s2_void && s2_acc_q && !hold_q)
@@ -1081,7 +1148,7 @@ module sukuna_agu_eu #(
 
       // A hit stream completes one access per cycle
       mon_hit_q <= s2_l1d_wait && l1d_done_i && s1_go;
-      if (mon_hit_q && !(resp_valid_o && s2_act))
+      if (mon_hit_q && !(al_go && s2_act))
         $fatal(1, "agu_eu: bubble in a hit stream");
     end
   end
