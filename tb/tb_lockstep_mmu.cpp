@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
                           uint8_t ptw_rdy, uint8_t ptw_rv, uint64_t ptw_rd, uint8_t ptw_err) {
     g->rst_ni = d->rst_ni = rst_n;
     g->itlb_lookup_valid_i = d->itlb_lookup_valid_i = ilkp;
-    d->itlb_lookup_valid_nostall_i = ilkp;
+    g->itlb_lookup_valid_nostall_i = d->itlb_lookup_valid_nostall_i = ilkp;
     g->dtlb_lookup_valid_i = d->dtlb_lookup_valid_i = dlkp;
     g->dtlb_is_store_i = d->dtlb_is_store_i = dstore;
     set_vaddr_pair(g->itlb_vaddr_w_i, iva0, iva1);
@@ -144,8 +144,8 @@ int main(int argc, char **argv) {
     set_satp_pair(g->satp_i, s0, s1);
     set_satp_pair(d->satp_i, s0, s1);
     uint64_t ma_pair = ((s0 >> 44) & 0xfffffull) | (((s1 >> 44) & 0xfffffull) << 20);
-    d->satp_itlb_ma_i = ma_pair;
-    d->satp_dtlb_ma_i = ma_pair;
+    g->satp_itlb_ma_i = d->satp_itlb_ma_i = ma_pair;
+    g->satp_dtlb_ma_i = d->satp_dtlb_ma_i = ma_pair;
     g->itlb_priv_i = d->itlb_priv_i = ipriv;
     g->dtlb_priv_i = d->dtlb_priv_i = dpriv;
     g->mstatus_sum_i = d->mstatus_sum_i = sum;

@@ -86,7 +86,7 @@ run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_
 clean:
 	rm -rf $(WORK)
 
-BASE_REV ?= 5bcc0e2e
+BASE_REV ?= 9f16a353
 BASE_SHA := $(shell git -C $(ROOT) rev-parse --short=12 $(BASE_REV)^{commit} 2>/dev/null || echo $(BASE_REV) | tr '/: ' '___')
 BASE_DIR := $(WORK)/base_$(BASE_SHA)
 BASE_MPU := $(BASE_DIR)/rtl/soc/mp1/mpu/mpu-ultrascale+
@@ -187,7 +187,7 @@ lockstep-uncached: $(WORK)/lockstep_unc_1_$(BASE_SHA) $(WORK)/lockstep_unc_2_$(B
 # Module-level lockstep: sukuna_l2_cache + sukuna_biu_axi4 pair
 $(WORK)/obj_l2biu_gold_$(BASE_SHA)/Vl2biu_gold__ALL.a: $(BASE_DIR)/.extracted tb_l2_biu_wrap.v
 	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
-	  --x-assign 0 --x-initial 0 --prefix Vl2biu_gold -DGOLD_L2_BIU \
+	  --x-assign 0 --x-initial 0 --prefix Vl2biu_gold \
 	  -I$(BASE_MPU)/include -y $(BASE_MPU)/cache -y $(BASE_MPU)/bus \
 	  $$(find $(BASE_LIB) -type d | sed 's/^/-y /') \
 	  --top-module tb_l2_biu_wrap --Mdir $(WORK)/obj_l2biu_gold_$(BASE_SHA) \
