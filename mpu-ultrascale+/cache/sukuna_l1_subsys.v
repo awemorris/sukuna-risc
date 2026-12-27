@@ -254,4 +254,35 @@ module sukuna_l1_subsys #(
     .l2_resp_err_i    (l2_resp_err_i)
   );
 
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  genvar ha;
+  generate
+    for (ha = 0; ha < NUM_HARTS; ha = ha + 1) begin : g_sc_arb_chk
+      wire sc_acc_now = mem_req_valid_i[ha] && mem_req_ready_o[ha] &&
+                        !agu_kill_younger_i[ha] &&
+                        (mem_req_op_i[ha*4 +: 4] == `AMO_SC);
+      reg sc_acc_d1_q;
+      always @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          sc_acc_d1_q <= 1'b0;
+        end else begin
+          sc_acc_d1_q <= sc_acc_now;
+          if (sc_acc_now && !(u_l2_arb.lock_valid_q && (u_l2_arb.lock_hart_q == ha[1:0]))) begin
+            $display("ERROR [l1_subsys hart %0d] AMO_SC accepted without L2 arbiter lock ownership (lock_v=%0b lock_h=%0d req=%b grant=%b)",
+                     ha, u_l2_arb.lock_valid_q, u_l2_arb.lock_hart_q, amo_lock_req, amo_lock_grant);
+            $fatal(1, "l1_subsys AMO_SC accepted without L2 arbiter lock ownership");
+          end
+          if (sc_acc_d1_q && !(u_l2_arb.lock_valid_q && (u_l2_arb.lock_hart_q == ha[1:0]))) begin
+            $display("ERROR [l1_subsys hart %0d] L2 arbiter lock lost on cycle after AMO_SC accept (lock_v=%0b lock_h=%0d req=%b grant=%b)",
+                     ha, u_l2_arb.lock_valid_q, u_l2_arb.lock_hart_q, amo_lock_req, amo_lock_grant);
+            $fatal(1, "l1_subsys L2 arbiter lock lost after AMO_SC accept");
+          end
+        end
+      end
+    end
+  endgenerate
+`endif
+`endif
+
 endmodule
