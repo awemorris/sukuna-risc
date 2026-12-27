@@ -45,12 +45,12 @@ module sukuna_thread_pipe #(
 
   // L1I Cache Interface
   output wire                       l1i_req_valid_o,
-  output wire                       l1i_stall_o,
+  output wire                       l1i_adv_en_o,
   output wire                       l1i_flush_o,
   output wire [PADDR_WIDTH-1:2]     l1i_paddr_w_o,
   input  wire                       l1i_resp_valid_i,
   input  wire [63:0]                l1i_inst_i,
-  input  wire                       l1i_can_pair_i,
+  input  wire [4:0]                 l1i_meta_i,
   input  wire                       l1i_err_i,
   input  wire                       l1i_miss_i,
   input  wire                       l1i_is_miss_i,
@@ -130,7 +130,7 @@ module sukuna_thread_pipe #(
   // --------------------------------------------------------------------------
   // Hazard & Stall Wires
   // --------------------------------------------------------------------------
-  wire stall_l1i, stall_if1, stall_if2, stall_id, stall_ex;
+  wire l1i_adv_en, stall_if1, stall_if2, stall_id, stall_ex;
   wire flush_if1, flush_if2, flush_id, flush_ex;
   wire ex_stall;
   wire id_load_use_stall;
@@ -174,7 +174,7 @@ module sukuna_thread_pipe #(
   wire            sync_flush_if1     = redirect_valid_q;
   wire            flush_if2_combined = flush_if2 || redirect_valid_q;
 
-  assign l1i_stall_o = stall_l1i;
+  assign l1i_adv_en_o = l1i_adv_en;
   assign l1i_flush_o = sync_flush_if1;
 
   // --------------------------------------------------------------------------
@@ -198,6 +198,8 @@ module sukuna_thread_pipe #(
   wire            if2_slot1_is_older;
   wire            if2_can_pair_even;
   wire            if2_s0_is_fma, if2_s1_is_fma;
+  wire            if2_s0_ugpr1, if2_s0_ugpr2, if2_s1_ugpr1, if2_s1_ugpr2;
+  wire            if2_s0_ufpr1, if2_s0_ufpr2, if2_s1_ufpr1, if2_s1_ufpr2;
 
   // ID -> RegFiles
   wire [4:0]      rf_raddr_l0_rs1, rf_raddr_l0_rs2;
@@ -369,7 +371,7 @@ module sukuna_thread_pipe #(
     .if1_acc_fault_i     (if1_acc_fault),
     .l1i_resp_valid_i    (l1i_resp_valid_i),
     .l1i_inst_i          (l1i_inst_i),
-    .l1i_can_pair_i      (l1i_can_pair_i),
+    .l1i_meta_i          (l1i_meta_i),
     .l1i_err_i           (l1i_err_i),
     .l1i_miss_i          (l1i_miss_i),
     .l1i_is_miss_i       (l1i_is_miss_i),
@@ -389,7 +391,15 @@ module sukuna_thread_pipe #(
     .if2_slot1_is_older_o(if2_slot1_is_older),
     .if2_can_pair_even_o (if2_can_pair_even),
     .if2_s0_is_fma_o     (if2_s0_is_fma),
-    .if2_s1_is_fma_o     (if2_s1_is_fma)
+    .if2_s1_is_fma_o     (if2_s1_is_fma),
+    .if2_s0_ugpr1_o      (if2_s0_ugpr1),
+    .if2_s0_ugpr2_o      (if2_s0_ugpr2),
+    .if2_s1_ugpr1_o      (if2_s1_ugpr1),
+    .if2_s1_ugpr2_o      (if2_s1_ugpr2),
+    .if2_s0_ufpr1_o      (if2_s0_ufpr1),
+    .if2_s0_ufpr2_o      (if2_s0_ufpr2),
+    .if2_s1_ufpr1_o      (if2_s1_ufpr1),
+    .if2_s1_ufpr2_o      (if2_s1_ufpr2)
   );
 
   // --------------------------------------------------------------------------
@@ -462,6 +472,14 @@ module sukuna_thread_pipe #(
     .if2_can_pair_even_i  (if2_can_pair_even),
     .if2_s0_is_fma_i      (if2_s0_is_fma),
     .if2_s1_is_fma_i      (if2_s1_is_fma),
+    .if2_s0_ugpr1_i       (if2_s0_ugpr1),
+    .if2_s0_ugpr2_i       (if2_s0_ugpr2),
+    .if2_s1_ugpr1_i       (if2_s1_ugpr1),
+    .if2_s1_ugpr2_i       (if2_s1_ugpr2),
+    .if2_s0_ufpr1_i       (if2_s0_ufpr1),
+    .if2_s0_ufpr2_i       (if2_s0_ufpr2),
+    .if2_s1_ufpr1_i       (if2_s1_ufpr1),
+    .if2_s1_ufpr2_i       (if2_s1_ufpr2),
     .rf_raddr_l0_rs1_o    (rf_raddr_l0_rs1),
     .rf_raddr_l0_rs2_o    (rf_raddr_l0_rs2),
     .rf_raddr_l1_rs1_o    (rf_raddr_l1_rs1),
@@ -881,7 +899,7 @@ module sukuna_thread_pipe #(
     .if2_stall_req_i    (if2_stall_req),
     .branch_mispredict_i(branch_mispredict),
     .trap_flush_i       (trap_flush),
-    .stall_l1i_o        (stall_l1i),
+    .l1i_adv_en_o       (l1i_adv_en),
     .stall_if1_o        (stall_if1),
     .stall_if2_o        (stall_if2),
     .stall_id_o         (stall_id),

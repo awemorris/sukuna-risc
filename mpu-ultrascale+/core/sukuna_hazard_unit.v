@@ -18,8 +18,8 @@ module sukuna_hazard_unit (
   input  wire branch_mispredict_i,
   input  wire trap_flush_i,
 
-  // Stall outputs to pipeline stages (Hold)
-  output wire stall_l1i_o,
+  // Active-HIGH L1I advance enable and Stall outputs to pipeline stages
+  output wire l1i_adv_en_o,
   output wire stall_if1_o,
   output wire stall_if2_o,
   output wire stall_id_o,
@@ -32,9 +32,9 @@ module sukuna_hazard_unit (
   output wire flush_ex_o
 );
 
-  assign stall_l1i_o = ex_stall_i || id_load_use_stall_i || if2_stall_req_i;
-  assign stall_if1_o = stall_l1i_o || l1i_miss_i;
-  assign stall_if2_o = ex_stall_i || id_load_use_stall_i;
+  assign l1i_adv_en_o = !(ex_stall_i || id_load_use_stall_i || if2_stall_req_i);
+  assign stall_if1_o  = ex_stall_i || id_load_use_stall_i || if2_stall_req_i || l1i_miss_i;
+  assign stall_if2_o  = ex_stall_i || id_load_use_stall_i;
   assign stall_id_o  = ex_stall_i;
   assign stall_ex_o  = ex_stall_i;
 

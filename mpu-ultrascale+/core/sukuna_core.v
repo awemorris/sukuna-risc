@@ -79,12 +79,12 @@ module sukuna_core #(
 
   // L1I lines (word-aligned)
   wire [NUM_HARTS-1:0]                 l1i_req_valid;
-  wire [NUM_HARTS-1:0]                 l1i_stall;
+  wire [NUM_HARTS-1:0]                 l1i_adv_en;
   wire [NUM_HARTS-1:0]                 l1i_flush;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1i_paddr_w;
   wire [NUM_HARTS-1:0]                 l1i_resp_valid;
   wire [NUM_HARTS*64-1:0]              l1i_inst;
-  wire [NUM_HARTS-1:0]                 l1i_can_pair;
+  wire [NUM_HARTS*5-1:0]               l1i_meta;
   wire [NUM_HARTS-1:0]                 l1i_err;
   wire [NUM_HARTS-1:0]                 l1i_miss;
   wire [NUM_HARTS-1:0]                 l1i_is_miss;
@@ -320,12 +320,12 @@ module sukuna_core #(
         .itlb_acc_fault_i      (itlb_acc_fault[h]),
 
         .l1i_req_valid_o       (l1i_req_valid[h]),
-        .l1i_stall_o           (l1i_stall[h]),
+        .l1i_adv_en_o          (l1i_adv_en[h]),
         .l1i_flush_o           (l1i_flush[h]),
         .l1i_paddr_w_o         (l1i_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1i_resp_valid_i      (l1i_resp_valid[h]),
         .l1i_inst_i            (l1i_inst[h*64 +: 64]),
-        .l1i_can_pair_i        (l1i_can_pair[h]),
+        .l1i_meta_i            (l1i_meta[h*5 +: 5]),
         .l1i_err_i             (l1i_err[h]),
         .l1i_miss_i            (l1i_miss[h]),
         .l1i_is_miss_i         (l1i_is_miss[h]),
@@ -450,12 +450,12 @@ module sukuna_core #(
     .clk_i                (clk_i),
     .rst_ni               (rst_ni),
     .fetch_req_valid_i    (l1i_req_valid),
-    .fetch_stall_i        (l1i_stall),
+    .fetch_adv_en_i       (l1i_adv_en),
     .fetch_flush_i        (l1i_flush),
     .fetch_paddr_w_i      (l1i_paddr_w),
     .fetch_resp_valid_o   (l1i_resp_valid),
     .fetch_inst_o         (l1i_inst),
-    .fetch_can_pair_o     (l1i_can_pair),
+    .fetch_meta_o         (l1i_meta),
     .fetch_err_o          (l1i_err),
     .fetch_miss_o         (l1i_miss),
     .fetch_is_miss_o      (l1i_is_miss),
