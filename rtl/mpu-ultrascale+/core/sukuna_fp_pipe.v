@@ -30,7 +30,8 @@
 //   r1 - r3    rounding shared by every operation that rounds
 // The other operations run beside it from E and reach the rounder through one
 // input register (FCVT.S.D, integer to FP) or go to the exit on their own
-// (compare, FMIN/FMAX, FCVT.D.S, FP to integer).
+// (moves, sign injection and FCLASS; compare, FMIN/FMAX, FCVT.D.S; FP to
+// integer).
 //
 // Data flip-flops have no reset and no enable; only valid bits are reset.  A
 // control bit that drives more than 32 bits of a stage has copies, each used
@@ -1444,6 +1445,74 @@ module sukuna_fp_pipe #(
   end
 
   // --------------------------------------------------------------------------
+  // FMV, FSGNJ, FCLASS (length 2)
+  // --------------------------------------------------------------------------
+  wire [63:0] op1_a_dp  = e_fpr1_q;
+  wire [63:0] op1_b_dp  = e_fpr2_q;
+  wire [31:0] raw_a_sp  = e_fpr1_q[31:0];
+
+  wire [31:0] box_a_1c   = e_a_sp;
+  wire [31:0] box_b_1c   = e_b_sp;
+  wire [7:0]  exp_a_1c   = box_a_1c[30:23];
+  wire [10:0] exp_a_d    = op1_a_dp[62:52];
+  wire        a_zero_1c  = (box_a_1c[30:0] == 31'd0);
+  wire        a_nan_1c   = (&exp_a_1c) && (|box_a_1c[22:0]);
+  wire        a_snan_1c  = a_nan_1c && !box_a_1c[22];
+  wire        is_inf_1c  = (&exp_a_1c) && (box_a_1c[22:0] == 23'd0);
+  wire        is_qnan_s  = a_nan_1c && box_a_1c[22];
+  wire        is_subn_1c = (exp_a_1c == 8'd0) && (box_a_1c[22:0] != 23'd0);
+  wire        is_norm_s  = (!(&exp_a_1c)) && (exp_a_1c != 8'd0);
+  wire [9:0] fclass_sp = {is_qnan_s, a_snan_1c, !box_a_1c[31] && is_inf_1c, !box_a_1c[31] && is_norm_s,
+                          !box_a_1c[31] && is_subn_1c, !box_a_1c[31] && a_zero_1c, box_a_1c[31] && a_zero_1c,
+                          box_a_1c[31] && is_subn_1c, box_a_1c[31] && is_norm_s, box_a_1c[31] && is_inf_1c};
+
+  wire a_hi_zero   = (op1_a_dp[62:32] == 31'd0);
+  wire a_lo_zero   = (op1_a_dp[31:0]  == 32'd0);
+  wire a_nan_dp    = (&exp_a_d) && ((|op1_a_dp[51:32]) || (!a_lo_zero));
+  wire a_snan_dp   = a_nan_dp && !op1_a_dp[51];
+  wire frac_d_zero = (op1_a_dp[51:32] == 20'd0) && a_lo_zero;
+  wire is_inf_d    = (&exp_a_d) && frac_d_zero;
+  wire is_qnan_d   = a_nan_dp && op1_a_dp[51];
+  wire is_subn_d   = (exp_a_d == 11'd0) && !frac_d_zero;
+  wire is_norm_d   = (!(&exp_a_d)) && (exp_a_d != 11'd0);
+  wire [9:0] fclass_dp = {is_qnan_d, a_snan_dp, !op1_a_dp[63] && is_inf_d, !op1_a_dp[63] && is_norm_d,
+                          !op1_a_dp[63] && is_subn_d, !op1_a_dp[63] && (a_hi_zero && a_lo_zero),
+                          op1_a_dp[63] && (a_hi_zero && a_lo_zero),
+                          op1_a_dp[63] && is_subn_d, op1_a_dp[63] && is_norm_d, op1_a_dp[63] && is_inf_d};
+
+  reg [63:0] res_1cyc;
+  always @(*) begin
+    case (e_op5_q)
+      5'b11100: begin // FMV.X.W/D, FCLASS.S/D
+        if (e_rm_q == 3'b001) begin
+          res_1cyc = e_is_sp_q ? {54'd0, fclass_sp} : {54'd0, fclass_dp};
+        end else if (e_is_sp_q) begin
+          // FMV.X.W transfers raw lower 32 bits sign-extended (no NaN-boxing check per RV64F)
+          res_1cyc = {{32{raw_a_sp[31]}}, raw_a_sp};
+        end else begin
+          res_1cyc = op1_a_dp;
+        end
+      end
+      5'b11110: begin // FMV.W.X, FMV.D.X
+        res_1cyc = e_is_sp_q ? {32'hFFFFFFFF, e_gpr1_q[31:0]} : e_gpr1_q;
+      end
+      default: begin // 5'b00100: FSGNJ, FSGNJN, FSGNJX (uses NaN-boxed .S operands)
+        case (e_rm_q)
+          3'b000:  res_1cyc = e_is_sp_q ? {32'hFFFFFFFF, box_b_1c[31], box_a_1c[30:0]} : {op1_b_dp[63], op1_a_dp[62:0]};
+          3'b001:  res_1cyc = e_is_sp_q ? {32'hFFFFFFFF, ~box_b_1c[31], box_a_1c[30:0]} : {~op1_b_dp[63], op1_a_dp[62:0]};
+          3'b010:  res_1cyc = e_is_sp_q ? {32'hFFFFFFFF, box_a_1c[31] ^ box_b_1c[31], box_a_1c[30:0]} : {op1_a_dp[63] ^ op1_b_dp[63], op1_a_dp[62:0]};
+          default: res_1cyc = e_is_sp_q ? {32'hFFFFFFFF, box_a_1c} : op1_a_dp;
+        endcase
+      end
+    endcase
+  end
+
+  reg [63:0] one_res_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  always @(posedge clk_i) begin
+    one_res_q <= res_1cyc;
+  end
+
+  // --------------------------------------------------------------------------
   // Compare, FMIN/FMAX, FCVT.D.S
   //    Stage 1: Split 32-bit comparisons, SP subnormal CLZ
   //    Stage 2: Combine flags, canonical NaN / -0.0<+0.0 / fflags
@@ -1901,10 +1970,12 @@ module sukuna_fp_pipe #(
   end
 
   assign resp_data_o[31:0]  = ({32{x_src0_q[X_RND]}} & r3_res_q[31:0]) |
+                              ({32{x_src0_q[X_1C]}}  & one_res_q[31:0]) |
                               ({32{x_src0_q[X_CMP]}} & cmp_res_q[31:0]) |
                               ({32{x_src0_q[X_2C]}}  & c2_res_q[31:0]) |
                               ({32{x_src0_q[X_F2I]}} & f2i_res_q[31:0]);
   assign resp_data_o[63:32] = ({32{x_src1_q[X_RND]}} & r3_res_q[63:32]) |
+                              ({32{x_src1_q[X_1C]}}  & one_res_q[63:32]) |
                               ({32{x_src1_q[X_CMP]}} & cmp_res_q[63:32]) |
                               ({32{x_src1_q[X_2C]}}  & c2_res_q[63:32]) |
                               ({32{x_src1_q[X_F2I]}} & f2i_res_q[63:32]);
