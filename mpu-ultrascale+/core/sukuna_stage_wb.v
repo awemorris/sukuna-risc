@@ -188,6 +188,11 @@ module sukuna_stage_wb #(
                  l0_can_commit, eq_l0_commit_ref, l1_can_commit, eq_l1_commit_ref);
         $fatal(1, "stage_wb commit equivalence monitor failed");
       end
+      if (l0_hold_i && !ma_busy_i) begin
+        eq_wb_mismatches_q <= eq_wb_mismatches_q + 64'd1;
+        $display("ERROR [stage_wb] invariant violated: l0_hold_i=1 with ma_busy_i=0");
+        $fatal(1, "stage_wb l0_hold_i without ma_busy_i failed");
+      end
     end
   end
   final begin
