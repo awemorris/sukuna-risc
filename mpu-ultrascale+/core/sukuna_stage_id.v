@@ -34,13 +34,18 @@ module sukuna_stage_id #(
   input  wire             if2_s1_miss_i,
   input  wire             if2_slot1_is_older_i,
   input  wire             if2_can_pair_even_i,
+  input  wire             if2_s0_is_fma_i,
+  input  wire             if2_s1_is_fma_i,
 
-  // Zero-Mux Unconditioned RegFile Read Addresses (straight from IF2 FFs)
+  // GPR and FPR Read Addresses
   output wire [4:0]       rf_raddr_l0_rs1_o,
   output wire [4:0]       rf_raddr_l0_rs2_o,
-  output wire [4:0]       fpr_raddr_l0_rs3_o,
   output wire [4:0]       rf_raddr_l1_rs1_o,
   output wire [4:0]       rf_raddr_l1_rs2_o,
+  output wire [4:0]       fpr_raddr_s0_rs1_o,
+  output wire [4:0]       fpr_raddr_s0_rs2_o,
+  output wire [4:0]       fpr_raddr_s1_rs1_o,
+  output wire [4:0]       fpr_raddr_s1_rs2_o,
 
   // RegFile Read Data Inputs (asynchronous LUTRAM)
   input  wire [XLEN-1:0]  rf_rdata_l0_rs1_i,
@@ -48,10 +53,11 @@ module sukuna_stage_id #(
   input  wire [XLEN-1:0]  rf_rdata_l1_rs1_i,
   input  wire [XLEN-1:0]  rf_rdata_l1_rs2_i,
 
-  // Floating-Point Register File Read Data & WB Forwarding
-  input  wire [XLEN-1:0]  fpr_rdata_l0_rs1_i,
-  input  wire [XLEN-1:0]  fpr_rdata_l0_rs2_i,
-  input  wire [XLEN-1:0]  fpr_rdata_l0_rs3_i,
+  // Floating-Point Register File Read Data (2R per slot) & WB Forwarding
+  input  wire [XLEN-1:0]  fpr_rdata_s0_rs1_i,
+  input  wire [XLEN-1:0]  fpr_rdata_s0_rs2_i,
+  input  wire [XLEN-1:0]  fpr_rdata_s1_rs1_i,
+  input  wire [XLEN-1:0]  fpr_rdata_s1_rs2_i,
   input  wire             fwd_ex_fpr_val_i,
   input  wire [4:0]       fwd_ex_fpr_rd_i,
   input  wire [XLEN-1:0]  fwd_ex_fpr_data_i,
@@ -164,12 +170,17 @@ module sukuna_stage_id #(
   output reg  [1:0]       ex_fwd_sel_fpr_rs3_o
 );
 
-  // Zero-Mux Unconditioned GPR Read Addresses (straight from IF2 FFs)
+  // GPR Read Addresses (straight from IF2 FFs)
   assign rf_raddr_l0_rs1_o  = if2_inst0_i[19:15];
   assign rf_raddr_l0_rs2_o  = if2_inst0_i[24:20];
   assign rf_raddr_l1_rs1_o  = if2_inst1_i[19:15];
   assign rf_raddr_l1_rs2_o  = if2_inst1_i[24:20];
-  assign fpr_raddr_l0_rs3_o = if2_slot1_is_older_i ? if2_inst1_i[31:27] : if2_inst0_i[31:27];
+
+  // FPR Read Addresses (2R per slot; FMA reads rs3 on opposite slot's rs1 port)
+  assign fpr_raddr_s0_rs1_o = (if2_slot1_is_older_i && if2_s1_is_fma_i) ? if2_inst1_i[31:27] : if2_inst0_i[19:15];
+  assign fpr_raddr_s0_rs2_o = if2_inst0_i[24:20];
+  assign fpr_raddr_s1_rs1_o = (!if2_slot1_is_older_i && if2_s0_is_fma_i) ? if2_inst0_i[31:27] : if2_inst1_i[19:15];
+  assign fpr_raddr_s1_rs2_o = if2_inst1_i[24:20];
 
   wire eff_s0_valid = if2_valid0_i && !if2_s0_miss_i;
   wire eff_s1_valid = if2_valid1_i && !if2_s1_miss_i;
@@ -366,10 +377,13 @@ module sukuna_stage_id #(
     l1_rs2_wb_l0                    ? fwd_wb_l0_data_i :
                                       rf_rdata_l1_rs2_i;
 
-  // FPR Forwarding & Load-Use Stall (active FP lane is older slot; Stage (iv) moves to 2R per slot)
+  // FPR Forwarding & Load-Use Stall (2R per slot; FMA rs3 comes from opposite slot's rs1 port)
   wire [4:0] fpr_rs1_idx = if2_slot1_is_older_i ? if2_inst1_i[19:15] : if2_inst0_i[19:15];
   wire [4:0] fpr_rs2_idx = if2_slot1_is_older_i ? if2_inst1_i[24:20] : if2_inst0_i[24:20];
   wire [4:0] fpr_rs3_idx = if2_slot1_is_older_i ? if2_inst1_i[31:27] : if2_inst0_i[31:27];
+  wire [XLEN-1:0] fpr_raw_rs1 = if2_slot1_is_older_i ? fpr_rdata_s1_rs1_i : fpr_rdata_s0_rs1_i;
+  wire [XLEN-1:0] fpr_raw_rs2 = if2_slot1_is_older_i ? fpr_rdata_s1_rs2_i : fpr_rdata_s0_rs2_i;
+  wire [XLEN-1:0] fpr_raw_rs3 = if2_slot1_is_older_i ? fpr_rdata_s0_rs1_i : fpr_rdata_s1_rs1_i;
   wire       uses_fpr1   = if2_slot1_is_older_i ? d1_ufpr1 : d0_ufpr1;
   wire       uses_fpr2   = if2_slot1_is_older_i ? d1_ufpr2 : d0_ufpr2;
   wire       uses_fpr3   = if2_slot1_is_older_i ? d1_ufpr3 : d0_ufpr3;
@@ -421,9 +435,9 @@ module sukuna_stage_id #(
                       d0_is_int, d1_is_int, d0_dual_alu, d0_ld_int, d1_dual_ma, d1_ld_int, d1_st_int,
                       d1_writes_gpr, d1_uses_rs2, d1_use_imm, d1_use_pc, 1'b0};
 
-  wire [XLEN-1:0] l0_fpr_src1_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs1_idx)) ? fwd_ex_fpr_data_i : fpr_rdata_l0_rs1_i;
-  wire [XLEN-1:0] l0_fpr_src2_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs2_idx)) ? fwd_ex_fpr_data_i : fpr_rdata_l0_rs2_i;
-  wire [XLEN-1:0] l0_fpr_src3_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs3_idx)) ? fwd_ex_fpr_data_i : fpr_rdata_l0_rs3_i;
+  wire [XLEN-1:0] l0_fpr_src1_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs1_idx)) ? fwd_ex_fpr_data_i : fpr_raw_rs1;
+  wire [XLEN-1:0] l0_fpr_src2_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs2_idx)) ? fwd_ex_fpr_data_i : fpr_raw_rs2;
+  wire [XLEN-1:0] l0_fpr_src3_mux = (fwd_ex_fpr_val_i && (fwd_ex_fpr_rd_i == fpr_rs3_idx)) ? fwd_ex_fpr_data_i : fpr_raw_rs3;
 
   wire next_int_en_l0 = issue_s0 && d0_int_en;
   wire next_int_en_l1 = issue_s1 && d1_int_en;

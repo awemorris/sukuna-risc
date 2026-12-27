@@ -197,13 +197,17 @@ module sukuna_thread_pipe #(
   wire            if2_s0_miss, if2_s1_miss;
   wire            if2_slot1_is_older;
   wire            if2_can_pair_even;
+  wire            if2_s0_is_fma, if2_s1_is_fma;
 
   // ID -> RegFiles
-  wire [4:0]      rf_raddr_l0_rs1, rf_raddr_l0_rs2, fpr_raddr_l0_rs3;
+  wire [4:0]      rf_raddr_l0_rs1, rf_raddr_l0_rs2;
   wire [4:0]      rf_raddr_l1_rs1, rf_raddr_l1_rs2;
+  wire [4:0]      fpr_raddr_s0_rs1, fpr_raddr_s0_rs2;
+  wire [4:0]      fpr_raddr_s1_rs1, fpr_raddr_s1_rs2;
   wire [XLEN-1:0] rf_rdata_l0_rs1, rf_rdata_l0_rs2;
   wire [XLEN-1:0] rf_rdata_l1_rs1, rf_rdata_l1_rs2;
-  wire [XLEN-1:0] fpr_rdata_rs1, fpr_rdata_rs2, fpr_rdata_rs3;
+  wire [XLEN-1:0] fpr_rdata_s0_rs1, fpr_rdata_s0_rs2;
+  wire [XLEN-1:0] fpr_rdata_s1_rs1, fpr_rdata_s1_rs2;
 
   // ID -> EX
   wire            ex_l0_valid, ex_l1_valid;
@@ -382,7 +386,9 @@ module sukuna_thread_pipe #(
     .if2_acc_fault1_o    (if2_acc_fault1),
     .if2_s1_miss_o       (if2_s1_miss),
     .if2_slot1_is_older_o(if2_slot1_is_older),
-    .if2_can_pair_even_o (if2_can_pair_even)
+    .if2_can_pair_even_o (if2_can_pair_even),
+    .if2_s0_is_fma_o     (if2_s0_is_fma),
+    .if2_s1_is_fma_o     (if2_s1_is_fma)
   );
 
   // --------------------------------------------------------------------------
@@ -412,17 +418,19 @@ module sukuna_thread_pipe #(
   sukuna_fregfile #(
     .XLEN(XLEN)
   ) u_fregfile (
-    .clk_i      (clk_i),
-    .rst_ni     (rst_ni),
-    .raddr_rs1_i(if2_slot1_is_older ? rf_raddr_l1_rs1 : rf_raddr_l0_rs1),
-    .rdata_rs1_o(fpr_rdata_rs1),
-    .raddr_rs2_i(if2_slot1_is_older ? rf_raddr_l1_rs2 : rf_raddr_l0_rs2),
-    .rdata_rs2_o(fpr_rdata_rs2),
-    .raddr_rs3_i(fpr_raddr_l0_rs3),
-    .rdata_rs3_o(fpr_rdata_rs3),
-    .wen_i      (wb_fpr_wen),
-    .waddr_i    (wb_fpr_waddr),
-    .wdata_i    (wb_fpr_wdata)
+    .clk_i         (clk_i),
+    .rst_ni        (rst_ni),
+    .raddr_s0_rs1_i(fpr_raddr_s0_rs1),
+    .rdata_s0_rs1_o(fpr_rdata_s0_rs1),
+    .raddr_s0_rs2_i(fpr_raddr_s0_rs2),
+    .rdata_s0_rs2_o(fpr_rdata_s0_rs2),
+    .raddr_s1_rs1_i(fpr_raddr_s1_rs1),
+    .rdata_s1_rs1_o(fpr_rdata_s1_rs1),
+    .raddr_s1_rs2_i(fpr_raddr_s1_rs2),
+    .rdata_s1_rs2_o(fpr_rdata_s1_rs2),
+    .wen_i         (wb_fpr_wen),
+    .waddr_i       (wb_fpr_waddr),
+    .wdata_i       (wb_fpr_wdata)
   );
 
   // --------------------------------------------------------------------------
@@ -451,18 +459,24 @@ module sukuna_thread_pipe #(
     .if2_s1_miss_i        (if2_s1_miss),
     .if2_slot1_is_older_i (if2_slot1_is_older),
     .if2_can_pair_even_i  (if2_can_pair_even),
+    .if2_s0_is_fma_i      (if2_s0_is_fma),
+    .if2_s1_is_fma_i      (if2_s1_is_fma),
     .rf_raddr_l0_rs1_o    (rf_raddr_l0_rs1),
     .rf_raddr_l0_rs2_o    (rf_raddr_l0_rs2),
-    .fpr_raddr_l0_rs3_o   (fpr_raddr_l0_rs3),
     .rf_raddr_l1_rs1_o    (rf_raddr_l1_rs1),
     .rf_raddr_l1_rs2_o    (rf_raddr_l1_rs2),
+    .fpr_raddr_s0_rs1_o   (fpr_raddr_s0_rs1),
+    .fpr_raddr_s0_rs2_o   (fpr_raddr_s0_rs2),
+    .fpr_raddr_s1_rs1_o   (fpr_raddr_s1_rs1),
+    .fpr_raddr_s1_rs2_o   (fpr_raddr_s1_rs2),
     .rf_rdata_l0_rs1_i    (rf_rdata_l0_rs1),
     .rf_rdata_l0_rs2_i    (rf_rdata_l0_rs2),
     .rf_rdata_l1_rs1_i    (rf_rdata_l1_rs1),
     .rf_rdata_l1_rs2_i    (rf_rdata_l1_rs2),
-    .fpr_rdata_l0_rs1_i   (fpr_rdata_rs1),
-    .fpr_rdata_l0_rs2_i   (fpr_rdata_rs2),
-    .fpr_rdata_l0_rs3_i   (fpr_rdata_rs3),
+    .fpr_rdata_s0_rs1_i   (fpr_rdata_s0_rs1),
+    .fpr_rdata_s0_rs2_i   (fpr_rdata_s0_rs2),
+    .fpr_rdata_s1_rs1_i   (fpr_rdata_s1_rs1),
+    .fpr_rdata_s1_rs2_i   (fpr_rdata_s1_rs2),
     .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && !ex_wb_l0_hold && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
     .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd),
     .fwd_ex_fpr_data_i    (ex_wb_l1_writes_fpr ? ex_wb_l1_data : ex_wb_l0_data),

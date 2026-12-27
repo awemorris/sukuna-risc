@@ -55,7 +55,9 @@ module sukuna_stage_if2 #(
   output wire             if2_s1_miss_o,
 
   output wire             if2_slot1_is_older_o,
-  output wire             if2_can_pair_even_o
+  output wire             if2_can_pair_even_o,
+  output wire             if2_s0_is_fma_o,
+  output wire             if2_s1_is_fma_o
 );
 
   // Main stage registers R (direct from L1I S, zero hold MUXes)
@@ -74,6 +76,8 @@ module sukuna_stage_if2 #(
   reg              reg_s1_miss_q;
 
   reg              reg_can_pair_even_q;
+  reg              reg_s0_is_fma_q;
+  reg              reg_s1_is_fma_q;
   reg              slot1_is_older_q;
   reg              s_taken_lo_q;
 
@@ -110,6 +114,11 @@ module sukuna_stage_if2 #(
 
   assign if2_slot1_is_older_o = slot1_is_older_q;
   assign if2_can_pair_even_o  = eff_can_pair_even;
+  assign if2_s0_is_fma_o      = reg_s0_is_fma_q;
+  assign if2_s1_is_fma_o      = reg_s1_is_fma_q;
+
+  wire in_s0_is_fma = (l1i_inst_i[6:4] == 3'b100) && (l1i_inst_i[1:0] == 2'b11);
+  wire in_s1_is_fma = (l1i_inst_i[38:36] == 3'b100) && (l1i_inst_i[33:32] == 2'b11);
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -126,6 +135,8 @@ module sukuna_stage_if2 #(
       reg_acc_fault1_q    <= 1'b0;
       reg_s1_miss_q       <= 1'b0;
       reg_can_pair_even_q <= 1'b0;
+      reg_s0_is_fma_q     <= 1'b0;
+      reg_s1_is_fma_q     <= 1'b0;
       slot1_is_older_q    <= 1'b0;
       s_taken_lo_q        <= 1'b0;
     end else if (flush_i) begin
@@ -138,10 +149,12 @@ module sukuna_stage_if2 #(
       reg_acc_fault1_q    <= 1'b0;
       reg_s1_miss_q       <= 1'b0;
       reg_can_pair_even_q <= 1'b0;
+      reg_s0_is_fma_q     <= 1'b0;
+      reg_s1_is_fma_q     <= 1'b0;
       slot1_is_older_q    <= 1'b0;
       s_taken_lo_q        <= 1'b0;
     end else if (!stall_i) begin
-      // Direct zero-MUX slot loads: s0 <- S[31:0], s1 <- S[63:32] always!
+      // Direct slot loads: s0 <- S[31:0], s1 <- S[63:32]
       if (wen_s0) begin
         reg_inst0_q      <= l1i_inst_i[31:0];
         reg_pc0_q        <= if1_pc_i;
@@ -149,12 +162,14 @@ module sukuna_stage_if2 #(
         reg_acc_fault0_q <= in_acc_fault;
         reg_valid0_q     <= resp_available && !if1_odd_i;
         reg_s0_miss_q    <= resp_available && l1i_is_miss_i;
+        reg_s0_is_fma_q  <= in_s0_is_fma;
       end else if (id_can_pair_inv_i) begin
         // Cyc 2 (B+C paired): invalidate s0 -> Cyc 3a [-, D]
         reg_valid0_q     <= 1'b0;
         reg_fault0_q     <= 1'b0;
         reg_acc_fault0_q <= 1'b0;
         reg_s0_miss_q    <= 1'b0;
+        reg_s0_is_fma_q  <= 1'b0;
       end
 
       if (wen_s1) begin
@@ -164,6 +179,7 @@ module sukuna_stage_if2 #(
         reg_acc_fault1_q <= in_acc_fault;
         reg_valid1_q     <= resp_available;
         reg_s1_miss_q    <= resp_available && l1i_is_miss_i;
+        reg_s1_is_fma_q  <= in_s1_is_fma;
       end
 
       reg_can_pair_even_q <= hold_s_cyc1 ? 1'b0 : l1i_can_pair_i;
