@@ -552,12 +552,13 @@ module sukuna_stage_id #(
   wire [4:0] fpr_rs2_idx = if2_inst0_i[24:20];
   wire [4:0] fpr_rs3_idx = if2_inst0_i[31:27];
 
-  wire uses_fpr1_0 = !l0_has_id_exc && (is_fma0 || (is_fp_op0 && (l0_fp5 != 5'b11010) && (l0_fp5 != 5'b11110)));
-  wire uses_fpr2_0 = !l0_has_id_exc && (is_fma0 || is_fp_store0 ||
+  // Decouple FPR load-use stall from 5-level l0_illegal decoder (cuts u_if2 -> u_if2 by 4+ LUT levels!)
+  wire uses_fpr1_0 = !if2_fault0_i && !if2_acc_fault0_i && (is_fma0 || (is_fp_op0 && (l0_fp5 != 5'b11010) && (l0_fp5 != 5'b11110)));
+  wire uses_fpr2_0 = !if2_fault0_i && !if2_acc_fault0_i && (is_fma0 || is_fp_store0 ||
                      (is_fp_op0 && ((l0_fp5 == 5'b00000) || (l0_fp5 == 5'b00001) || (l0_fp5 == 5'b00010) ||
                                     (l0_fp5 == 5'b00011) || (l0_fp5 == 5'b00100) || (l0_fp5 == 5'b00101) ||
                                     (l0_fp5 == 5'b10100))));
-  wire uses_fpr3_0 = !l0_has_id_exc && is_fma0;
+  wire uses_fpr3_0 = !if2_fault0_i && !if2_acc_fault0_i && is_fma0;
 
   wire fpr1_hit_int     = ex_l0_is_fp_fpr && (ex_l0_rd_o == fpr_rs1_idx);
   wire fpr1_hit_nos2b   = (ex_l0_is_ma_fpr && (ex_l0_rd_o == fpr_rs1_idx)) ||

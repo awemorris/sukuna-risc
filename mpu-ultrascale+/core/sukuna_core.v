@@ -176,6 +176,8 @@ module sukuna_core #(
   reg [XLEN-1:0] sfpu_fpr2_q;
   reg [XLEN-1:0] sfpu_fpr3_q;
   reg [XLEN-1:0] sfpu_gpr1_q;
+  reg            sfpu_a_sp_boxed_q;
+  reg            sfpu_b_sp_boxed_q;
 
   wire sfpu_unit_busy;
   wire sfpu_out_valid;
@@ -218,10 +220,12 @@ module sukuna_core #(
       sfpu_funct7_q <= 7'd0;
       sfpu_funct3_q <= 3'd0;
       sfpu_rs2_q    <= 5'd0;
-      sfpu_fpr1_q   <= {XLEN{1'b0}};
-      sfpu_fpr2_q   <= {XLEN{1'b0}};
-      sfpu_fpr3_q   <= {XLEN{1'b0}};
-      sfpu_gpr1_q   <= {XLEN{1'b0}};
+      sfpu_fpr1_q       <= {XLEN{1'b0}};
+      sfpu_fpr2_q       <= {XLEN{1'b0}};
+      sfpu_fpr3_q       <= {XLEN{1'b0}};
+      sfpu_gpr1_q       <= {XLEN{1'b0}};
+      sfpu_a_sp_boxed_q <= 1'b0;
+      sfpu_b_sp_boxed_q <= 1'b0;
     end else begin
       sfpu_valid_q <= 1'b0;
       if (arb_fire) begin
@@ -233,10 +237,12 @@ module sukuna_core #(
         sfpu_funct7_q <= fp_req_funct7[arb_win_h*7 +: 7];
         sfpu_funct3_q <= fp_req_funct3[arb_win_h*3 +: 3];
         sfpu_rs2_q    <= fp_req_rs2[arb_win_h*5 +: 5];
-        sfpu_fpr1_q   <= fp_req_fpr1[arb_win_h*XLEN +: XLEN];
-        sfpu_fpr2_q   <= fp_req_fpr2[arb_win_h*XLEN +: XLEN];
-        sfpu_fpr3_q   <= fp_req_fpr3[arb_win_h*XLEN +: XLEN];
-        sfpu_gpr1_q   <= fp_req_gpr1[arb_win_h*XLEN +: XLEN];
+        sfpu_fpr1_q       <= fp_req_fpr1[arb_win_h*XLEN +: XLEN];
+        sfpu_fpr2_q       <= fp_req_fpr2[arb_win_h*XLEN +: XLEN];
+        sfpu_fpr3_q       <= fp_req_fpr3[arb_win_h*XLEN +: XLEN];
+        sfpu_gpr1_q       <= fp_req_gpr1[arb_win_h*XLEN +: XLEN];
+        sfpu_a_sp_boxed_q <= (&fp_req_fpr1[arb_win_h*XLEN + 32 +: 32]);
+        sfpu_b_sp_boxed_q <= (&fp_req_fpr2[arb_win_h*XLEN + 32 +: 32]);
       end else if (sfpu_busy_q && sfpu_out_valid) begin
         sfpu_busy_q <= 1'b0;
       end
@@ -256,10 +262,12 @@ module sukuna_core #(
     .funct3_i    (sfpu_funct3_q),
     .rs2_field_i (sfpu_rs2_q),
     .rd_i        (sfpu_rd_q),
-    .fpr_src1_i  (sfpu_fpr1_q),
-    .fpr_src2_i  (sfpu_fpr2_q),
-    .fpr_src3_i  (sfpu_fpr3_q),
-    .gpr_src1_i  (sfpu_gpr1_q),
+    .fpr_src1_i   (sfpu_fpr1_q),
+    .fpr_src2_i   (sfpu_fpr2_q),
+    .fpr_src3_i   (sfpu_fpr3_q),
+    .gpr_src1_i   (sfpu_gpr1_q),
+    .a_sp_boxed_i (sfpu_a_sp_boxed_q),
+    .b_sp_boxed_i (sfpu_b_sp_boxed_q),
     .busy_o      (sfpu_unit_busy),
     .valid_o     (sfpu_out_valid),
     .rd_o        (sfpu_out_rd),

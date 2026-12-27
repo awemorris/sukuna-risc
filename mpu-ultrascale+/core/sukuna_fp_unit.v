@@ -38,6 +38,8 @@ module sukuna_fp_unit #(
   input  wire [XLEN-1:0] fpr_src2_i,
   input  wire [XLEN-1:0] fpr_src3_i,
   input  wire [XLEN-1:0] gpr_src1_i,
+  input  wire            a_sp_boxed_i,
+  input  wire            b_sp_boxed_i,
 
   output wire            busy_o,
   output reg             valid_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -249,10 +251,10 @@ module sukuna_fp_unit #(
 
   // ==========================================================================
   // 1. 1-Cycle Operations: FMV, FSGNJ, FCLASS
-  //    Dedicated low-fanout NaN-box checks decouple 1-cycle path from FMA tree
+  //    Pre-registered NaN-box flags from arbiter cut 4 LUT6 levels off 1-cycle path!
   // ==========================================================================
-  (* keep = "true" *) wire a_sp_boxed_1c = (&fpr_src1_i[63:32]);
-  (* keep = "true" *) wire b_sp_boxed_1c = (&fpr_src2_i[63:32]);
+  wire a_sp_boxed_1c = a_sp_boxed_i;
+  wire b_sp_boxed_1c = b_sp_boxed_i;
   wire [31:0] box_a_1c   = a_sp_boxed_1c ? fpr_src1_i[31:0] : 32'h7FC0_0000;
   wire [31:0] box_b_1c   = b_sp_boxed_1c ? fpr_src2_i[31:0] : 32'h7FC0_0000;
   wire [7:0]  exp_a_1c   = box_a_1c[30:23];

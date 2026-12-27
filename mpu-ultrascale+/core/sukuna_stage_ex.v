@@ -651,7 +651,7 @@ module sukuna_stage_ex #(
   assign branch_target_o     = br_target_raw;
 
   // Separate br_misal_q FF decoupled from priv_has_exc / is_csr_op / is_priv_op for 400 MHz closure!
-  wire br_misal_go   = !flush_i && !ex_freeze && br_misal_pre;
+  wire br_misal_go   = !flush_i && !ex_freeze && !interrupt_pending_i && br_misal_pre;
   wire br_misal_d_1  = br_misal_go && br_take_if_ltu1;
   wire br_misal_d_0  = br_misal_go && br_take_if_ltu0;
 
@@ -669,7 +669,7 @@ module sukuna_stage_ex #(
 
   // Preempt eligible EX instructions when async IRQ is pending (drain in-flight MA & WB CSR/sys first!)
   // Moves IRQ acceptance to l0_force_irq_q so WB irq_taken is 1 FF (breaks ma_busy -> u_wb -> trap_flush!)
-  wire ex_irq_elig        = l0_valid_i && !priv_has_exc && !is_priv_op && !is_csr_op && !br_misal_pre && !is_fp_op;
+  wire ex_irq_elig        = l0_valid_i && !priv_has_exc && !is_priv_op && !is_csr_op && !is_fp_op;
   wire wb_sys_in_flight   = sys_csr_wen_q || sys_mret_q || sys_sret_q || sys_wfi_q ||
                             sys_sfence_q || sys_fence_i_q || sys_exc_q || br_misal_q || l0_force_irq_q;
   wire ex_irq_wait        = ma_busy || ma_out_valid || wb_l0_pending_q || wb_sys_in_flight;
