@@ -170,7 +170,7 @@ int main(int argc, char **argv) {
     uint64_t unc_addr, unc_wdata;
     uint8_t unc_wstrb;
     bool sb_push, sb_full;
-    uint8_t sb_cnt, req_be;
+    uint8_t sb_cnt, req_be, agu_inflight;
     uint64_t req_pa_w, req_wd;
 
     if (h == 0) {
@@ -211,6 +211,18 @@ int main(int argc, char **argv) {
       s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
+      {
+        uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
+        uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
+        agu_inflight = (ex->u_agu_eu__DOT__s0_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2a_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2b_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2a_exc_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__buf_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__cbo_active_q ? 1 : 0) +
+                       sc_amo;
+      }
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;
       unc_rdy   = ex->u_agu_eu__DOT__uncached_req_ready_i;
       unc_wr    = ex->u_agu_eu__DOT__uncached_req_write_o;
@@ -262,6 +274,18 @@ int main(int argc, char **argv) {
       s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
+      {
+        uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
+        uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
+        agu_inflight = (ex->u_agu_eu__DOT__s0_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2a_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2b_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2a_exc_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__buf_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__cbo_active_q ? 1 : 0) +
+                       sc_amo;
+      }
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;
       unc_rdy   = ex->u_agu_eu__DOT__uncached_req_ready_i;
       unc_wr    = ex->u_agu_eu__DOT__uncached_req_write_o;
@@ -307,6 +331,22 @@ int main(int argc, char **argv) {
       if (!(l0_c && old_l1 && rf_w0 && (rd0 == l1_rd))) {
         std::fprintf(stderr, "ASSERT FAIL [A7 suppressed lane-1 write] h=%d cyc=%llu l1_rd=%u l0_c=%d old_l1=%d rf_w0=%d rd0=%u\n",
                      h, (unsigned long long)cycles, l1_rd, l0_c, old_l1, rf_w0, rd0);
+        assert_fails++;
+      }
+    }
+
+    /* A5: Per-cycle exact MA conservation */
+    {
+      int64_t diff = static_cast<int64_t>(obs[h].ma_accepted) -
+                     static_cast<int64_t>(obs[h].ma_resp) -
+                     static_cast<int64_t>(obs[h].ma_killed);
+      if (diff != static_cast<int64_t>(agu_inflight)) {
+        std::fprintf(stderr, "ASSERT FAIL [A5 MA conservation] h=%d cyc=%llu accepted=%llu resp=%llu killed=%llu diff=%lld inflight=%u\n",
+                     h, (unsigned long long)cycles,
+                     (unsigned long long)obs[h].ma_accepted,
+                     (unsigned long long)obs[h].ma_resp,
+                     (unsigned long long)obs[h].ma_killed,
+                     (long long)diff, (unsigned)agu_inflight);
         assert_fails++;
       }
     }
@@ -503,6 +543,23 @@ int main(int argc, char **argv) {
     cycles++;
   }
 
+  uint8_t exit_inflight[2];
+  for (int h = 0; h < 2; h++) {
+    auto *ex = (h == 0)
+      ? u->rootp->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex
+      : u->rootp->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_stage_ex;
+    uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
+    uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
+    exit_inflight[h] = (ex->u_agu_eu__DOT__s0_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2a_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2b_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2a_exc_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__buf_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__cbo_active_q ? 1 : 0) +
+                       sc_amo;
+  }
+
   u->final();
   delete u;
 
@@ -531,16 +588,17 @@ int main(int argc, char **argv) {
     }
     return static_cast<int>(exit_code);
   }
-  /* A5: MA conservation (accepted == resp + killed; allow <=2 still in flight at exit) */
+  /* A5: Exit exact MA conservation */
   for (int h = 0; h < 2; h++) {
     int64_t diff = static_cast<int64_t>(obs[h].ma_accepted) -
                    static_cast<int64_t>(obs[h].ma_resp) -
                    static_cast<int64_t>(obs[h].ma_killed);
-    if (diff < 0 || diff > 2) {
-      std::fprintf(stderr, "ASSERT FAIL [A5 MA conservation] h=%d accepted=%llu resp=%llu killed=%llu\n",
+    if (diff != static_cast<int64_t>(exit_inflight[h])) {
+      std::fprintf(stderr, "ASSERT FAIL [A5 MA conservation exit] h=%d accepted=%llu resp=%llu killed=%llu diff=%lld inflight=%u\n",
                    h, (unsigned long long)obs[h].ma_accepted,
                    (unsigned long long)obs[h].ma_resp,
-                   (unsigned long long)obs[h].ma_killed);
+                   (unsigned long long)obs[h].ma_killed,
+                   (long long)diff, (unsigned)exit_inflight[h]);
       assert_fails++;
     }
   }
