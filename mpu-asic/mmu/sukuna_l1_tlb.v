@@ -1,7 +1,7 @@
 // ============================================================================
 // Micro L1-TLB (8 Entries, Fully Associative CAM) (Verilog 2005)
 // Complies with design-rule.md
-// 1-cycle latency virtual-to-physical address translation per thread
+// 1-cycle latency virtual-to-physical address translation per hart
 // Word-aligned interface (bits [1:0] omitted)
 // Supports Bare Mode and RISC-V Sv39 Paging with 4KB, 2MB, and 1GB pages
 // ============================================================================

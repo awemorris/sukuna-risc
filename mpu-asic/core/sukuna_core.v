@@ -1,7 +1,7 @@
 // ============================================================================
 // Sukuna Core Top-Level (Verilog 2005)
 // Instantiates:
-//   - 3x Thread Pipelines (Hart 0 Kernel, Hart 1 Foreground, Hart 2 Background)
+//   - 3x Core Pipelines, one hart each (Hart 0 Kernel, Hart 1 Foreground, Hart 2 Background)
 //   - Shared Execution Units (FP-EU1, FMA-EU1, CFP-EU1, SIMD-EU1)
 //   - MMU Subsystem (3x L1-ITLB, 3x L1-DTLB, Shared L2-TLB, Shared PTW)
 //   - L1 Cache Subsystem (3x L1I, 3x L1D, Coherence Unit, L2 Arbiter)
@@ -130,7 +130,7 @@ module sukuna_core #(
     end
   end
 
-  // Instantiating 3 Thread Pipelines (SMT)
+  // Instantiating 3 Core Pipelines (one hart each)
   genvar h;
   generate
     for (h = 0; h < NUM_HARTS; h = h + 1) begin : gen_threads

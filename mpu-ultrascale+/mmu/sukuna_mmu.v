@@ -1,7 +1,7 @@
 // ============================================================================
 // MMU Subsystem Top-Level (Verilog 2005)
 // Parameterized for NUM_HARTS >= 1 (1, 2, 3, ...)
-// Contains per-thread micro L1-ITLBs, L1-DTLBs, Shared L2-TLB, and Hardware PTW
+// Contains per-hart micro L1-ITLBs, L1-DTLBs, Shared L2-TLB, and Hardware PTW
 // ============================================================================
 
 `include "sukuna_defines.vh"

@@ -1,7 +1,7 @@
 // ============================================================================
 // MMU Subsystem Top-Level (Verilog 2005)
 // Complies with design-rule.md
-// Contains per-thread micro L1-ITLBs, L1-DTLBs, Shared L2-TLB, and Hardware PTW
+// Contains per-hart micro L1-ITLBs, L1-DTLBs, Shared L2-TLB, and Hardware PTW
 // Provides round-robin refill arbitration between 6x L1-TLBs and shared L2-TLB
 // ============================================================================
 

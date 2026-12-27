@@ -1,5 +1,5 @@
 // ============================================================================
-// Single Thread Pipeline (Hart) Wrapper (Verilog 2005)
+// Single-Hart Core Pipeline Wrapper (Verilog 2005)
 // Complies with design-rule.md
 // ============================================================================
 // Stages:

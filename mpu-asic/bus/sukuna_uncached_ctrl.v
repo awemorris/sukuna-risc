@@ -23,7 +23,7 @@ module sukuna_uncached_ctrl #(
   input  wire                               clk_i,
   input  wire                               rst_ni,
 
-  // Core Request Interfaces from Threads (MA1 stage)
+  // Core Request Interfaces from Harts (MA1 stage)
   input  wire [NUM_HARTS-1:0]               core_req_valid_i,
   input  wire [NUM_HARTS-1:0]               core_req_write_i,
   input  wire [NUM_HARTS*4-1:0]             core_req_op_i,
@@ -32,7 +32,7 @@ module sukuna_uncached_ctrl #(
   input  wire [NUM_HARTS*XLEN-1:0]          core_req_wdata_i,
   output wire [NUM_HARTS-1:0]               core_req_ready_o,
 
-  // Core Response Interfaces to Threads (MA2 stage)
+  // Core Response Interfaces to Harts (MA2 stage)
   output reg  [NUM_HARTS-1:0]               core_resp_valid_o, /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [NUM_HARTS*XLEN-1:0]          core_resp_rdata_o, /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 

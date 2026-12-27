@@ -1,7 +1,7 @@
 // ============================================================================
 // Sukuna Core Top-Level (Verilog 2005)
-// UltraScale+ Optimized SMT Core (Parameterized NUM_HARTS: 1, 2, 3, ...):
-//   - NUM_HARTS x 5-Stage Thread Pipelines (IF1 -> IF2 -> ID -> EX -> WB)
+// UltraScale+ Optimized Multi-Core, Shared FPU (NUM_HARTS: 1, 2, 3, ...; one hart per core):
+//   - NUM_HARTS x 5-Stage Core Pipelines (IF1 -> IF2 -> ID -> EX -> WB)
 //   - 1x Shared IEEE-754 FP64/FP32 Execution Unit (sukuna_fp_unit) w/ RR Arbiter
 //   - Parameterized MMU Subsystem (ITLB, DTLB, Shared L2-TLB, Shared PTW)
 //   - Parameterized L1 Cache Subsystem (L1I, L1D, Coherence, L2 Arbiter)
@@ -285,7 +285,7 @@ module sukuna_core #(
   wire _unused_sfpu = sfpu_unit_busy;
 
   // --------------------------------------------------------------------------
-  // Instantiating NUM_HARTS Thread Pipelines (SMT)
+  // Instantiating NUM_HARTS Core Pipelines (one hart each)
   // --------------------------------------------------------------------------
   genvar h;
   generate
