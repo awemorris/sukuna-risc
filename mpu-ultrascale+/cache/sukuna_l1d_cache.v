@@ -185,8 +185,9 @@ module sukuna_l1d_cache #(
   wire req_is_atomic = req_is_lr || req_is_sc || req_is_amo_rw;
 
   // Immediate younger-than-fault kill & speculative DTLB-invalid cancel (exact slot tracked in L1D!)
-  wire l1d_err_kill_now = refill_done_q && refill_err_q;
-  wire l1d_kill_now     = l1d_err_kill_now || agu_kill_younger_i;
+  wire l1d_resp_err_kill = resp_valid_q && resp_err_q;
+  wire l1d_err_kill_now  = (refill_done_q && refill_err_q) || l1d_resp_err_kill;
+  wire l1d_kill_now      = l1d_err_kill_now || agu_kill_younger_i;
   wire spec_cancel_any  = l1d_cancel_req_i || l1d_cancel_rep_i;
   wire cancel_req_now   = spec_cancel_any && spec_in_req_q;
   wire cancel_rep_now   = spec_cancel_any && spec_in_rep_q;
@@ -459,7 +460,7 @@ module sukuna_l1d_cache #(
       refill_err_q       <= 1'b0;
     end else begin
       // Registered Stage-3 response outputs (pure FF boundary to u_agu_eu; keep l1d_err_kill_now reporting!)
-      resp_valid_q <= req_complete_now && !agu_kill_younger_i && !cancel_req_now;
+      resp_valid_q <= req_complete_now && !agu_kill_younger_i && !l1d_resp_err_kill && !cancel_req_now;
       resp_err_q   <= refill_done_q && refill_err_q;
       if (req_valid_q || refill_done_q) begin
         resp_rdata_q <= resp_rdata_comb;

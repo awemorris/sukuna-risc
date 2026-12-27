@@ -380,27 +380,31 @@ module sukuna_agu_eu #(
   wire s2_has_noncached  = s2a_noncached ||
                            (s2b_valid_q && (s2b_tlb_miss || s2b_tlb_exc || s2b_is_sc_q || s2b_is_cbo_q || s2b_is_uncached_q));
 
-  wire s2b_resp_valid = s2b_is_uncached_q ? uncached_resp_valid_i :
-                        (s2b_tlb_ok && !s2b_is_sc_q && !s2b_is_cbo_q && l1d_resp_valid_i);
-  wire s2b_resp_err   = s2b_is_uncached_q ? uncached_resp_err_i : l1d_resp_err_i;
-  wire s2b_fin_now    = agu_idle_q && s2b_valid_q && s2b_resp_valid;
-  wire s2b_err_kill   = s2b_fin_now && s2b_resp_err;
-  wire s2b_free       = !s2b_valid_q || s2b_fin_now;
-  wire s2_empty       = !s2a_valid_q && !s2b_valid_q;
+  wire s2b_resp_valid   = s2b_is_uncached_q ? uncached_resp_valid_i :
+                          (s2b_tlb_ok && !s2b_is_sc_q && !s2b_is_cbo_q && l1d_resp_valid_i);
+  wire s2b_resp_err     = s2b_is_uncached_q ? uncached_resp_err_i : l1d_resp_err_i;
+  wire s2b_fin_now      = agu_idle_q && s2b_valid_q && s2b_resp_valid;
+  wire s2b_unc_err_kill = agu_idle_q && s2b_valid_q && s2b_is_uncached_q && uncached_resp_valid_i && uncached_resp_err_i;
+  wire s2b_l1d_err_kill = agu_idle_q && s2b_valid_q && !s2b_is_uncached_q && s2b_tlb_ok &&
+                          !s2b_is_sc_q && !s2b_is_cbo_q && l1d_resp_valid_i && l1d_resp_err_i;
+  wire s2b_err_kill     = s2b_fin_now && s2b_resp_err;
+  wire s2b_free         = !s2b_valid_q || s2b_fin_now;
+  wire s2_empty         = !s2a_valid_q && !s2b_valid_q;
 
-  // Stage-1 Exception Detection (FF-only: misaligned only; DTLB faults evaluated at S2B head!)
   wire s1_can_exit_base  = agu_idle_q && !cbo_active_q && !s2a_exc_q &&
                            !agu_kill_hold_q && !s2b_err_kill && !s2b_ff_exc;
+  wire s1_can_exit_l1d   = agu_idle_q && !cbo_active_q && !s2a_exc_q &&
+                           !agu_kill_hold_q && !s2b_unc_err_kill && !s2b_ff_exc;
   wire s1_has_exc        = s1_can_exit_base && s2_empty && s1_valid_q && s1_misaligned_q;
 
   wire [5:0] s1_exc_cause = s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED;
   wire [XLEN-1:0] s1_vaddr_full = {s1_vaddr_w_q, s1_addr_lsb_q[1:0]};
 
-  // Dedicated younger-than-fault kill & speculative L1D cancel (all FF-driven!)
-  wire agu_kill_now     = s2b_err_kill || s2b_ff_exc || s1_has_exc;
-  wire agu_kill_active  = agu_kill_now || agu_kill_hold_q;
-  wire agu_s2_kill      = s2b_err_kill || s2b_ff_exc || agu_kill_hold_q;
-  assign agu_kill_younger_o = agu_s2_kill;
+  wire agu_kill_now       = s2b_err_kill || s2b_ff_exc || s1_has_exc;
+  wire agu_kill_active    = agu_kill_now || agu_kill_hold_q;
+  wire agu_s2_kill        = s2b_err_kill || s2b_ff_exc || agu_kill_hold_q;
+  wire agu_s2_kill_no_l1d = s2b_unc_err_kill || s2b_ff_exc || agu_kill_hold_q;
+  assign agu_kill_younger_o = agu_s2_kill_no_l1d;
   assign l1d_cancel_req_o   = agu_idle_q && s2b_spec_invalid;
   assign l1d_cancel_rep_o   = agu_idle_q && s2a_spec_invalid;
 
@@ -440,9 +444,9 @@ module sukuna_agu_eu #(
   wire l1d_non_s1_req  = (agu_state_q == S_AGU_SC)    ? (sc_match && !sc_wait_q) :
                          (agu_state_q == S_AGU_STORE) ? !amo_req_sent_q :
                          is_tlb_reissue_req;
-  wire s1_l1d_can_fire = s1_can_exit_base && !s2_has_noncached && !(s2b_valid_q && s2b_is_serial_q) &&
+  wire s1_l1d_can_fire = s1_can_exit_l1d && !s2_has_noncached && !(s2b_valid_q && s2b_is_serial_q) &&
                          (!s1_is_amo_any_q || s2_empty) && s1_l1d_elig_q;
-  assign l1d_req_valid_o = !agu_s2_kill && (l1d_non_s1_req || s1_l1d_can_fire);
+  assign l1d_req_valid_o = !agu_s2_kill_no_l1d && (l1d_non_s1_req || s1_l1d_can_fire);
   assign l1d_req_write_o = is_amo_or_sc_req   ? 1'b1 :
                            is_tlb_reissue_req ? (!s2b_is_alu_amo_q && !s2b_is_lr_q && s2b_op_q[3]) :
                            (s1_is_alu_amo || s1_is_sc) ? 1'b0 : s1_op_q[3];
@@ -1415,6 +1419,14 @@ module sukuna_agu_eu #(
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
         $display("ERROR [agu_eu] S2 FIFO overflow: s2a=1 s2b=1 s2b_fin=0 s1_launch_s2=1");
         $fatal(1, "agu_eu S2 FIFO overflow");
+      end
+      if (s2b_err_kill !== (s2b_unc_err_kill || s2b_l1d_err_kill)) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $fatal(1, "agu_eu s2b_err_kill split mismatch");
+      end
+      if (s2b_l1d_err_kill !== (l1d_resp_valid_i && l1d_resp_err_i)) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $fatal(1, "agu_eu s2b_l1d_err_kill != l1d_resp_valid && l1d_resp_err");
       end
       if (uncached_req_valid_o && (!s2b_tlb_hit_q || s2b_tlb_fault_q || !s2b_tlb_unc_q || s2b_is_amo_any_q || s2b_is_cbo_q || s2b_err_kill)) begin
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
