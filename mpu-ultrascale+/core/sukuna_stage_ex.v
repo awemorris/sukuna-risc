@@ -647,15 +647,15 @@ module sukuna_stage_ex #(
                                (is_branch0 || is_jump0) && br_target_bit1;
   // On misaligned taken branch (br_target_bit1=1), br_misal_q triggers trap_flush on Cycle T+1 which
   // overrides redirect_pc_q to mtvec/stvec; omitting !br_target_bit1 here saves 1 LUT6 on addsub_cb!
-  wire br_misp_d_1           = br_go_en && br_take_if_ltu1;
-  wire br_misp_d_0           = br_go_en && br_take_if_ltu0;
+  (* keep = "true" *) wire br_misp_d_1 = br_go_en && br_take_if_ltu1;
+  (* keep = "true" *) wire br_misp_d_0 = br_go_en && br_take_if_ltu0;
   assign branch_mispredict_o = cmp_ltu ? br_misp_d_1 : br_misp_d_0;
   assign branch_target_o     = br_target_raw;
 
   // Separate br_misal_q FF decoupled from priv_has_exc / is_csr_op / is_priv_op for 400 MHz closure!
   wire br_misal_go   = !flush_i && !ex_freeze && !interrupt_pending_i && br_misal_pre;
-  wire br_misal_d_1  = br_misal_go && br_take_if_ltu1;
-  wire br_misal_d_0  = br_misal_go && br_take_if_ltu0;
+  (* keep = "true" *) wire br_misal_d_1 = br_misal_go && br_take_if_ltu1;
+  (* keep = "true" *) wire br_misal_d_0 = br_misal_go && br_take_if_ltu0;
 
   // --------------------------------------------------------------------------
   // MA-EU Selection & In-Order Memory Commit (Blocker A + Blocker 2 Precise!)
