@@ -33,7 +33,7 @@ Sukuna-RISC は、3-core（1 core に 1 hart、mp1 の実装は 2 core）、共�
   - L1I: 48KB (各 core 専用 16KB × 3, デフォルト 4-way)
   - L1D: 48KB (各 core 専用 16KB × 3, デフォルト 4-way, 8-bit バイトイネーブル対応)
   - L2: 256KB (共有, デフォルト 8-way)
-  - 物理アドレス幅 (`PADDR_WIDTH`): `config.mk` で 32〜40 bit を設定可能。タグ幅は動的計算 ($\text{TAG\_WIDTH} = \text{PADDR\_WIDTH} - \text{INDEX\_BITS} - 6$)
+  - 物理アドレス幅 (`PADDR_WIDTH`): `sukuna_defines.vh` で 32〜40 bit を設定可能。タグ幅は動的計算 ($\text{TAG\_WIDTH} = \text{PADDR\_WIDTH} - \text{INDEX\_BITS} - 6$)
   - モジュール間アドレス配線: 下位2ビット削り（`[PADDR_WIDTH-1:2]` ワードアドレス）の全面採用
 - **MMU**:
   - L1-ITLB: 8エントリ (各 core 専用, 1-cycle, ワードアドレス変換)
@@ -104,7 +104,7 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
 
 #### ④ ID2 (Instruction Decode 2) — 並列ハザード判定 & EUイネーブル決定
 - **RegFile アレイアクセス**:
-  - RegFile（`sk_ram_ff`）によるデータ読み出し中。
+  - RegFileによるデータ読み出し中。
 - **裏並列でのハザード & イネーブル判定**:
   - アレイアクセスと完全に並列して、2命令間のデータ依存関係（RAW/WAW）を判定：
     - `inst0 = INT, inst1 = MA`: `inst1.rs1 != inst0.rd` かつ `inst1.rs2 != inst0.rd`（RAWなし）

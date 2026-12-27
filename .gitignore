@@ -2,7 +2,3 @@ build/
 *~
 *.log
 *.jou
-a.out
-.Xil
-syn/
-bsp/kc705/build_kc705/

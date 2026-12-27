@@ -20,7 +20,7 @@ significantly lower.
 Through close hardware/software co-design with the zedBSD system, this 
 [Sukuna-RISC](https://github.com/awemorris/sukuna-risc)
 and
-[Amaterrace GPU](https://github.com/awemorris/amaterrace-gpu)
+[Lumiere GPU](https://github.com/awemorris/lumiere-gpu)
 were conceived to deliver a first-class computing experience with low
 power consumption, a tiny silicon die area, and low manufacturing
 cost.  Rather than relying on brute-force power or chasing extreme
@@ -80,7 +80,7 @@ it ever reaches the silicon.
                      Hardware/Software Co-Design Boundary
                                       |
        +-------------------------------------------------------------+
-       |        Sukuna-RISC: Minimalist, Co-Designed 3-SMT Core      |
+       |      Sukuna-RISC: Minimalist, Co-Designed In-Order Cores    |
        |  Hart 0: Kernel/Drivers | Hart 1: Foreground | Hart 2: Bkg  |
        |  In-order 9-stage, Fixed-lane dual-issue, Zero-MUX datapath |
        +-------------------------------------------------------------+
@@ -104,7 +104,7 @@ By co-designing the hardware and software:
    fraction of a square millimeter in standard CMOS ASIC), drastically
    cutting silicon manufacturing costs.
 
-3. **Hardware-Guaranteed Responsiveness**: SMT hardware threads are
+3. **Hardware-Guaranteed Responsiveness**: hardware threads are
    directly mapped to operating system roles, eliminating
    context-switch jitter and scheduling overhead for interactive
    desktop tasks.
@@ -113,8 +113,10 @@ By co-designing the hardware and software:
 
 ## 2. Hardware/Software Co-Designed Threading Strategy
 
-Sukuna-RISC implements 1 Core / 3 Hardware Threads (3-way SMT)
-customized specifically for zedBSD's execution architecture:
+Sukuna-RISC is a multi-core CPU with one hardware thread (hart) per
+core and one FPU shared by all cores.  The RTL in this repository is
+built with 2 cores by default (`NUM_HARTS`).  The roles of the harts
+below are the ones intended for a 3-core configuration of zedBSD:
 
 ```
 [ Hart 0 (Kernel) ]     --> Dedicated to Kernel, Drivers, Display Compositor & IRQs
@@ -270,27 +272,36 @@ timing margin that enables:
 
 ## 4. Key Specifications
 
-| Parameter | Specification | Microarchitectural Detail |
-| :--- | :--- | :--- |
-| **Target OS** | **zedBSD** | End-to-end vertically co-designed hardware/software stack |
-| **Architecture** | RISC-V RV64G | `RV64IMAFD` + `Zicsr` + `Zifencei`, pure 32-bit fixed-length |
-| **Hardware Threads** | 3-way SMT (1 Core / 3 Harts) | Hart 0: Kernel/Drivers/Display, Hart 1: Foreground UI, Hart 2: Background |
-| **Pipeline** |9-stage In-Order | `IF1 -> IF2 -> ID1 -> ID2 -> ID3 -> EX (INT 1-stage/MEM 3-stage/FP N-stage) -> WB` |
-| **Issue Logic** | Asymmetric Dual-Issue | Fixed-lane (`Lane 0: Older`, `Lane 1: Younger`) with EX enable steering |
-| **Co-Issue Pairs** | `INT + MA` / `MA + INT` | Supported when no RAW/WAW hazard and MA is not stalled |
-| **L1 Instruction Cache** | 48 KB total (16 KB / thread) | Dedicated per thread, 4-way set-associative, word-addressed |
-| **L1 Data Cache** | 48 KB total (16 KB / thread) | Dedicated per thread, 4-way set-associative, byte-write strobe enabled |
-| **Shared L2 Cache** | 256 KB unified | Shared across 3 Harts, 8-way set-associative, write-back |
-| **MMU** | Sv39 Virtual Memory | L1-ITLB (8 ent/thread), L1-DTLB (8 ent/thread), Shared L2-TLB (256 ent), Shared PTW |
-| **Interconnect** | Word-Addressed AXI4 | `[PADDR_WIDTH-1:2]` word addressing, 64/128-bit system bus interface |
-| **Privilege Modes** | M-Mode, S-Mode, U-Mode | Full RISC-V Privileged Spec v1.12 compliance |
-| **FPGA Footprint** | 77.9k LUTs, 52.9k FFs, 272 BRAM Tiles, 78 DSPs | Measured on Kintex-7 KC705 (`sukuna_kc705_top`) with full SoC, 3-SMT, caches, MMU & FP |
-| **FPGA Clock** | **> 200 MHz** sustained | **200.16 MHz** achieved on full KC705 SoC top-level (`WNS = +0.004 ns`, `0` failing endpoints) |
-| **ASIC Potential** | 1.5 GHz - 1.7 GHz @ 5nm | 2–3 gate levels per stage; ideal for low-voltage, sub-watt operation |
+These are the values of `rtl/mpu-ultrascale+`, the version for AMD
+UltraScale+ FPGAs.  The defaults are in
+`rtl/mpu-ultrascale+/include/sukuna_defines.vh`.
+
+| Parameter | Specification |
+| :--- | :--- |
+| **Architecture** | RV64G (`RV64IMAFD`, `Zicsr`, `Zifencei`) and `Zicbom`, 32-bit instructions only |
+| **Cores** | 2 by default, one hart per core, one shared FPU |
+| **Issue** | In-order, up to 2 instructions per cycle (one integer and one memory instruction) |
+| **L1 Instruction Cache** | 8 KB per core, 2-way |
+| **L1 Data Cache** | 8 KB per core, 2-way, coherent between the cores |
+| **L2 Cache** | 256 KB, 4-way, shared |
+| **MMU** | Sv39, 4-entry L1 TLBs, 256-entry shared L2 TLB, hardware page table walker |
+| **Interrupts** | PLIC and CLINT |
+| **Bus** | AXI4, 128-bit data |
+| **Privilege Modes** | M, S and U |
+| **FPGA Clock** | 200 MHz on XCKU5P, as part of the [Moonphaser SoC](https://github.com/awemorris/moonphaser-soc) |
+
+`rtl/mpu-asic` is the version for ASIC processes.  It is unfinished: it
+is based on an older revision of the CPU and does not build with the
+current `rtl/sukuna_top.v`.
 
 ---
 
 ## 5. Thread Pipeline & Microarchitecture
+
+Sections 5 to 7 describe the design of the CPU.  The UltraScale+ version
+merges some of the stages and has no SIMD unit and no dynamic branch
+predictor; [design.md](design.md) (Japanese) notes the parts that are not
+implemented.
 
 ```
 +-----+     +-----+     +-----+     +-----+     +-----+     +----+     +----+
@@ -345,7 +356,7 @@ Because Lane 0 is strictly older and Lane 1 is strictly younger:
 - **Basic Decode**: Identifies opcode classes (INT, MA, FP, SIMD, SYSTEM) and expands 64-bit immediates.
 
 #### ④ ID2 (Instruction Decode 2) — Parallel Hazard Check & Issue Steering
-- **Register Array Read**: Register file data is read out from flip-flop RAM (`sk_ram_ff`).
+- **Register Array Read**: Register file data is read out from flip-flop RAM.
 - **Concurrent Hazard Logic**: In parallel with RAM read-out, 5-bit comparators check RAW and WAW dependencies between `inst0` and `inst1`.
 - **Suppression of MEM -> INT Dual-Issue**:
   - MA memory access requires 3 cycles (ADDR -> MA1 -> MA2).
@@ -428,7 +439,7 @@ flowchart TB
 
         subgraph Decode_RF ["Decode & Operand Preparation (ID1, ID2, ID3)"]
             IF1_IF2 --> ID1["ID1 Stage<br/>- Fixed-Field Zero-MUX RF Read<br/>- Basic Decode & ImmGen"]
-            ID1 --> ID2["ID2 Stage<br/>- RegFile Access (sk_ram_ff)<br/>- Parallel RAW/WAW & Enable Logic"]
+            ID1 --> ID2["ID2 Stage<br/>- RegFile Access<br/>- Parallel RAW/WAW & Enable Logic"]
             ID2 --> ID3["ID3 Stage<br/>- Bypass / Forwarding Injection<br/>- Operand Direct Steering"]
 
             HAZ["Hazard / Stall Unit<br/>(Load-Use / Mispredict / EX-Stall)"] <--> ID1
@@ -567,74 +578,51 @@ Each hardware thread implements an independent `sukuna_csr_unit`:
 
 ---
 
-## 9. Implementation & Timing Benchmark Results
-
-The design has been verified and benchmarked under full top-level and Out-Of-Context (OOC) logic synthesis using **AMD/Xilinx Vivado 2026.1** targeting the **Kintex-7 KC705** (`xc7k325tffg900-2`) FPGA board at a reference clock of **200.00 MHz (`Tclk = 5.000 ns`)**:
-
-- **Full KC705 SoC Top-Level (`sukuna_kc705_top`)**: **200.16 MHz** (Setup WNS: **`+0.004 ns`**, TNS: **`0.000 ns`**, **`0` / 178,393 failing endpoints**, Data Path: `4.852 ns`) — **PASSED**
-  - **Slice LUTs**: `77,951 / 203,800` (`38.25%` — `77,677` Logic LUTs, `274` Distributed RAM LUTs)
-  - **Slice Registers**: `52,907 / 407,600` (`12.98%` — `0` latches)
-  - **Block RAM Tiles**: `272 / 445` (`61.12%` — `256` `RAMB36E1`, `32` `RAMB18E1`)
-  - **DSP48E1 Slices**: `78 / 840` (`9.29%`)
-- **Cache Subsystem Modules (ASIC 5nm / 250 MHz Surrogate Linter @ `Tclk = 4.000 ns`, `0` Rule 1–5 Violations)**:
-  - **L1D Coherence (`sukuna_l1d_coherence`)**: **765.7 MHz** (`WNS = +2.694 ns`) — **PASSED**
-  - **L2 Arbiter (`sukuna_l2_arbiter`)**: **481.7 MHz** (`WNS = +1.924 ns`) — **PASSED**
-  - **Shared L2 Cache (`sukuna_l2_cache`, 256 KB)**: **266.5 MHz** (`WNS = +0.248 ns`) — **PASSED**
-  - **L1I Cache (`sukuna_l1i_cache`, 16 KB/thread)**: **255.2 MHz** (`WNS = +0.081 ns`) — **PASSED**
-  - **L1D Cache (`sukuna_l1d_cache`, 16 KB/thread, Non-Blocking Write-Allocate)**: **254.1 MHz** (`WNS = +0.064 ns`) — **PASSED**
-
----
-
-## 10. Directory Structure
+## 9. Directory Structure
 
 ```
 .
-├── rtl/                        # Synthesizable Verilog RTL source code
-│   ├── bus/                    # Bus Interface Unit (AXI4 BIU)
-│   ├── cache/                  # L1I, L1D, and Shared L2 Cache subsystems
-│   ├── core/                   # 9-stage pipelines, issue logic, execution units, CSRs
-│   ├── include/                # Global architecture header files (sukuna_defines.vh)
-│   ├── interrupt/              # Platform interrupt controllers (PLIC, CLINT)
-│   ├── library/                # Arithmetic macros and technology-mapped RAM blocks
-│   ├── mmu/                    # L1/L2 TLBs and hardware Page Table Walker (PTW)
-│   ├── shared_ex/              # Multi-Hart shared FP and SIMD execution units
-│   └── sukuna_top.v            # Top-level SoC integration
-├── tb/                         # Simulation testbenches and ISA test suites
-│   ├── isa/                    # RISC-V architectural compliance assembly tests
-│   └── sukuna_tb.v             # Comprehensive verification testbench
-├── scripts/                    # Synthesis, linting, and benchmark automation scripts
-│   ├── asic-lint.py            # ASIC structural and timing rule checker
-│   ├── run_isa_tests.py        # Automated ISA regression test runner
-│   └── run_ooc_benchmark.py    # Out-Of-Context Vivado timing benchmark runner
-├── style.md                    # Coding standard and design guidelines
-└── README.md                   # Architecture specification (this document)
+├── rtl/
+│   ├── sukuna_top.v            # CPU top level
+│   ├── mpu-ultrascale+/        # Version for AMD UltraScale+ FPGAs
+│   │   ├── bus/                # AXI4 bus interface and uncached accesses
+│   │   ├── cache/              # L1I, L1D and shared L2 caches
+│   │   ├── core/               # Pipeline, execution units, CSRs, FPU
+│   │   ├── include/            # Configuration header (sukuna_defines.vh)
+│   │   ├── interrupt/          # PLIC and CLINT
+│   │   ├── lib/                # Arithmetic, memory and synchronizer cells
+│   │   └── mmu/                # TLBs and page table walker
+│   └── mpu-asic/               # Version for ASIC processes (unfinished)
+│       └── lib/{asic,dw}/      # Generic cells / DesignWare cells: use one of them
+├── tb/                         # Testbenches and test programs
+├── design.md                   # Detailed design (Japanese)
+├── style.md                    # RTL coding style
+└── README.md
 ```
+
+The cells in `lib/` have the same names and contents as those of the
+Lumiere GPU.  A design that contains both must compile only one copy.
 
 ---
 
-## 11. Verification & Build
+## 10. Verification
 
-Sukuna-RISC includes a self-checking testbench and runs automated RISC-V architectural compliance tests.
-
-### Running Simulations
-
-```bash
-# Compile and run testbench with Icarus Verilog
-make sim-run
-
-# Run full ISA regression test suite (17 tests: rv64ui, rv64um, rv64ua, rv64uf, rv64ud, rv64priv)
-python3 scripts/run_isa_tests.py
-```
-
-### Static Linting
+The tests need Verilator, `riscv64-linux-gnu-gcc` and, for `fp-check`,
+`qemu-riscv64-static`.
 
 ```bash
-# Run RTL pre-checks and structural compliance linter
-python3 scripts/asic-lint.py --all
+make lint       # Verilator lint of the UltraScale+ version
+make sim        # Directed tests of the whole CPU, the PLIC and the L2 cache
+make fp-check   # RV64FD instructions compared with QEMU
+make retire     # Retired instructions of one and two harts, directed programs
+make check      # All of the above
 ```
+
+`tb/Makefile` has more targets, among them a cycle-by-cycle comparison
+with another commit (`make -C tb lockstep-all BASE_REV=<commit>`).
 
 ---
 
-## 12. License
+## 11. License
 
-Sukuna-RISC is released under the **Apache License 2.0**. See `LICENSE` for details.
+Sukuna-RISC is released under the **zlib License**. See `LICENSE` for details.

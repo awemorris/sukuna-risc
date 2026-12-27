@@ -5,7 +5,7 @@ This document specifies the unified coding standards, memory and arithmetic abst
 
 The codebase is dual-targeted:
 1. **ASIC Target**: Modern **5nm standard-cell process at 1.5 GHz** (base) with headroom for 2.0 GHz+ (boost).
-2. **FPGA Prototyping Target**: **Xilinx Kintex-7 -2 (`xc7k325tffg900-2` / KC705)** at **200 MHz to 250 MHz**.
+2. **FPGA Target**: **AMD Kintex UltraScale+ (`xcku5p`)**, 200 MHz today and 400 MHz as the goal.
 
 ---
 
@@ -14,7 +14,7 @@ The codebase is dual-targeted:
 ### 1.1 Language Standard
 - **Verilog-2005 (IEEE 1364-2005)** only.
 - Strict subset accepted by Icarus Verilog (`-g2005`), Verilator (`--lint-only -Wall`), and Vivado Synthesis.
-- No SystemVerilog in `rtl/` or `bsp/`.
+- No SystemVerilog in `rtl/`.
 - Every source file begins with:
   ```verilog
   `timescale 1ns / 1ps
@@ -29,7 +29,7 @@ The codebase is dual-targeted:
 - Exactly **one module per file**, with the filename matching the module name (`<module_name>.v`).
 - Module prefixes:
   - `sukuna_`: Core processor blocks, pipeline stages, cache subsystems, MMU, interrupts, bus, and top-level (`sukuna_core`, `sukuna_stage_if1`, `sukuna_l1d_cache`, `sukuna_plic`, `sukuna_top`).
-  - `sk_`: Reusable datapath cells, arithmetic units, memory macros, and synchronization primitives in `rtl/library/` (`sk_add`, `sk_mul`, `sk_ram_bram`, `sk_ram_dist`, `sk_ram_ff`, `sk_rst_sync`, `sk_shift`).
+  - `am_`: Reusable datapath cells, arithmetic units, memory macros, and synchronization primitives in the `lib/` directory of each version (`am_add`, `am_mul`, `am_bram_sdp`, `am_ram_dist`, `am_sync`, `am_shift`).
 - Port declarations use **ANSI C style**:
   ```verilog
   module sukuna_example #(
@@ -51,7 +51,7 @@ The codebase is dual-targeted:
 
 ### 1.4 Clocking and Resets
 - Standard reset is **asynchronous active-low (`rst_ni`)**.
-- Clock domain crossings and external asynchronous resets must pass through `sk_rst_sync` (2-stage synchronizer).
+- Clock domain crossings and external asynchronous resets must pass through `am_sync` (2-stage synchronizer).
 - Sequential logic uses:
   ```verilog
   always @(posedge clk_i or negedge rst_ni) begin
@@ -76,13 +76,13 @@ The codebase is dual-targeted:
 To ensure portability between FPGA block/distributed RAMs and ASIC compiled SRAM/register-file macros, and to prevent accidental high-fanout multiplexer trees:
 - **Raw unpacked array registers (`reg [...] mem [0:D-1];`) are strictly prohibited** in general RTL code.
 - **Sequential registers wider than 128 bits (`reg [W-1:0]` where $W > 128$) are strictly prohibited**.
-- All memories, FIFOs, register files, and large storage arrays must instantiate an explicit memory macro from `rtl/library/`:
+- All memories, FIFOs, register files, and large storage arrays must instantiate an explicit memory macro from `lib/`:
 
 | Memory Type | Macro Module | Read Latency & Timing | Primary Use Cases | FPGA Target | ASIC Target |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **BRAM** | `sk_ram_bram` | **Synchronous (1–2 cycles)**<br>Pipelined read only | L1I, L1D, and L2 Cache Data Arrays | Block RAM (RAMB36/18) | Single/Dual-Port SRAM Macro |
-| **Distributed RAM** | `sk_ram_dist` | **Synchronous (1 cycle)**<br>Pipelined read only | Cache Tag Arrays (L1I/L1D/L2), TLB, BPU/branch tables, small queues | LUT RAM (SLICEM) | Latch Array / Standard-Cell Macro |
-| **FF RAM** | `sk_ram_ff` | **Asynchronous (0 cycle)**<br>Combinational read | Integer/FP Register Files (GPR/FPR), multi-port holding buffers, pipeline isolation buffers | Individual Flip-Flops (D-FF) | Standard-Cell D-FF Array |
+| **BRAM** | `am_bram_sdp` | **Synchronous (1–2 cycles)**<br>Pipelined read only | L1I, L1D, and L2 Cache Data Arrays | Block RAM (RAMB36/18) | Single/Dual-Port SRAM Macro |
+| **Distributed RAM** | `am_ram_dist` | **Synchronous (1 cycle)**<br>Pipelined read only | Cache Tag Arrays (L1I/L1D/L2), TLB, BPU/branch tables, small queues | LUT RAM (SLICEM) | Latch Array / Standard-Cell Macro |
+| **FF RAM** | `am_regfile_ff` | **Asynchronous (0 cycle)**<br>Combinational read | Integer/FP Register Files (GPR/FPR), multi-port holding buffers, pipeline isolation buffers | Individual Flip-Flops (D-FF) | Standard-Cell D-FF Array |
 
 ### 2.2 Mandatory Synthesis Directive for Registers <= 128 Bits
 All scalar and vector registers of 128 bits or less (`reg [...] name_q;`) must append the identical block-comment directive at the end of their declaration line to prevent unwanted inferencing into Block RAM or Shift Register LUTs (SRL16/SRL32):
@@ -106,16 +106,14 @@ All scalar and vector registers of 128 bits or less (`reg [...] name_q;`) must a
 
 ## 3. Arithmetic Cell Abstraction
 
-To ensure that arithmetic operations map to dedicated FPGA DSP slices (DSP48E1) or ASIC high-performance data-path generators (e.g. Synopsys DesignWare `DW01_*`), raw arithmetic operators on variable signals (`+`, `-`, `*`, `/`, `%`, variable `<<`, `>>`, `>>>`) are **not written directly on fabric signals**. Modules instantiate the abstracted cells in `rtl/library/`:
+To ensure that arithmetic operations map to dedicated FPGA DSP slices (DSP48E1) or ASIC high-performance data-path generators (e.g. Synopsys DesignWare `DW01_*`), raw arithmetic operators on variable signals (`+`, `-`, `*`, `/`, `%`, variable `<<`, `>>`, `>>>`) are **not written directly on fabric signals**. Modules instantiate the abstracted cells in `lib/`:
 
-- `sk_add`: Addition with configurable implementation (`IMPL = "CARRY" / "LOGIC" / "DSP"`).
-- `sk_sub`: Subtraction with configurable borrow/carry.
-- `sk_addsub`: Dynamic add/subtract selection.
-- `sk_mul`: High-speed multiplier (DSP48E1 cascade on FPGA, parallel-prefix tree on ASIC), pipelined with latency $\ge 2$.
-- `sk_div`: Multi-cycle integer division.
-- `sk_fma`: Fused Multiply-Add ($A \times B + C$).
-- `sk_shift`: Barrel shifter (SLL, SRL, SRA).
-- `sk_msb`: Leading-zero counter / priority encoder.
+- `am_add`: Addition with configurable implementation (`IMPL = "CARRY" / "LOGIC" / "DSP"`).
+- `am_sub`: Subtraction with configurable borrow/carry.
+- `am_addsub`: Dynamic add/subtract selection.
+- `am_mul`: High-speed multiplier (DSP48E1 cascade on FPGA, parallel-prefix tree on ASIC), pipelined with latency $\ge 2$.
+- `am_div_signed`: Signed integer division.
+- `am_shift`: Barrel shifter (SLL, SRL, SRA).
 
 *(Note: Constant additions like `pc + 4`, loop indices, and parameter calculations are exempt from this rule).*
 
@@ -173,7 +171,7 @@ In modern 5nm FinFET processes, interconnect wire resistance and capacitance (RC
 
 ## 6. FPGA Verification Surrogate Metric
 
-On the Xilinx Kintex-7 speedgrade -2 (`xc7k325tffg900-2` / KC705):
+On a mid-range FPGA:
 - Achieving **out-of-context (OOC) and top-level timing closure at 200 MHz to 250 MHz** ($T_{\text{clk}} = 4.0 - 5.0\,\text{ns}$ with Worst Negative Slack $\text{WNS} \ge 0.000\,\text{ns}$) while strictly conforming to these structural rules serves as the verified gate ensuring timing closure at **1.5 GHz on 5nm ASIC**.
 
 ---
@@ -181,13 +179,13 @@ On the Xilinx Kintex-7 speedgrade -2 (`xc7k325tffg900-2` / KC705):
 ## 7. Board, Clocking, and BSP Guidelines
 
 - **No Logic Clock Dividers**: Clock division using fabric counters or toggling flip-flops is strictly prohibited. All internal clocks must originate from dedicated clock management tiles (MMCM / PLL) riding global clock networks (`BUFG`).
-- **Differential Clock Input**: The KC705 board 200 MHz differential system clock (`sysclk_p`, `sysclk_n`) must be received via a dedicated `IBUFDS` primitive feeding an MMCM/PLL or `BUFG`.
-- **Target BSP Localization**: All board-specific constraints and wrappers reside in `bsp/kc705/`.
+- **Differential Clock Input**: The differential system clock of a board must be received via a dedicated `IBUFDS` primitive feeding an MMCM/PLL or `BUFG`.
+- **Target BSP Localization**: Board-specific constraints and wrappers do not belong to this repository.  They live in the repository of the SoC that uses the CPU.
 
 ---
 
 ## 8. Verification & Tooling Standards
 
-- **Regression Simulation**: The testbench suite must compile and pass cleanly under Icarus Verilog (`make sim`).
+- **Regression Simulation**: The testbench suite must compile and pass cleanly under Verilator (`make check`).
 - **Batch Synthesis**: Vivado batch scripts must set explicit multi-threading limits (`set_param general.maxThreads 2`) to ensure reproducible builds on shared compute nodes.
 - **Build Artifacts**: Generated logs, checkpoints (`.dcp`), reports, and bitstreams are directed to `build/` directories and must never be committed to source control.
