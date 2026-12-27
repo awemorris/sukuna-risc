@@ -99,7 +99,7 @@ module sukuna_l1d_cache #(
     end else begin
       snoop_valid_q    <= snoop_req_valid_i && snoop_invalidate_i;
       snoop_line_q     <= snoop_paddr_w_i[PADDR_WIDTH-1:6];
-      amo_lock_grant_q <= amo_lock_grant_i;
+      amo_lock_grant_q <= amo_lock_q && amo_lock_grant_i;
       is_sc_pipe_q     <= (mem_req_op_i == `AMO_SC);
     end
   end
@@ -417,7 +417,7 @@ module sukuna_l1d_cache #(
 
   wire amo_lock_idle  = (state_q == S_IDLE) && !req_valid_q && !rep_valid_q;
   wire amo_lock_s1    = req_is_amo_rw_s1 || req_is_sc_s1;
-  wire amo_lock_clr   = amo_drain_done || (amo_lock_idle && !amo_rw_pend_q && !is_sc_pipe_q);
+  wire amo_lock_clr   = amo_drain_done || (amo_lock_idle && !amo_rw_pend_q && !is_sc_pipe_q && !req_is_sc_s1);
   wire amo_lock_if_v1 = (amo_lock_idle && (amo_lock_s1 || is_sc_pipe_q)) ? 1'b1 : amo_lock_q;
   wire amo_lock_if_v0 = (amo_lock_idle && is_sc_pipe_q) ? 1'b1 : (amo_lock_clr ? 1'b0 : amo_lock_q);
 
