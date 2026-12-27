@@ -235,6 +235,7 @@ module sukuna_thread_pipe #(
   wire [XLEN-1:0] ex_l0_fpr_src1, ex_l0_fpr_src2, ex_l0_fpr_src3;
   wire            ex_l0_fp_uses_rm, ex_l1_fp_uses_rm;
   wire            ex_slot1_is_older;
+  wire [XLEN-1:0] ex_m_pc4;
   wire            ex_s1_older_s1_lo, ex_s1_older_s1_hi, ex_s1_older_s2_lo, ex_s1_older_s2_hi;
   wire            ex_int_en_l0, ex_int_en_l1, ex_ma_en_l0, ex_ma_en_l1;
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
@@ -281,6 +282,7 @@ module sukuna_thread_pipe #(
   wire            ex_wb_l0_valid, ex_wb_l0_hold, ex_wb_l1_valid;
   wire [XLEN-1:0] ex_wb_l0_pc, ex_wb_l0_pc_plus4, ex_wb_l1_pc;
   wire [4:0]      ex_wb_l0_rd, ex_wb_l1_rd;
+  wire [4:0]      ex_wb_l0_rd_id;
   wire            ex_wb_l0_hold_cap;
   wire [4:0]      ex_wb_l0_rd_hold, ex_wb_l0_rd_nonhold;
   wire [XLEN-1:0] ex_wb_l0_data, ex_wb_l1_data;
@@ -505,10 +507,10 @@ module sukuna_thread_pipe #(
     .fpr_rdata_s1_rs1_i   (fpr_rdata_s1_rs1),
     .fpr_rdata_s1_rs2_i   (fpr_rdata_s1_rs2),
     .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && !ex_wb_l0_hold && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
-    .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd),
+    .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd_id),
     .fwd_ex_fpr_data_i    (ex_wb_l1_writes_fpr ? ex_wb_l1_data : ex_wb_l0_data),
     .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_hold && !ex_wb_l0_writes_fpr),
-    .fwd_wb_l0_rd_i       (ex_wb_l0_rd),
+    .fwd_wb_l0_rd_i       (ex_wb_l0_rd_id),
     .fwd_wb_l0_data_i     (ex_wb_l0_data),
     .fwd_wb_l1_val_i      (ex_wb_l1_valid && !ex_wb_l1_writes_fpr),
     .fwd_wb_l1_rd_i       (ex_wb_l1_rd),
@@ -574,6 +576,7 @@ module sukuna_thread_pipe #(
     .ex_l1_is_word_o      (ex_l1_is_word),
     .ex_l1_fp_uses_rm_o   (ex_l1_fp_uses_rm),
     .ex_slot1_is_older_o  (ex_slot1_is_older),
+    .ex_m_pc4_o           (ex_m_pc4),
     .ex_s1_older_s1_lo_o  (ex_s1_older_s1_lo),
     .ex_s1_older_s1_hi_o  (ex_s1_older_s1_hi),
     .ex_s1_older_s2_lo_o  (ex_s1_older_s2_lo),
@@ -680,6 +683,8 @@ module sukuna_thread_pipe #(
     .fpr_rs3_i             (ex_fpr_rs3),
     .id_wait_entry_i       (id_wait_entry),
     .slot1_is_older_i      (ex_slot1_is_older),
+    .ex_m_pc4_i            (ex_m_pc4),
+    .redirect_pc_i         (redirect_pc_q),
     .s1_older_s1_lo_i      (ex_s1_older_s1_lo),
     .s1_older_s1_hi_i      (ex_s1_older_s1_hi),
     .s1_older_s2_lo_i      (ex_s1_older_s2_lo),
@@ -791,6 +796,7 @@ module sukuna_thread_pipe #(
     .ex_wb_l0_pc_o         (ex_wb_l0_pc),
     .ex_wb_l0_pc_plus4_o   (ex_wb_l0_pc_plus4),
     .ex_wb_l0_rd_o         (ex_wb_l0_rd),
+    .ex_wb_l0_rd_id_o      (ex_wb_l0_rd_id),
     .ex_wb_l0_hold_cap_o   (ex_wb_l0_hold_cap),
     .ex_wb_l0_rd_hold_o    (ex_wb_l0_rd_hold),
     .ex_wb_l0_rd_nonhold_o (ex_wb_l0_rd_nonhold),

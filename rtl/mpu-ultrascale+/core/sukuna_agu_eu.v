@@ -113,6 +113,7 @@ module sukuna_agu_eu #(
   output wire                   resp_valid_o,
   output wire [XLEN-1:0]        resp_pc_o,
   output wire [4:0]             resp_seq_o,
+  output wire [4:0]             resp_seq_next_o,   // resp_seq_o of the next cycle
   output wire [4:0]             resp_rd_o,
   output wire [XLEN-1:0]        resp_rdata_o,
   output wire                   resp_writes_fpr_o,
@@ -617,6 +618,7 @@ module sukuna_agu_eu #(
   assign resp_writes_fpr_o = buf_writes_fpr_q;
   assign resp_pc_o         = buf_pc_q;
   assign resp_seq_o        = buf_seq_q;
+  assign resp_seq_next_o   = al_seq_q;
   assign resp_rd_o         = buf_rd_q;
   assign resp_rdata_o      = buf_raw_data_q;
   assign resp_exc_o        = buf_exc_q;

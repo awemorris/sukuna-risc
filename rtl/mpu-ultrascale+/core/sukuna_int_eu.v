@@ -43,6 +43,7 @@ module sukuna_int_eu #(
   // Result outputs
   output reg             valid_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [4:0]      rd_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output wire [4:0]      rd_next_o, // value of rd_o in the next cycle
   output reg  [XLEN-1:0] result_o,  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   // Combinational result for zero-cycle EX bypass to ID3
@@ -501,6 +502,8 @@ module sukuna_int_eu #(
   wire res_wb_en = ext_wb_valid_i || (!stall_i && (sh_busy_q || div_done_eff || mul_done_now || alu_done_now));
   // Pure !stall_i CE for 69-bit result_o/rd_o (holds WB forwarding whenever stalled, 0 extra LUTs!)
   (* max_fanout = 16 *) wire res_data_en = !stall_i;
+
+  assign rd_next_o = res_data_en ? next_rd : rd_o;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
