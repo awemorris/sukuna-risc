@@ -9,6 +9,8 @@
 //       * 8-beat shift-register refill write (zero refill mux LUTs)
 //       * Only 2 RAMB36E2 per way (4 BRAM36 total per L1D)
 //   - Write-Through with 4-Entry Store Buffer + 1-Entry MSHR + Snoop + AMO Lock
+//   - Pipeline port: one request register (MA2) and the response register (ALN);
+//     mem_done_o and mem_err_next_o announce the response one cycle early
 // ============================================================================
 
 `timescale 1ns / 1ps

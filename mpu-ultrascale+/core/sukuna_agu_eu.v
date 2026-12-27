@@ -1,13 +1,16 @@
 // ============================================================================
 // Sukuna-RISC: Pipelined Memory Access Execution Unit (MA-EU) (Verilog 2005)
-// Stage B Pipeline:
-//   - S0_SKID (1 entry): FF-only EX backpressure, absorbs DTLB/L1D stalls
-//   - S1 (MA1)         : DTLB translation & L1D S1 dispatch (1 req/cycle)
-//   - S2A / S2B (MA2)  : 2-entry S2 FIFO tracking L1D S2/REP and L1D S3 resp
-//   - s2a_exc_q        : 1-cycle registered S1 exception (cuts DTLB -> buf_valid)
-//   - BUF (WB)         : Registered aligned load data / exception to WB stage
-//   - Dedicated younger-than-fault kill (Condition 1) & 3-bit age tags (Cond 4)
-//   - Full serialization of LR/SC/AMO/CBO/uncached
+// One instruction per stage and cycle:
+//   - EX (ADDR)  : address, byte enables, store data alignment, misalignment
+//   - S1 (MA1)   : DTLB lookup and speculative L1D request
+//   - S2 (MA2)   : DTLB result: exception, completion, replay or wait
+//   - ALN        : alignment and sign extension
+//   - BUF (WB)   : registered result or exception to the writeback stage
+// S1 and S2 are written every cycle. An access that misses the DTLB or that
+// the L1D does not take goes to a two-entry ring and starts again at S1. A
+// waiting access (L1D miss, uncached, SC, AMO, CBO) stays in the ALN registers.
+// An exception or error drops the younger accesses; LR/SC/AMO/CBO go one at a
+// time, and each access completes in program order.
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -54,7 +57,7 @@ module sukuna_agu_eu #(
   output wire                   al_is_fp_o,
   output wire                   al_has_gpr_rd_o,
 
-  // 3-Bit Age Sequence Counters (Condition 4, ready for Stage C)
+  // 3-bit program-order sequence numbers: next issued and completed
   output wire [2:0]             ma_issue_seq_o,
   output wire [2:0]             ma_safe_seq_o,
 
@@ -246,7 +249,7 @@ module sukuna_agu_eu #(
 
   // Replay order, waiting stage (M) and two-entry replay ring
   reg                     rnew_q;            // an older replayed access was replayed again
-  reg                     hold_q;            // M: the instruction in the WB registers is waiting
+  reg                     hold_q;            // M: the instruction in the ALN registers is waiting
   reg [1:0]               wq_valid_q;
   reg                     wq_wptr_q;
   reg                     wq_rptr_q;
