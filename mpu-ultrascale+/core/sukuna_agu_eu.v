@@ -37,6 +37,8 @@ module sukuna_agu_eu #(
   output wire                   busy_o,
   output wire                   ma_accept_rdy_o,
   output wire                   agu_kill_younger_o,
+  output wire                   l1d_cancel_req_o,
+  output wire                   l1d_cancel_rep_o,
 
   // 4-Stage In-Flight Destination Specifiers to ID (S0, S1, S2A, S2B)
   output wire                   s0_valid_o,
@@ -223,8 +225,6 @@ module sukuna_agu_eu #(
   reg [1:0]               s1_cbo_op_q;
   reg                     s1_is_store_amo_q;
   reg                     s1_misaligned_q;
-  reg                     s1_dtlb_fault_q;
-  reg                     s1_dtlb_acc_fault_q;
   reg [XLEN-1:0]          s1_pc_q;           /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [7:0]               s1_op_q;           /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [4:0]               s1_rd_q;           /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -236,14 +236,16 @@ module sukuna_agu_eu #(
   reg [XLEN-1:0]          s1_orig_wdata_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   // --------------------------------------------------------------------------
-  // AMO / Reservation / CBO / Kill / Age State
+  // AMO / Reservation / CBO / Kill / Age / TLB-Replay State
   // --------------------------------------------------------------------------
-  localparam S_AGU_IDLE  = 2'd0;
-  localparam S_AGU_SC    = 2'd1;
-  localparam S_AGU_ALU   = 2'd2;
-  localparam S_AGU_STORE = 2'd3;
+  localparam [2:0] S_AGU_IDLE       = 3'd0;
+  localparam [2:0] S_AGU_SC         = 3'd1;
+  localparam [2:0] S_AGU_ALU        = 3'd2;
+  localparam [2:0] S_AGU_STORE      = 3'd3;
+  localparam [2:0] S_AGU_TLB_REPLAY = 3'd4;
+  localparam [2:0] S_AGU_TLB_ISSUE  = 3'd5;
 
-  reg [1:0]               agu_state_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [2:0]               agu_state_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     agu_kill_hold_q;
   reg [2:0]               ma_issue_seq_q;
   reg [2:0]               ma_safe_seq_q;
@@ -292,13 +294,29 @@ module sukuna_agu_eu #(
   reg                     s2a_w1_one_q;
   reg [XLEN-1:0]          s2a_vaddr_q;
   reg                     s2a_is_store_amo_q;
+  reg [7:0]               s2a_byte_en_q;
+  reg [PADDR_WIDTH-1:2]   s2a_paddr_w_q;
+  reg [XLEN-1:0]          s2a_wdata_q;
+  reg                     s2a_tlb_hit_q;
+  reg                     s2a_tlb_fault_q;
+  reg                     s2a_tlb_acc_fault_q;
+  reg                     s2a_tlb_unc_q;
+  reg                     s2a_spec_l1d_q;
 
   // --------------------------------------------------------------------------
   // Stage 2B Registers (Head of S2 FIFO; receives L1D S3 resp / uncached resp)
   // --------------------------------------------------------------------------
   reg                     s2b_valid_q;             /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]          s2b_pc_q;                /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  reg                     s2b_is_uncached_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg                     s2b_tlb_hit_q;
+  reg                     s2b_tlb_fault_q;
+  reg                     s2b_tlb_acc_fault_q;
+  reg                     s2b_tlb_unc_q;
+  reg                     s2b_spec_l1d_q;
+  reg                     s2b_is_sc_q;
+  reg                     s2b_is_cbo_q;
+  reg [1:0]               s2b_cbo_op_q;
+  reg                     s2b_is_amo_any_q;
   reg                     s2b_uncached_req_sent_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     s2b_is_lr_q;             /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     s2b_is_alu_amo_q;        /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -325,56 +343,63 @@ module sukuna_agu_eu #(
   reg [XLEN-1:0]          s2b_orig_wdata_q;
 
   // --------------------------------------------------------------------------
-  // Stage 1 Decode & S2B Response / Kill Evaluation
+  // Stage 1 Decode & FF-Only Stage 2 DTLB Evaluation (Zero DTLB CAM in S1 ctrl!)
   // --------------------------------------------------------------------------
   wire [3:0] s1_amo_type = s1_op_q[7:4];
   wire s1_is_lr          = (s1_amo_type == `AMO_LR);
   wire s1_is_sc          = s1_is_sc_q;
   wire s1_is_alu_amo     = (s1_amo_type >= `AMO_SWAP && s1_amo_type <= `AMO_MAXU);
 
-  wire is_uncached       = dtlb_is_uncached_i;
+  // FF-only S2B / S2A DTLB status (evaluated 1 cycle after speculative S1 dispatch)
+  wire s2b_tlb_miss      = !s2b_tlb_hit_q;
+  wire s2b_tlb_exc       = s2b_tlb_hit_q && (s2b_tlb_fault_q || (s2b_tlb_unc_q && s2b_is_amo_any_q));
+  wire s2b_is_uncached_q = s2b_tlb_hit_q && !s2b_tlb_fault_q && s2b_tlb_unc_q && !s2b_is_amo_any_q && !s2b_is_cbo_q;
+  wire s2b_tlb_ok        = s2b_tlb_hit_q && !s2b_tlb_fault_q && !s2b_tlb_unc_q;
+  wire s2b_spec_invalid  = s2b_valid_q && s2b_spec_l1d_q && !s2b_tlb_ok;
+  wire s2b_ff_exc        = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && s2b_tlb_exc;
+  wire s2b_tlb_miss_go   = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && s2b_tlb_miss;
+  wire s2b_sc_start      = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && s2b_is_sc_q && s2b_tlb_ok;
+  wire s2b_cbo_start     = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && s2b_is_cbo_q && s2b_tlb_hit_q && !s2b_tlb_fault_q;
+  wire s1_cbo_ready      = s2b_cbo_start; // alias for retire-trace observation
 
-  wire s2b_resp_valid = s2b_is_uncached_q ? uncached_resp_valid_i : l1d_resp_valid_i;
-  wire s2b_resp_err   = s2b_is_uncached_q ? uncached_resp_err_i   : l1d_resp_err_i;
+  wire s2a_tlb_ok        = s2a_tlb_hit_q && !s2a_tlb_fault_q && !s2a_tlb_unc_q;
+  wire s2a_spec_invalid  = s2a_valid_q && s2a_spec_l1d_q && !s2a_tlb_ok;
+  wire s2a_noncached     = s2a_valid_q && !s2a_tlb_ok;
+  wire s2_has_noncached  = s2a_noncached ||
+                           (s2b_valid_q && (s2b_tlb_miss || s2b_tlb_exc || s2b_is_sc_q || s2b_is_cbo_q || s2b_is_uncached_q));
+
+  wire s2b_resp_valid = s2b_is_uncached_q ? uncached_resp_valid_i :
+                        (s2b_tlb_ok && !s2b_is_sc_q && !s2b_is_cbo_q && l1d_resp_valid_i);
+  wire s2b_resp_err   = s2b_is_uncached_q ? uncached_resp_err_i : l1d_resp_err_i;
   wire s2b_fin_now    = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && s2b_resp_valid;
   wire s2b_err_kill   = s2b_fin_now && s2b_resp_err;
   wire s2b_free       = !s2b_valid_q || s2b_fin_now;
   wire s2_empty       = !s2a_valid_q && !s2b_valid_q;
 
-  // Stage-1 Exception Detection (only when S1 is oldest: s2_empty & !s2a_exc_q & idle)
-  wire unc_ok            = dtlb_hit_i && !dtlb_fault_i && is_uncached;
-  wire s1_dtlb_fault_now = s1_valid_q && !s1_misaligned_q && !s1_dtlb_fault_q && dtlb_hit_i && dtlb_fault_i;
-  wire s1_dtlb_fault_any = s1_dtlb_fault_q || s1_dtlb_fault_now;
-  wire s1_unc_amo_fault  = s1_valid_q && !s1_misaligned_q && !s1_dtlb_fault_q && unc_ok && s1_is_amo_any_q;
-
+  // Stage-1 Exception Detection (FF-only: misaligned only; DTLB faults evaluated at S2B head!)
   wire s1_can_exit_base  = (agu_state_q == S_AGU_IDLE) && !cbo_active_q && !s2a_exc_q &&
-                           !agu_kill_hold_q && !s2b_err_kill;
-  wire s1_has_exc        = s1_can_exit_base && s2_empty && s1_valid_q &&
-                           (s1_misaligned_q || s1_dtlb_fault_any || s1_unc_amo_fault);
+                           !agu_kill_hold_q && !s2b_err_kill && !s2b_ff_exc;
+  wire s1_has_exc        = s1_can_exit_base && s2_empty && s1_valid_q && s1_misaligned_q;
 
-  wire s1_eff_acc_fault  = s1_dtlb_fault_q ? s1_dtlb_acc_fault_q : dtlb_acc_fault_i;
-  wire [5:0] s1_exc_cause = s1_misaligned_q ? (s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED) :
-                            (s1_eff_acc_fault || s1_unc_amo_fault)
-                                            ? ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT) :
-                                              ((s1_is_store_amo_q || s1_is_cbo_q) ? `EXC_STORE_PAGE_FAULT : `EXC_LOAD_PAGE_FAULT);
+  wire [5:0] s1_exc_cause = s1_is_store_amo_q ? `EXC_STORE_ADDR_MISALIGNED : `EXC_LOAD_ADDR_MISALIGNED;
   wire [XLEN-1:0] s1_vaddr_full = {s1_vaddr_w_q, s1_addr_lsb_q[1:0]};
 
-  // Dedicated younger-than-fault kill (Condition 1: active from fault cycle until trap_flush_i!)
-  // Note: agu_kill_younger_o feeds only L1D; when s1_has_exc=1, s2_empty=1 so L1D has no in-flight req/rep
-  // and l1d_req_valid_o=0, while agu_kill_hold_q asserts on the next cycle.
-  wire agu_kill_now     = s2b_err_kill || s1_has_exc;
+  // Dedicated younger-than-fault kill & speculative L1D cancel (all FF-driven!)
+  wire agu_kill_now     = s2b_err_kill || s2b_ff_exc || s1_has_exc;
   wire agu_kill_active  = agu_kill_now || agu_kill_hold_q;
-  wire agu_s2_kill      = s2b_err_kill || agu_kill_hold_q;
+  wire agu_s2_kill      = s2b_err_kill || s2b_ff_exc || agu_kill_hold_q;
   assign agu_kill_younger_o = agu_s2_kill;
+  assign l1d_cancel_req_o   = (agu_state_q == S_AGU_IDLE) && s2b_spec_invalid;
+  assign l1d_cancel_rep_o   = (agu_state_q == S_AGU_IDLE) && s2a_spec_invalid;
 
-  // DTLB lookup (suppressed on misaligned, latched fault, or active kill)
-  assign dtlb_lookup_valid_o = s1_valid_q && !s1_misaligned_q && !s1_dtlb_fault_q && !agu_kill_hold_q && !s2b_err_kill;
-  assign dtlb_is_store_o     = s1_is_store_amo_q;
-  assign dtlb_vaddr_w_o      = s1_vaddr_w_q;
+  // DTLB lookup (S_AGU_TLB_REPLAY replays S2B vaddr; otherwise S1 vaddr)
+  wire tlb_replay_active     = (agu_state_q == S_AGU_TLB_REPLAY);
+  assign dtlb_lookup_valid_o = tlb_replay_active ? 1'b1 :
+                               (s1_valid_q && !s1_misaligned_q && !agu_kill_hold_q && !s2b_err_kill && !s2b_ff_exc);
+  assign dtlb_is_store_o     = tlb_replay_active ? s2b_is_store_amo_q         : s1_is_store_amo_q;
+  assign dtlb_vaddr_w_o      = tlb_replay_active ? s2b_vaddr_q[VADDR_WIDTH-1:2] : s1_vaddr_w_q;
 
   // Zicbom CBO control
-  wire s1_cbo_ready    = s1_can_exit_base && s2_empty &&
-                         s1_valid_q && s1_is_cbo_q && !s1_dtlb_fault_q && dtlb_hit_i && !dtlb_fault_i;
   wire [PADDR_WIDTH-1:0] cbo_line_paddr = {cbo_line_q, 6'b000000};
   wire cbo_line_is_ddr = (cbo_line_paddr >= DDR_BASE) && (cbo_line_paddr < DDR_END);
   wire cbo_noop_done   = cbo_active_q && cbo_check_q && !cbo_line_is_ddr;
@@ -390,38 +415,41 @@ module sukuna_agu_eu #(
   wire snoop_s1_hit  = snoop_inv_valid_i && (snoop_inv_paddr_w_i[11:6] == s1_vaddr_w_q[11:6]);
   wire sc_match      = res_valid_q && !snoop_res_hit && (res_paddr_w_q == store_paddr_w_q);
 
-  // L1D Request Driving (suppressed during kill or serial wait!)
+  // L1D Request Driving (speculative S1 issue without DTLB gate; S_AGU_TLB_ISSUE re-issues cached replay!)
   wire is_amo_or_sc_req    = (agu_state_q == S_AGU_STORE) || (agu_state_q == S_AGU_SC);
-  assign l1d_paddr_w_o     = is_amo_or_sc_req ? store_paddr_w_q : dtlb_paddr_w_i;
-  assign l1d_req_op_o      = is_amo_or_sc_req ? s2b_op_q[7:4]   : s1_op_q[7:4];
-  assign l1d_req_byte_en_o = is_amo_or_sc_req ? s2b_byte_en_q   : s1_byte_en_q;
-  assign l1d_wdata_o       = is_amo_or_sc_req ? amo_wdata_q     : s1_wdata_q;
+  wire is_tlb_reissue_req  = (agu_state_q == S_AGU_TLB_ISSUE) && s2b_tlb_ok && !s2b_is_sc_q && !s2b_is_cbo_q;
+  assign l1d_paddr_w_o     = is_amo_or_sc_req   ? store_paddr_w_q :
+                             is_tlb_reissue_req ? s2b_paddr_w_q   : dtlb_paddr_w_i;
+  assign l1d_req_op_o      = (is_amo_or_sc_req || is_tlb_reissue_req) ? s2b_op_q[7:4] : s1_op_q[7:4];
+  assign l1d_req_byte_en_o = (is_amo_or_sc_req || is_tlb_reissue_req) ? s2b_byte_en_q : s1_byte_en_q;
+  assign l1d_wdata_o       = is_amo_or_sc_req   ? amo_wdata_q :
+                             is_tlb_reissue_req ? s2b_wdata_q : s1_wdata_q;
 
   wire l1d_non_s1_req  = (agu_state_q == S_AGU_SC)    ? sc_match :
-                         (agu_state_q == S_AGU_STORE) ? !amo_req_sent_q : 1'b0;
-  wire s1_l1d_can_fire = s1_can_exit_base && !(s2b_valid_q && s2b_is_serial_q) && s1_l1d_elig_q && !s1_dtlb_fault_q;
-  assign l1d_req_valid_o = !agu_kill_hold_q && !s2b_err_kill && (l1d_non_s1_req || (s1_l1d_can_fire && dtlb_cached_ok_i));
-  assign l1d_req_write_o = is_amo_or_sc_req            ? 1'b1 :
+                         (agu_state_q == S_AGU_STORE) ? !amo_req_sent_q :
+                         is_tlb_reissue_req;
+  wire s1_l1d_can_fire = s1_can_exit_base && !s2_has_noncached && !(s2b_valid_q && s2b_is_serial_q) &&
+                         (!s1_is_amo_any_q || s2_empty) && s1_l1d_elig_q;
+  assign l1d_req_valid_o = !agu_s2_kill && (l1d_non_s1_req || s1_l1d_can_fire);
+  assign l1d_req_write_o = is_amo_or_sc_req   ? 1'b1 :
+                           is_tlb_reissue_req ? (!s2b_is_alu_amo_q && !s2b_is_lr_q && s2b_op_q[3]) :
                            (s1_is_alu_amo || s1_is_sc) ? 1'b0 : s1_op_q[3];
 
-  // S1 Exit Conditions (strictly disjoint -> A2 exclusivity guaranteed by construction!)
-  wire s1_launch_cached = s1_l1d_can_fire && dtlb_cached_ok_i && l1d_req_ready_i;
-  wire s1_launch_unc    = s1_can_exit_base && s2_empty && s1_l1d_elig_q && !s1_dtlb_fault_q && unc_ok && !s1_is_amo_any_q;
-  wire s1_launch_s2     = s1_launch_cached || s1_launch_unc;
-  wire s1_sc_go         = s1_can_exit_base && s2_empty && s1_valid_q && s1_is_sc_q && !s1_misaligned_q && !s1_dtlb_fault_q && dtlb_cached_ok_i;
-  wire s1_clear_now     = s1_has_exc || s1_launch_s2 || s1_cbo_ready || s1_sc_go;
-  // Decoupled S1 datapath load enable: excludes s1_has_exc / agu_kill_active / ex_accept_now
-  // (when agu_kill_active or !ex_accept_now, s1_valid_q becomes 0 so S1 payload is don't-care!)
-  (* max_fanout = 16 *) wire s1_data_load_en = !s1_valid_q || s1_launch_s2 || s1_cbo_ready || s1_sc_go;
+  // S1 Exit Conditions (100% FF-driven — ZERO DTLB CAM outputs!)
+  wire s1_launch_cached = s1_l1d_can_fire && l1d_req_ready_i;
+  wire s1_launch_sc_cbo = s1_can_exit_base && s2_empty && s1_valid_q && (s1_is_sc_q || s1_is_cbo_q) && !s1_misaligned_q;
+  wire s1_launch_s2     = s1_launch_cached || s1_launch_sc_cbo;
+  wire s1_clear_now     = s1_has_exc || s1_launch_s2;
+  (* max_fanout = 16 *) wire s1_data_load_en = !s1_valid_q || s1_launch_s2;
 
-  // Stage 1 -> Stage 2 Pre-decoded Alignment Controls
+  // Stage 1 -> Stage 2 Pre-decoded Alignment Controls (ZERO DTLB is_uncached dependency!)
   wire [2:0] s1_sign_byte_idx = (s1_op_q[1:0] == 2'b00) ? s1_addr_lsb_q :
                                 (s1_op_q[1:0] == 2'b01) ? (s1_addr_lsb_q + 3'd1) :
                                                           (s1_addr_lsb_q + 3'd3);
 
   wire       s1_is_flw     = (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3] && (s1_op_q[2:0] == 3'b010);
   wire       s1_writes_fpr = (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
-  wire       s1_l1d_fast   = !is_uncached && !s1_is_alu_amo && !s1_is_sc;
+  wire       s1_l1d_fast   = !s1_is_alu_amo && !s1_is_sc;
   wire       s1_b0_keep    = s1_l1d_fast;
   wire       s1_b1_keep    = s1_l1d_fast && (s1_op_q[1:0] != 2'b00);
   wire       s1_b1_sign    = s1_l1d_fast && (s1_op_q[1:0] == 2'b00) && !s1_op_q[2];
@@ -442,9 +470,8 @@ module sukuna_agu_eu #(
   wire [1:0] s1_b1_hi_sel  = (s1_b1_keep && s1_addr_lsb_q[2])  ? s1_addr_lsb_q[1:0] : 2'd3;
   wire [1:0] s1_h1_hi_sel  = (s1_h1_keep && s1_addr_lsb_q[2])  ? s1_addr_lsb_q[1:0] : 2'd3;
 
-  // Dedicated Uncached Request Driving (Condition 1: suppressed on active kill!)
-  // When s2b_valid_q=1, s2_empty=0 so s1_has_exc=0; when !s2b_uncached_req_sent_q, s2b_err_kill=0.
-  assign uncached_req_valid_o   = s2b_valid_q && s2b_is_uncached_q && !s2b_uncached_req_sent_q && !agu_kill_hold_q;
+  // Dedicated Uncached Request Driving (1-shot post-FF: only when s2b_is_uncached_q=1 and IDLE!)
+  assign uncached_req_valid_o   = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && s2b_is_uncached_q && !s2b_uncached_req_sent_q && !agu_kill_hold_q;
   assign uncached_req_write_o   = s2b_op_q[3] && !s2b_is_alu_amo_q;
   assign uncached_req_op_o      = s2b_op_q[3:0];
   assign uncached_req_byte_en_o = s2b_byte_en_q;
@@ -571,31 +598,32 @@ module sukuna_agu_eu #(
     (s2b_h1_hi_sel_q == 2'd0) ? l1d_rdata_i[63:56] :
                                 s2_non_l1d_data[31:24];
 
-  wire [63:0] s2_next_buf_data;
-  assign s2_next_buf_data[7:0]   = (s2b_b0_sel_q == 2'b01) ? s2_align_b0_lo :
-                                   (s2b_b0_sel_q == 2'b10) ? s2_align_b0_hi :
-                                                             s2_non_l1d_data[7:0];
-  assign s2_next_buf_data[15:8]  = (s2b_b1_sel_q == 2'b01) ? s2_align_b1_lo :
-                                   (s2b_b1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
-                                                             s2_align_b1_hi;
-  assign s2_next_buf_data[23:16] = (s2b_h1_sel_q == 2'b01) ? s2_align_b2_lo :
-                                   (s2b_h1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
-                                                             s2_align_b2_hi;
-  assign s2_next_buf_data[31:24] = (s2b_h1_sel_q == 2'b01) ? s2_align_b3_lo :
-                                   (s2b_h1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
-                                                             s2_align_b3_hi;
-  assign s2_next_buf_data[39:32] = (s2b_w1_sel_q == 2'b01) ? s2_align_b4_lo :
-                                   (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
-                                                             s2_non_l1d_data[39:32];
-  assign s2_next_buf_data[47:40] = (s2b_w1_sel_q == 2'b01) ? s2_align_b5_lo :
-                                   (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
-                                                             s2_non_l1d_data[47:40];
-  assign s2_next_buf_data[55:48] = (s2b_w1_sel_q == 2'b01) ? s2_align_b6_lo :
-                                   (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
-                                                             s2_non_l1d_data[55:48];
-  assign s2_next_buf_data[63:56] = (s2b_w1_sel_q == 2'b01) ? s2_align_b7_lo :
-                                   (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
-                                                             s2_non_l1d_data[63:56];
+  wire [63:0] s2_l1d_buf_data;
+  assign s2_l1d_buf_data[7:0]   = (s2b_b0_sel_q == 2'b01) ? s2_align_b0_lo :
+                                  (s2b_b0_sel_q == 2'b10) ? s2_align_b0_hi :
+                                                            s2_non_l1d_data[7:0];
+  assign s2_l1d_buf_data[15:8]  = (s2b_b1_sel_q == 2'b01) ? s2_align_b1_lo :
+                                  (s2b_b1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
+                                                            s2_align_b1_hi;
+  assign s2_l1d_buf_data[23:16] = (s2b_h1_sel_q == 2'b01) ? s2_align_b2_lo :
+                                  (s2b_h1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
+                                                            s2_align_b2_hi;
+  assign s2_l1d_buf_data[31:24] = (s2b_h1_sel_q == 2'b01) ? s2_align_b3_lo :
+                                  (s2b_h1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
+                                                            s2_align_b3_hi;
+  assign s2_l1d_buf_data[39:32] = (s2b_w1_sel_q == 2'b01) ? s2_align_b4_lo :
+                                  (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
+                                                            s2_non_l1d_data[39:32];
+  assign s2_l1d_buf_data[47:40] = (s2b_w1_sel_q == 2'b01) ? s2_align_b5_lo :
+                                  (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
+                                                            s2_non_l1d_data[47:40];
+  assign s2_l1d_buf_data[55:48] = (s2b_w1_sel_q == 2'b01) ? s2_align_b6_lo :
+                                  (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
+                                                            s2_non_l1d_data[55:48];
+  assign s2_l1d_buf_data[63:56] = (s2b_w1_sel_q == 2'b01) ? s2_align_b7_lo :
+                                  (s2b_w1_sel_q == 2'b10) ? {8{s2_sign_bit}} :
+                                                            s2_non_l1d_data[63:56];
+  wire [63:0] s2_next_buf_data  = ((agu_state_q == S_AGU_IDLE) && s2b_is_uncached_q) ? s2_unc_formatted : s2_l1d_buf_data;
 
   // WB Output Holding Registers
   reg                     buf_valid_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -650,7 +678,11 @@ module sukuna_agu_eu #(
   assign resp_cause_o      = buf_cause_q;
   assign resp_tval_o       = buf_tval_q;
 
-  wire [5:0] s2_exc_cause = s2b_is_store_amo_q ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT;
+  wire [5:0] s2_exc_cause =
+    s2b_tlb_exc ? ((s2b_tlb_acc_fault_q || (!s2b_tlb_fault_q && s2b_tlb_unc_q && s2b_is_amo_any_q))
+                     ? ((s2b_is_store_amo_q || s2b_is_cbo_q) ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT)
+                     : ((s2b_is_store_amo_q || s2b_is_cbo_q) ? `EXC_STORE_PAGE_FAULT   : `EXC_LOAD_PAGE_FAULT))
+                : (s2b_is_store_amo_q ? `EXC_STORE_ACCESS_FAULT : `EXC_LOAD_ACCESS_FAULT);
 
   // --------------------------------------------------------------------------
   // Status, Backpressure (FF-only), & 4-Stage Hazard Outputs to ID
@@ -688,8 +720,9 @@ module sukuna_agu_eu #(
   assign s2b_is_fp_o      = s2b_valid_q && s2b_writes_fpr_q;
   assign s2b_has_gpr_rd_o = (s2b_valid_q || (agu_state_q != S_AGU_IDLE)) && s2b_rd_gpr_nz_q;
   // Cached-only S2B forward ready (1 LUT6 from FFs; cuts u_uncached_ctrl off ID/IF2!)
-  assign s2b_resp_ok_o    = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && !s2b_is_alu_amo_q &&
-                            !s2b_is_uncached_q && l1d_resp_valid_i && !l1d_resp_err_i;
+  assign s2b_resp_ok_o    = (agu_state_q == S_AGU_IDLE) && s2b_valid_q && s2b_tlb_ok &&
+                            !s2b_is_sc_q && !s2b_is_cbo_q && !s2b_is_alu_amo_q &&
+                            l1d_resp_valid_i && !l1d_resp_err_i;
 
   assign s2_valid_o       = s2a_valid_q || s2b_valid_q;
   assign s2_rd_o          = s2b_valid_q ? s2b_rd_q : s2a_rd_q;
@@ -709,8 +742,8 @@ module sukuna_agu_eu #(
                       (!s2b_is_alu_amo_q || s2b_resp_err);
   wire buf_from_sc  = (agu_state_q == S_AGU_SC) && !sc_match;
   wire buf_from_st  = (agu_state_q == S_AGU_STORE) && l1d_resp_valid_i;
-  wire buf_next_val = s2a_exc_q || cbo_done || buf_from_s2b || buf_from_sc || buf_from_st;
-  wire buf_next_exc = s2a_exc_q || (buf_from_s2b && s2b_resp_err);
+  wire buf_next_val = s2a_exc_q || s2b_ff_exc || cbo_done || buf_from_s2b || buf_from_sc || buf_from_st;
+  wire buf_next_exc = s2a_exc_q || s2b_ff_exc || (buf_from_s2b && s2b_resp_err);
 
   wire res_keep      = res_valid_q && !snoop_res_hit;
   wire res_on_s2_fin = s2b_is_lr_q ? !(s2b_snoop_hit_q || snoop_s2b_hit || s2b_resp_err) :
@@ -720,8 +753,8 @@ module sukuna_agu_eu #(
 
   // Exact count of younger in-flight MAs killed on agu_kill_now (for A5 conservation monitoring)
   wire [2:0] killed_younger_cnt =
-    s2b_err_kill ? ({2'd0, s0_valid_q} + {2'd0, s1_valid_q} + {2'd0, s2a_valid_q}) :
-    s1_has_exc   ? {2'd0, s0_valid_q} : 3'd0;
+    (s2b_err_kill || s2b_ff_exc) ? ({2'd0, s0_valid_q} + {2'd0, s1_valid_q} + {2'd0, s2a_valid_q}) :
+    s1_has_exc                   ? {2'd0, s0_valid_q} : 3'd0;
 
   // --------------------------------------------------------------------------
   // Sequential Pipeline State Update
@@ -756,8 +789,6 @@ module sukuna_agu_eu #(
       s1_cbo_op_q         <= `CBO_NONE;
       s1_is_store_amo_q   <= 1'b0;
       s1_misaligned_q     <= 1'b0;
-      s1_dtlb_fault_q     <= 1'b0;
-      s1_dtlb_acc_fault_q <= 1'b0;
       s1_pc_q             <= {XLEN{1'b0}};
       s1_op_q             <= 8'd0;
       s1_rd_q             <= 5'd0;
@@ -790,10 +821,26 @@ module sukuna_agu_eu #(
       s2a_w1_one_q        <= 1'b0;
       s2a_vaddr_q         <= {XLEN{1'b0}};
       s2a_is_store_amo_q  <= 1'b0;
+      s2a_byte_en_q       <= 8'd0;
+      s2a_paddr_w_q       <= {(PADDR_WIDTH-2){1'b0}};
+      s2a_wdata_q         <= {XLEN{1'b0}};
+      s2a_tlb_hit_q       <= 1'b0;
+      s2a_tlb_fault_q     <= 1'b0;
+      s2a_tlb_acc_fault_q <= 1'b0;
+      s2a_tlb_unc_q       <= 1'b0;
+      s2a_spec_l1d_q      <= 1'b0;
 
       s2b_valid_q             <= 1'b0;
       s2b_pc_q                <= {XLEN{1'b0}};
-      s2b_is_uncached_q       <= 1'b0;
+      s2b_tlb_hit_q           <= 1'b0;
+      s2b_tlb_fault_q         <= 1'b0;
+      s2b_tlb_acc_fault_q     <= 1'b0;
+      s2b_tlb_unc_q           <= 1'b0;
+      s2b_spec_l1d_q          <= 1'b0;
+      s2b_is_sc_q             <= 1'b0;
+      s2b_is_cbo_q            <= 1'b0;
+      s2b_cbo_op_q            <= `CBO_NONE;
+      s2b_is_amo_any_q        <= 1'b0;
       s2b_uncached_req_sent_q <= 1'b0;
       s2b_is_lr_q             <= 1'b0;
       s2b_is_alu_amo_q        <= 1'b0;
@@ -894,13 +941,11 @@ module sukuna_agu_eu #(
         s2a_exc_tval_q  <= s1_vaddr_full;
       end
 
-      // Zicbom CBO datapath & handshake
-      if (s1_valid_q && s1_is_cbo_q) begin
-        cbo_op_q   <= s1_cbo_op_q;
-        cbo_line_q <= dtlb_paddr_w_i[PADDR_WIDTH-1:6];
-        cbo_pc_q   <= s1_pc_q;
-      end
-      if (s1_cbo_ready) begin
+      // Zicbom CBO datapath & handshake (FF-only start from S2B after DTLB check!)
+      if (s2b_cbo_start) begin
+        cbo_op_q       <= s2b_cbo_op_q;
+        cbo_line_q     <= s2b_paddr_w_q[PADDR_WIDTH-1:6];
+        cbo_pc_q       <= s2b_pc_q;
         cbo_active_q   <= 1'b1;
         cbo_check_q    <= 1'b1;
         cbo_req_sent_q <= 1'b0;
@@ -943,7 +988,9 @@ module sukuna_agu_eu #(
       endcase
 
       // S2B snoop tracking (for LR)
-      if (s2b_valid_q && snoop_s2b_hit) begin
+      if ((agu_state_q == S_AGU_TLB_ISSUE) && is_tlb_reissue_req && l1d_req_ready_i) begin
+        s2b_snoop_hit_q <= snoop_s2b_hit;
+      end else if (s2b_valid_q && snoop_s2b_hit) begin
         s2b_snoop_hit_q <= 1'b1;
       end else if (s1_launch_s2 && s2b_free && !s2a_valid_q) begin
         s2b_snoop_hit_q <= snoop_s1_hit;
@@ -958,58 +1005,108 @@ module sukuna_agu_eu #(
         s2b_uncached_req_sent_q <= 1'b0;
       end
 
-      // S2A / S2B 2-entry FIFO valid/control update (s1_has_exc implies s2_empty=1 && !s1_launch_s2 && !s1_sc_go)
+      // S2A / S2B 2-entry FIFO valid/control update (100% FF-driven — ZERO DTLB CAM in S1 ctrl!)
       if (agu_s2_kill) begin
         s2a_valid_q     <= 1'b0;
+        s2a_spec_l1d_q  <= 1'b0;
         s2b_valid_q     <= 1'b0;
+        s2b_spec_l1d_q  <= 1'b0;
+        s2b_is_sc_q     <= 1'b0;
+        s2b_is_cbo_q    <= 1'b0;
         s2b_is_serial_q <= 1'b0;
+      end else if (agu_state_q == S_AGU_TLB_REPLAY) begin
+        s2b_spec_l1d_q <= 1'b0;
+        if (dtlb_hit_i) begin
+          s2b_tlb_hit_q       <= 1'b1;
+          s2b_tlb_fault_q     <= dtlb_fault_i;
+          s2b_tlb_acc_fault_q <= dtlb_acc_fault_i;
+          s2b_tlb_unc_q       <= dtlb_is_uncached_i;
+          s2b_paddr_w_q       <= dtlb_paddr_w_i;
+          store_paddr_w_q     <= dtlb_paddr_w_i;
+        end
       end else if (agu_state_q == S_AGU_IDLE) begin
-        if (s1_sc_go) begin
-          s2b_is_uncached_q  <= 1'b0;
-          s2b_is_lr_q        <= 1'b0;
-          s2b_is_alu_amo_q   <= 1'b0;
-          s2b_is_serial_q    <= 1'b1;
-          s2b_writes_fpr_q   <= 1'b0;
+        if (s2b_sc_start || s2b_cbo_start) begin
+          // SC / CBO passed FF DTLB check: hand off to S_AGU_SC or cbo_active_q
           s2a_valid_q        <= 1'b0;
           s2b_valid_q        <= 1'b0;
+          s2b_spec_l1d_q     <= 1'b0;
+          s2b_is_sc_q        <= 1'b0;
+          s2b_is_cbo_q       <= 1'b0;
+          s2b_is_serial_q    <= 1'b1;
+          s2b_writes_fpr_q   <= 1'b0;
         end else if (s2b_free && s2a_valid_q) begin
-          // Shift S2A -> S2B (always normal cached load/store)
+          // Shift S2A -> S2B (may be cached, uncached, fault, or TLB miss!)
           s2b_valid_q        <= 1'b1;
-          s2b_is_uncached_q  <= 1'b0;
+          s2b_spec_l1d_q     <= 1'b0;
           s2b_is_lr_q        <= 1'b0;
           s2b_is_alu_amo_q   <= 1'b0;
-          s2b_is_serial_q    <= 1'b0;
+          s2b_is_sc_q        <= 1'b0;
+          s2b_is_cbo_q       <= 1'b0;
+          s2b_is_amo_any_q   <= 1'b0;
+          s2b_is_serial_q    <= !s2a_tlb_ok;
           s2b_writes_fpr_q   <= s2a_writes_fpr_q;
+          s2b_tlb_hit_q      <= s2a_tlb_hit_q;
+          s2b_tlb_fault_q    <= s2a_tlb_fault_q;
+          s2b_tlb_acc_fault_q<= s2a_tlb_acc_fault_q;
+          s2b_tlb_unc_q      <= s2a_tlb_unc_q;
           s2a_valid_q        <= s1_launch_s2;
-        end else if (s2b_free && !s2a_valid_q) begin
-          s2a_valid_q <= 1'b0;
+          s2a_spec_l1d_q     <= s1_launch_cached;
           if (s1_launch_s2) begin
-            s2b_valid_q        <= 1'b1;
-            s2b_is_uncached_q  <= is_uncached;
-            s2b_is_lr_q        <= s1_is_lr;
-            s2b_is_alu_amo_q   <= s1_is_alu_amo;
-            s2b_is_serial_q    <= is_uncached || s1_is_serial_q;
-            s2b_writes_fpr_q   <= s1_writes_fpr;
+            s2a_tlb_hit_q       <= dtlb_hit_i;
+            s2a_tlb_fault_q     <= dtlb_fault_i;
+            s2a_tlb_acc_fault_q <= dtlb_acc_fault_i;
+            s2a_tlb_unc_q       <= dtlb_is_uncached_i;
+          end
+        end else if (s2b_free && !s2a_valid_q) begin
+          s2a_valid_q    <= 1'b0;
+          s2a_spec_l1d_q <= 1'b0;
+          if (s1_launch_s2) begin
+            s2b_valid_q         <= 1'b1;
+            s2b_spec_l1d_q      <= s1_launch_cached;
+            s2b_is_lr_q         <= s1_is_lr;
+            s2b_is_alu_amo_q    <= s1_is_alu_amo;
+            s2b_is_sc_q         <= s1_is_sc_q;
+            s2b_is_cbo_q        <= s1_is_cbo_q;
+            s2b_cbo_op_q        <= s1_cbo_op_q;
+            s2b_is_amo_any_q    <= s1_is_amo_any_q;
+            s2b_is_serial_q     <= s1_is_serial_q;
+            s2b_writes_fpr_q    <= s1_writes_fpr;
+            s2b_tlb_hit_q       <= dtlb_hit_i;
+            s2b_tlb_fault_q     <= dtlb_fault_i;
+            s2b_tlb_acc_fault_q <= dtlb_acc_fault_i;
+            s2b_tlb_unc_q       <= dtlb_is_uncached_i;
           end else begin
             s2b_valid_q     <= 1'b0;
+            s2b_spec_l1d_q  <= 1'b0;
+            s2b_is_sc_q     <= 1'b0;
+            s2b_is_cbo_q    <= 1'b0;
             s2b_is_serial_q <= 1'b0;
           end
         end else begin
-          // !s2b_free: S2B stays occupied, S1 can still launch into S2A
-          s2b_valid_q <= 1'b1;
+          // !s2b_free: S2B stays occupied, clear 1-cycle spec flags; S1 can still launch into S2A
+          s2b_valid_q    <= 1'b1;
+          s2b_spec_l1d_q <= 1'b0;
           if (s1_launch_s2) begin
-            s2a_valid_q <= 1'b1;
+            s2a_valid_q         <= 1'b1;
+            s2a_spec_l1d_q      <= s1_launch_cached;
+            s2a_tlb_hit_q       <= dtlb_hit_i;
+            s2a_tlb_fault_q     <= dtlb_fault_i;
+            s2a_tlb_acc_fault_q <= dtlb_acc_fault_i;
+            s2a_tlb_unc_q       <= dtlb_is_uncached_i;
+          end else begin
+            s2a_spec_l1d_q <= 1'b0;
           end
         end
       end
 
-      // Decoupled S2B datapath capture (free of DTLB hit/fault & s1_launch_s2/s1_sc_go)
-      if ((agu_state_q == S_AGU_IDLE) && s2b_free && !(s2b_valid_q && s2b_is_serial_q)) begin
+      // Decoupled S2B datapath capture (free of DTLB hit/fault & s1_launch_s2)
+      if ((agu_state_q == S_AGU_IDLE) && s2b_free && !(s2b_valid_q && s2b_is_serial_q) && !s2b_sc_start && !s2b_cbo_start) begin
         if (s2a_valid_q) begin
           s2b_pc_q            <= s2a_pc_q;
           s2b_is_word_amo_q   <= 1'b0;
           s2b_rd_gpr_nz_q     <= s2a_rd_gpr_nz_q;
           s2b_op_q            <= s2a_op_q;
+          s2b_byte_en_q       <= s2a_byte_en_q;
           s2b_rd_q            <= s2a_rd_q;
           s2b_addr_lsb_q      <= s2a_addr_lsb_q;
           s2b_sign_byte_idx_q <= s2a_sign_byte_idx_q;
@@ -1020,8 +1117,11 @@ module sukuna_agu_eu #(
           s2b_b1_hi_sel_q     <= s2a_b1_hi_sel_q;
           s2b_h1_hi_sel_q     <= s2a_h1_hi_sel_q;
           s2b_w1_one_q        <= s2a_w1_one_q;
+          s2b_paddr_w_q       <= s2a_paddr_w_q;
+          store_paddr_w_q     <= s2a_paddr_w_q;
           s2b_vaddr_q         <= s2a_vaddr_q;
           s2b_is_store_amo_q  <= s2a_is_store_amo_q;
+          s2b_wdata_q         <= s2a_wdata_q;
         end else begin
           store_paddr_w_q     <= dtlb_paddr_w_i;
           amo_wdata_q         <= s1_wdata_q;
@@ -1054,6 +1154,7 @@ module sukuna_agu_eu #(
         s2a_rd_gpr_nz_q     <= s1_rd_gpr_nz_q;
         s2a_writes_fpr_q    <= s1_writes_fpr;
         s2a_op_q            <= s1_op_q;
+        s2a_byte_en_q       <= s1_byte_en_q;
         s2a_rd_q            <= s1_rd_q;
         s2a_addr_lsb_q      <= s1_addr_lsb_q;
         s2a_sign_byte_idx_q <= s1_sign_byte_idx;
@@ -1064,50 +1165,35 @@ module sukuna_agu_eu #(
         s2a_b1_hi_sel_q     <= s1_b1_hi_sel;
         s2a_h1_hi_sel_q     <= s1_h1_hi_sel;
         s2a_w1_one_q        <= s1_w1_one;
+        s2a_paddr_w_q       <= dtlb_paddr_w_i;
         s2a_vaddr_q         <= s1_vaddr_full;
         s2a_is_store_amo_q  <= s1_is_store_amo_q;
+        s2a_wdata_q         <= s1_wdata_q;
       end
 
-      // S0_SKID & S1 Valid/Fault Control Update (Condition 1: kill beats accept!)
+      // S0_SKID & S1 Valid Control Update (100% FF-driven — ZERO DTLB CAM!)
       if (agu_kill_active) begin
         s0_valid_q      <= 1'b0;
         s1_valid_q      <= 1'b0;
         s1_l1d_elig_q   <= 1'b0;
-        s1_dtlb_fault_q <= 1'b0;
       end else begin
         if (s0_valid_q) begin
           if (!s1_valid_q || s1_clear_now) begin
-            s0_valid_q          <= 1'b0;
-            s1_valid_q          <= 1'b1;
-            s1_l1d_elig_q       <= s0_l1d_elig_q;
-            s1_dtlb_fault_q     <= 1'b0;
-            s1_dtlb_acc_fault_q <= 1'b0;
-          end else if (s1_dtlb_fault_now) begin
-            s1_dtlb_fault_q     <= 1'b1;
-            s1_dtlb_acc_fault_q <= dtlb_acc_fault_i;
-            s1_l1d_elig_q       <= 1'b0;
+            s0_valid_q    <= 1'b0;
+            s1_valid_q    <= 1'b1;
+            s1_l1d_elig_q <= s0_l1d_elig_q;
           end
         end else begin
           if (!s1_valid_q || s1_clear_now) begin
             if (ex_accept_now) begin
-              s1_valid_q          <= 1'b1;
-              s1_l1d_elig_q       <= req_l1d_elig;
-              s1_dtlb_fault_q     <= 1'b0;
-              s1_dtlb_acc_fault_q <= 1'b0;
+              s1_valid_q    <= 1'b1;
+              s1_l1d_elig_q <= req_l1d_elig;
             end else begin
-              s1_valid_q          <= 1'b0;
-              s1_l1d_elig_q       <= 1'b0;
-              s1_dtlb_fault_q     <= 1'b0;
+              s1_valid_q    <= 1'b0;
+              s1_l1d_elig_q <= 1'b0;
             end
-          end else begin
-            if (ex_accept_now) begin
-              s0_valid_q <= 1'b1;
-            end
-            if (s1_dtlb_fault_now) begin
-              s1_dtlb_fault_q     <= 1'b1;
-              s1_dtlb_acc_fault_q <= dtlb_acc_fault_i;
-              s1_l1d_elig_q       <= 1'b0;
-            end
+          end else if (ex_accept_now) begin
+            s0_valid_q <= 1'b1;
           end
         end
       end
@@ -1153,7 +1239,7 @@ module sukuna_agu_eu #(
         s0_orig_wdata_q   <= req_wdata_i;
       end
 
-      // AMO / SC FSM
+      // AMO / SC / TLB-Replay FSM
       case (agu_state_q)
         S_AGU_IDLE: begin
           if (sc_failed_q) begin
@@ -1161,8 +1247,10 @@ module sukuna_agu_eu #(
           end
           if (s2b_fin_now && s2b_is_alu_amo_q && !s2b_resp_err) begin
             agu_state_q <= S_AGU_ALU;
-          end else if (s1_sc_go) begin
+          end else if (s2b_sc_start) begin
             agu_state_q <= S_AGU_SC;
+          end else if (s2b_tlb_miss_go) begin
+            agu_state_q <= S_AGU_TLB_REPLAY;
           end
         end
 
@@ -1192,11 +1280,27 @@ module sukuna_agu_eu #(
             amo_req_sent_q <= 1'b1;
           end
         end
+
+        S_AGU_TLB_REPLAY: begin
+          if (agu_s2_kill) begin
+            agu_state_q <= S_AGU_IDLE;
+          end else if (dtlb_hit_i) begin
+            agu_state_q <= S_AGU_TLB_ISSUE;
+          end
+        end
+
+        S_AGU_TLB_ISSUE: begin
+          if (agu_s2_kill || !is_tlb_reissue_req || l1d_req_ready_i) begin
+            agu_state_q <= S_AGU_IDLE;
+          end
+        end
+
+        default: agu_state_q <= S_AGU_IDLE;
       endcase
     end
   end
 
-  wire _unused = &{1'b0, dtlb_fault_i, l1d_miss_stall_i, killed_younger_cnt, 1'b0};
+  wire _unused = &{1'b0, dtlb_cached_ok_i, l1d_miss_stall_i, killed_younger_cnt, 1'b0};
 
 `ifndef SYNTHESIS
 `ifndef DISABLE_EQ_MON
@@ -1234,15 +1338,15 @@ module sukuna_agu_eu #(
         $display("ERROR [agu_eu] S2 FIFO overflow: s2a=1 s2b=1 s2b_fin=0 s1_launch_s2=1");
         $fatal(1, "agu_eu S2 FIFO overflow");
       end
-      if (uncached_req_valid_o && (s1_has_exc || s2b_err_kill)) begin
+      if (uncached_req_valid_o && (!s2b_tlb_hit_q || s2b_tlb_fault_q || !s2b_tlb_unc_q || s2b_is_amo_any_q || s2b_is_cbo_q || s2b_err_kill)) begin
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
-        $display("ERROR [agu_eu] uncached_req_valid_o active with s1_has_exc=%0b s2b_err_kill=%0b",
-                 s1_has_exc, s2b_err_kill);
-        $fatal(1, "agu_eu uncached_req_valid_o kill equivalence failed");
+        $display("ERROR [agu_eu] uncached_req_valid_o active on invalid/non-uncached S2B: hit=%0b flt=%0b unc=%0b amo=%0b cbo=%0b",
+                 s2b_tlb_hit_q, s2b_tlb_fault_q, s2b_tlb_unc_q, s2b_is_amo_any_q, s2b_is_cbo_q);
+        $fatal(1, "agu_eu uncached_req_valid_o post-FF check failed");
       end
       if (s1_has_exc && l1d_req_valid_o) begin
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
-        $display("ERROR [agu_eu] s1_has_exc active with l1d_req_valid_o=1");
+        $display("ERROR [agu_eu] s1_has_exc (misaligned) active with l1d_req_valid_o=1");
         $fatal(1, "agu_eu s1_has_exc l1d_req_valid_o equivalence failed");
       end
     end

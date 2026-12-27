@@ -207,8 +207,8 @@ int main(int argc, char **argv) {
       s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
       s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
       s1_s2      = ex->u_agu_eu__DOT__s1_launch_s2;
-      s1_cbo     = ex->u_agu_eu__DOT__s1_cbo_ready;
-      s1_sc      = ex->u_agu_eu__DOT__s1_is_sc;
+      s1_cbo     = 0;
+      s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;
@@ -258,8 +258,8 @@ int main(int argc, char **argv) {
       s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
       s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
       s1_s2      = ex->u_agu_eu__DOT__s1_launch_s2;
-      s1_cbo     = ex->u_agu_eu__DOT__s1_cbo_ready;
-      s1_sc      = ex->u_agu_eu__DOT__s1_is_sc;
+      s1_cbo     = 0;
+      s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;

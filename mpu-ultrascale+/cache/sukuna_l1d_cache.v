@@ -35,6 +35,8 @@ module sukuna_l1d_cache #(
   input  wire [PADDR_WIDTH-1:2]     mem_paddr_w_i,
   input  wire [XLEN-1:0]            mem_wdata_i,
   input  wire                       agu_kill_younger_i,
+  input  wire                       l1d_cancel_req_i,
+  input  wire                       l1d_cancel_rep_i,
   output wire                       mem_req_ready_o,
   output wire                       mem_resp_valid_o,
   output wire [XLEN-1:0]            mem_rdata_o,
@@ -131,6 +133,8 @@ module sukuna_l1d_cache #(
   reg [7:0]             req_byte_en_q;
   reg [PADDR_WIDTH-1:2] req_paddr_w_q;
   reg [XLEN-1:0]        req_wdata_q;
+  reg                   spec_in_req_q;
+  reg                   spec_in_rep_q;
 
   // 1-Entry Replay Buffer (captures younger accepted req when S2 misses; re-looked up on S_IDLE)
   reg                   rep_valid_q;
@@ -180,9 +184,14 @@ module sukuna_l1d_cache #(
   wire req_is_amo_rw = (req_op_q >= `AMO_SWAP && req_op_q <= `AMO_MAXU);
   wire req_is_atomic = req_is_lr || req_is_sc || req_is_amo_rw;
 
-  // Immediate younger-than-fault kill (Condition 1: blocks sbuf_push, accept, req/rep)
+  // Immediate younger-than-fault kill & speculative DTLB-invalid cancel (exact slot tracked in L1D!)
   wire l1d_err_kill_now = refill_done_q && refill_err_q;
   wire l1d_kill_now     = l1d_err_kill_now || agu_kill_younger_i;
+  wire spec_cancel_any  = l1d_cancel_req_i || l1d_cancel_rep_i;
+  wire cancel_req_now   = spec_cancel_any && spec_in_req_q;
+  wire cancel_rep_now   = spec_cancel_any && spec_in_rep_q;
+  wire req_kill_now     = l1d_kill_now || cancel_req_now;
+  wire rep_kill_now     = l1d_kill_now || cancel_rep_now;
 
   // --------------------------------------------------------------------------
   // 4-Entry Store Buffer FIFO (Write-Through to L2; No-Write-Allocate on Store Miss)
@@ -194,7 +203,7 @@ module sukuna_l1d_cache #(
   wire sbuf_empty = (sbuf_count_q == 3'd0);
   wire sbuf_full  = (sbuf_count_q == 3'd4);
   wire [2:0] sbuf_inflight = sbuf_count_q + {2'd0, req_valid_q && req_write_q} + {2'd0, rep_valid_q && rep_write_q};
-  wire sbuf_push  = (state_q == S_IDLE) && req_valid_q && req_write_q && !sbuf_full && !l1d_kill_now;
+  wire sbuf_push  = (state_q == S_IDLE) && req_valid_q && req_write_q && !sbuf_full && !req_kill_now;
   wire sbuf_pop   = !sbuf_empty && l2_req_ready_i;
 
   wire [109:0] sbuf_head = sbuf_mem_q[sbuf_rptr_q];
@@ -241,7 +250,7 @@ module sukuna_l1d_cache #(
   wire wr_haz_rep   = !rep_write_q && wr_pipe_busy_q &&
                       (sw_idx_q == rep_idx) && (sw_dw_q == rep_dw);
 
-  wire rep_promote  = (state_q == S_IDLE) && !req_valid_q && rep_valid_q && !l1d_kill_now && !wr_haz_rep;
+  wire rep_promote  = (state_q == S_IDLE) && !req_valid_q && rep_valid_q && !rep_kill_now && !wr_haz_rep;
 
   // Break AGU->L1D->AGU combinational round-trip: agu_kill_younger_i already suppresses
   // mem_req_valid_i in AGU, so gate accept_req only (keep mem_req_ready_o free of agu_kill_younger_i).
@@ -400,7 +409,7 @@ module sukuna_l1d_cache #(
   // 8-Beat Refill and Atomic State Machine (No MSHR; S_REFILL_REQ waits for sbuf_empty)
   // --------------------------------------------------------------------------
   wire demand_miss = (state_q == S_IDLE) && req_valid_q && !req_write_q &&
-                     (!req_is_atomic || atomic_ready) && !any_hit && !l1d_kill_now;
+                     (!req_is_atomic || atomic_ready) && !any_hit && !req_kill_now;
 
   wire [WAY_BITS-1:0] victim_ptr_next =
     (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
@@ -423,6 +432,8 @@ module sukuna_l1d_cache #(
       refill_rdata64_q   <= 64'd0;
       refill_paddr_w_q   <= {(PADDR_WIDTH-2){1'b0}};
       req_valid_q        <= 1'b0;
+      spec_in_req_q      <= 1'b0;
+      spec_in_rep_q      <= 1'b0;
       req_write_q        <= 1'b0;
       req_op_q           <= 4'd0;
       req_byte_en_q      <= 8'd0;
@@ -447,8 +458,8 @@ module sukuna_l1d_cache #(
       resp_err_q         <= 1'b0;
       refill_err_q       <= 1'b0;
     end else begin
-      // Registered Stage-3 response outputs (pure FF boundary to u_agu_eu)
-      resp_valid_q <= req_complete_now && !agu_kill_younger_i;
+      // Registered Stage-3 response outputs (pure FF boundary to u_agu_eu; keep l1d_err_kill_now reporting!)
+      resp_valid_q <= req_complete_now && !agu_kill_younger_i && !cancel_req_now;
       resp_err_q   <= refill_done_q && refill_err_q;
       if (req_valid_q || refill_done_q) begin
         resp_rdata_q <= resp_rdata_comb;
@@ -461,30 +472,47 @@ module sukuna_l1d_cache #(
       sw_be_q        <= req_byte_en_q;
       sw_wdata_q     <= req_wdata_q;
 
-      // Atomic lock management (release on drain completion OR refill bus error!)
-      if (accept_req && req_is_amo_rw_s1) begin
+      // Atomic lock management (release on kill/spec-cancel, drain completion, OR refill bus error!)
+      if (req_kill_now) begin
+        amo_rw_pend_q <= 1'b0;
+      end else if (accept_req && req_is_amo_rw_s1) begin
         amo_rw_pend_q <= 1'b1;
       end else if (amo_drain_done || (refill_done_q && refill_err_q)) begin
         amo_rw_pend_q <= 1'b0;
       end
 
-      // Single final LUT3 on mem_req_valid_i -> amo_lock_q/D (cuts DTLB -> amo_lock_q by 2 LUT5 levels!)
-      amo_lock_q <= mem_req_valid_i ? amo_lock_if_v1 : amo_lock_if_v0;
+      // Release amo_lock_q immediately on kill or speculative AMO cancel
+      amo_lock_q <= req_kill_now ? 1'b0 :
+                    mem_req_valid_i ? amo_lock_if_v1 : amo_lock_if_v0;
 
-      // Stage 1 -> Stage 2 / Replay valid control (kill beats accept!)
+      // Stage 1 -> Stage 2 / Replay valid control (kill / cancel beats accept!)
+      spec_in_req_q <= 1'b0;
+      spec_in_rep_q <= 1'b0;
       if (l1d_kill_now) begin
         req_valid_q <= 1'b0;
         rep_valid_q <= 1'b0;
+      end else if (cancel_req_now) begin
+        req_valid_q <= 1'b0;
+        if (cancel_rep_now) begin
+          rep_valid_q <= 1'b0;
+        end
       end else if (rep_promote) begin
         req_valid_q <= 1'b1;
         rep_valid_q <= 1'b0;
       end else if (req_valid_q && !req_complete_now) begin
         req_valid_q <= 1'b1;
-        if (accept_req) begin
-          rep_valid_q <= 1'b1;
+        if (cancel_rep_now) begin
+          rep_valid_q <= 1'b0;
+        end else if (accept_req) begin
+          rep_valid_q   <= 1'b1;
+          spec_in_rep_q <= 1'b1;
         end
       end else begin
-        req_valid_q <= accept_req;
+        req_valid_q   <= accept_req;
+        spec_in_req_q <= accept_req;
+        if (cancel_rep_now) begin
+          rep_valid_q <= 1'b0;
+        end
       end
 
       // Decoupled datapath capture (zero DTLB / agu_kill_younger_i on 114-bit CEs)

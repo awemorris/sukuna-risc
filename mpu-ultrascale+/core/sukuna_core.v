@@ -106,6 +106,8 @@ module sukuna_core #(
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1d_paddr_w;
   wire [NUM_HARTS*XLEN-1:0]            l1d_wdata;
   wire [NUM_HARTS-1:0]                 agu_kill_younger;
+  wire [NUM_HARTS-1:0]                 l1d_cancel_req;
+  wire [NUM_HARTS-1:0]                 l1d_cancel_rep;
   wire [NUM_HARTS-1:0]                 l1d_req_ready;
   wire [NUM_HARTS-1:0]                 l1d_resp_valid;
   wire [NUM_HARTS*XLEN-1:0]            l1d_rdata;
@@ -342,6 +344,8 @@ module sukuna_core #(
         .l1d_paddr_w_o         (l1d_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1d_wdata_o           (l1d_wdata[h*XLEN +: XLEN]),
         .agu_kill_younger_o    (agu_kill_younger[h]),
+        .l1d_cancel_req_o      (l1d_cancel_req[h]),
+        .l1d_cancel_rep_o      (l1d_cancel_rep[h]),
         .l1d_req_ready_i       (l1d_req_ready[h]),
         .l1d_resp_valid_i      (l1d_resp_valid[h]),
         .l1d_rdata_i           (l1d_rdata[h*XLEN +: XLEN]),
@@ -456,6 +460,8 @@ module sukuna_core #(
     .mem_paddr_w_i        (l1d_paddr_w),
     .mem_wdata_i          (l1d_wdata),
     .agu_kill_younger_i   (agu_kill_younger),
+    .l1d_cancel_req_i     (l1d_cancel_req),
+    .l1d_cancel_rep_i     (l1d_cancel_rep),
     .mem_req_ready_o      (l1d_req_ready),
     .mem_resp_valid_o     (l1d_resp_valid),
     .mem_rdata_o          (l1d_rdata),
@@ -498,6 +504,15 @@ module sukuna_core #(
     for (eq_h = 0; eq_h < NUM_HARTS; eq_h = eq_h + 1) begin : gen_eq_kill
       always @(posedge clk_i) begin
         if (rst_ni) begin
+          if (l1d_cancel_req[eq_h] &&
+              (u_l1_subsys.gen_l1_caches[eq_h].u_l1d.sbuf_push ||
+               u_l1_subsys.gen_l1_caches[eq_h].u_l1d.demand_miss)) begin
+            $display("ERROR [sukuna_core] hart=%0d l1d_cancel_req leaked sbuf_push=%0b demand_miss=%0b",
+                     eq_h,
+                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.sbuf_push,
+                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.demand_miss);
+            $fatal(1, "sukuna_core l1d_cancel_req leak failed");
+          end
           if (gen_threads[eq_h].u_thread.u_stage_ex.u_agu_eu.s1_has_exc &&
               (u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q ||
                u_l1_subsys.gen_l1_caches[eq_h].u_l1d.rep_valid_q ||
