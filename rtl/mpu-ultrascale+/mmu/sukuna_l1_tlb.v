@@ -331,6 +331,26 @@ module sukuna_l1_tlb #(
   wire _unused_tlb = &{1'b0, mstatus_sum_i, mstatus_mxr_i, is_store_i, 1'b0};
 
 `ifndef SYNTHESIS
+  // Software that follows the SFENCE.VMA rules never leaves two entries that
+  // translate one page differently. A test that breaks the rules on purpose
+  // turns this off with +tlb_alias
+  integer ma, mb;
+  always @(posedge clk_i) begin
+    if (rst_ni && lookup_valid_nostall_i && !is_bare && !$test$plusargs("tlb_alias")) begin
+      for (ma = 0; ma < NUM_ENTRIES; ma = ma + 1) begin
+        for (mb = ma + 1; mb < NUM_ENTRIES; mb = mb + 1) begin
+          if (match_vec[ma] && match_vec[mb] &&
+              ((entry_ppn_q[ma] !== entry_ppn_q[mb]) || (entry_perm_q[ma] !== entry_perm_q[mb]))) begin
+            $display("ERROR [l1_tlb IS_ITLB=%0d] entries %0d and %0d match vaddr %h: ppn %h/%h perm %b/%b",
+                     IS_ITLB, ma, mb, vaddr_full, entry_ppn_q[ma], entry_ppn_q[mb],
+                     entry_perm_q[ma], entry_perm_q[mb]);
+            $fatal(1, "l1_tlb: entries of one page disagree");
+          end
+        end
+      end
+    end
+  end
+
 `ifndef DISABLE_EQ_MON
   wire eq_cached_ok_ref = is_bare ? bare_is_ddr
                                   : (canonical_ok && !fault_hold_match && cam_is_ddr && !(|match_fault_vec));

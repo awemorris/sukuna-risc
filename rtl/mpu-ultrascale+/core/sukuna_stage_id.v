@@ -798,8 +798,9 @@ module sukuna_stage_id #(
                           sel_l1_rs1_comb  == FWD_MA_WB, sel_l0_rs2_comb  == FWD_MA_WB,
                           sel_l0_rs1_comb  == FWD_MA_WB};
 
-  // The EX bypass matches against compares of the decoded source numbers.
-  // They may differ only for a slot whose instruction has a fetch fault
+  // The EX bypass matches against compares of the decoded source numbers. A
+  // slot whose instruction has a fetch fault never uses its operands and has
+  // no source flags, so it must select no bypass
   wire [3:0] src_int = {l1_rs2_hit_int, l1_rs1_hit_int, l0_rs2_hit_int, l0_rs1_hit_int};
   wire [3:0] src_al  = {l1_rs2_hit_al,  l1_rs1_hit_al,  l0_rs2_hit_al,  l0_rs1_hit_al};
   wire [4:0] chk_rs [0:3];
@@ -815,8 +816,11 @@ module sukuna_stage_id #(
       assign chk_al[cs]  = (chk_rs[cs] != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == chk_rs[cs]);
     end
   endgenerate
-  wire [3:0] chk_skip = {{2{if2_fault1_i || if2_acc_fault1_i || !eff_s1_valid}},
-                        {2{if2_fault0_i || if2_acc_fault0_i || !eff_s0_valid}}};
+  wire [3:0] chk_flt  = {{2{(if2_fault1_i || if2_acc_fault1_i) && eff_s1_valid}},
+                        {2{(if2_fault0_i || if2_acc_fault0_i) && eff_s0_valid}}};
+  wire [3:0] chk_skip = {{2{!eff_s1_valid}}, {2{!eff_s0_valid}}} | chk_flt;
+  wire [3:0] src_sel  = {sel_l1_rs2_comb != FWD_NONE, sel_l1_rs1_comb != FWD_NONE,
+                         sel_l0_rs2_comb != FWD_NONE, sel_l0_rs1_comb != FWD_NONE};
 
   reg [63:0] eq_lu_checks_q;
   always @(posedge clk_i or negedge rst_ni) begin
@@ -835,6 +839,10 @@ module sukuna_stage_id #(
         $display("ERROR [stage_id]: bypass match int=%b exp=%b al=%b exp=%b valid=%b%b miss=%b%b",
                  src_int, chk_int, src_al, chk_al, if2_valid1_i, if2_valid0_i, if2_s1_miss_i, if2_s0_miss_i);
         $fatal(1, "stage_id bypass match equivalence failed");
+      end
+      if ((src_sel & chk_flt) != 4'd0) begin
+        $display("ERROR [stage_id]: bypass selected for a fetch fault slot sel=%b flt=%b", src_sel, chk_flt);
+        $fatal(1, "stage_id bypass selected for a faulted instruction");
       end
       if (!flush_i && !stall_i) begin
         eq_lu_checks_q <= eq_lu_checks_q + 64'd1;
