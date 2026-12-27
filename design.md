@@ -1,42 +1,49 @@
 # Sukuna-RISC アーキテクチャ詳細設計書 (design.md)
 
-本ドキュメントは、[README.md](file:///home/awe/sukuna-risc/README.md) で定義された基本コンセプト（RV64GC, 3-SMT, 非対称デュアルイシュー, L1/L2キャッシュ, MMU）に基づき、RTL実装に必要となる詳細ブロック、制御シグナル、データパス結線、パイプライン制御アルゴリズム、ストール・バブル挙動、およびシステム全体の統合ブロック図を定義します。
+本ドキュメントは、Sukuna-RISC の基本コンセプト（RV64G, multi-core（1 core に 1 hart）, 共有 FPU, 非対称デュアルイシュー, L1/L2キャッシュ, Sv39 MMU）に基づき、RTL実装に必要となる詳細ブロック、制御シグナル、データパス結線、パイプライン制御アルゴリズム、ストール・バブル挙動、およびシステム全体の統合ブロック図を定義します。
 
 ---
 
 ## 1. 全体アーキテクチャ概要
 
-Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T3）構成のインオーダー 3-SMT プロセッサです。
+Sukuna-RISC は、3-core（1 core に 1 hart、mp1 の実装は 2 core）、共有 FPU のインオーダープロセッサです。パイプライン、レジスタ、CSR、整数の演算器、AGU、L1I・L1D、L1 の TLB は hart ごとに持ち、FPU、L2 TLB、Page Table Walker、L2 キャッシュを全 hart で共有します。
 
 ### 主要パラメータ
 - **ISA**: RISC-V RV64G (RV64I, M, A, F, D, Zicsr, Zifencei, 32-bit fixed-length)
-- **Harts (Threads)**: 3 Harts
-  - **Hart 0 (T1: Kernel)**: OSカーネル、ドライバ、外部割り込み処理
-  - **Hart 1 (T2: Foreground)**: アプリケーションメインスレッド
-  - **Hart 2 (T3: Background)**: バックグラウンドサービス、ワーカースレッド
-- **パイプライン段数**: 7段インオーダー（各スレッド独立フロントエンド〜EX）
+  - **命令長は 32 bit 固定**: 圧縮命令（C 拡張）には、設計上の判断として対応しません。
+    - 圧縮命令は命令キャッシュへの圧力を緩める技術であり、その効果は主に高性能なプロセッサで活きると捉えています。インオーダー 2 命令発行の本設計では、命令キャッシュへの圧力は比較的小さいと考えました。
+    - 対応するにはフェッチ段またはデコード段に可変長の命令の切り出しと展開が必要で、段数の増加や動作周波数の低下を招く可能性があります。
+    - 以上から、消費電力と規模を抑えることを重視する本設計には、固定長の命令の方が合うと判断しました。
+- **Cores / Harts**: 3 cores（1 core に 1 hart、計 3 Harts）
+  - **Hart 0 (Kernel)**: OSカーネル、ドライバ、外部割り込み処理
+  - **Hart 1 (Foreground)**: アプリケーションメインスレッド
+  - **Hart 2 (Background)**: バックグラウンドサービス、ワーカースレッド
+  - ※mp1 の実装は 2 hart（L1D は 16 KB × 2）。
+- **パイプライン段数**: 7段インオーダー（各 core 独立のフロントエンド〜EX）
   - `IF1` $\to$ `IF2` $\to$ `ID1` $\to$ `ID2` $\to$ `ID3` $\to$ `EX` $\to$ `WB`
+  - ※`IF1b` の `IF2` への統合は未実装。
 - **イシュー方式**: レーン固定型 非対称デュアルイシュー (In-order Dual-Lane with EX Enable Control)
   - **Lane 0**: 常にプログラム順序の先行命令 (`inst0`, Older)
   - **Lane 1**: 常にプログラム順序の後続命令 (`inst1`, Younger)
   - **EX内部イネーブル制御**: EXユニット（INT-EU, MA-EU）は両レーンから配線を受け、1-bit イネーブル信号で駆動（データパスのスワップ MUX を完全排除）
   - 同時発行ペア: `INT + MA` または `MA + INT`（依存関係・ハザードなし、MA-EU非ストール時）
+  - ※`MA` $\to$ `INT` の同時発行は未実装。
 - **キャッシュ階層**:
   - パラメータ化 N-way セットアソシアティブ ($2 \le N \le 32$)
-  - L1I: 48KB (各スレッド専用 16KB × 3, デフォルト 4-way)
-  - L1D: 48KB (各スレッド専用 16KB × 3, デフォルト 4-way, 8-bit バイトイネーブル対応)
+  - L1I: 48KB (各 core 専用 16KB × 3, デフォルト 4-way)
+  - L1D: 48KB (各 core 専用 16KB × 3, デフォルト 4-way, 8-bit バイトイネーブル対応)
   - L2: 256KB (共有, デフォルト 8-way)
   - 物理アドレス幅 (`PADDR_WIDTH`): `config.mk` で 32〜40 bit を設定可能。タグ幅は動的計算 ($\text{TAG\_WIDTH} = \text{PADDR\_WIDTH} - \text{INDEX\_BITS} - 6$)
   - モジュール間アドレス配線: 下位2ビット削り（`[PADDR_WIDTH-1:2]` ワードアドレス）の全面採用
 - **MMU**:
-  - L1-ITLB: 8エントリ (各スレッド専用, 1-cycle, ワードアドレス変換)
-  - L1-DTLB: 8エントリ (各スレッド専用, 1-cycle, ワードアドレス変換)
+  - L1-ITLB: 8エントリ (各 core 専用, 1-cycle, ワードアドレス変換)
+  - L1-DTLB: 8エントリ (各 core 専用, 1-cycle, ワードアドレス変換)
   - Shared L2-TLB: 256エントリ (共有)
   - Shared PTW: ハードウェアページテーブルウォーカー (共有)
 
 ---
 
-## 2. スレッドパイプライン詳細設計 (Pipeline Stages & Dual-Lane Control)
+## 2. core のパイプライン詳細設計 (Pipeline Stages & Dual-Lane Control)
 
 高周波動作（FPGA 500MHz / ASIC 1.5GHz）を達成するため、パイプラインは `IF1 -> IF2 -> ID1 -> ID2 -> ID3 -> EX -> WB` の7段構成とし、各段の責務を厳密に分離します。
 
@@ -63,6 +70,7 @@ Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T
   - **MA-EU**: Lane 0 と Lane 1 の両方から入力を受領。`ma_en_l0` または `ma_en_l1` で駆動。
   - **`[INT, MA]` 発行時**: `int_en_l0 = 1`, `ma_en_l1 = 1`
   - **`[MA, INT]` 発行時**: `ma_en_l0 = 1`, `int_en_l1 = 1`
+    - ※`MA` $\to$ `INT` の同時発行は未実装。
 
 #### コミットと例外処理（Precise Exception）の自然な成立
 Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定されているため：
@@ -74,12 +82,13 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
 
 #### ① IF1 (Instruction Fetch 1)
 - **PC Generation**: 分岐予測、例外/トラップリダイレクト、または通常インクリメント (+4 / +8) によるフェッチPC決定。
+  - ※動的な分岐予測（BPU）は未実装。
 - **L1-ITLB & L1I Access**: L1-ITLB での仮想アドレス変換（1サイクル）と L1I キャッシュタグ/データアレイのアクセス開始。
+  - ※`IF1b` の `IF2` への統合は未実装。
 
 #### ② IF2 (Instruction Fetch 2)
-- **Fetch Buffer & RVC Expansion**: 
+- **Fetch Buffer**:
   - L1I から返された命令データ（64bitまたは32bit）を受信。
-  - RV64C 圧縮命令（16bit）を 32bit 基本命令へインライン展開。
   - プログラム順序における先行命令 `inst0` と後続命令 `inst1` を抽出。
 
 #### ③ ID1 (Instruction Decode 1) — 高速レジスタ要求 & 基本デコード
@@ -101,7 +110,7 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
     - `inst0 = INT, inst1 = MA`: `inst1.rs1 != inst0.rd` かつ `inst1.rs2 != inst0.rd`（RAWなし）
     - `inst0 = MA, inst1 = INT`: `inst1.rs1 != inst0.rd` かつ `inst1.rs2 != inst0.rd`（RAWなし）かつ `inst0.rd != inst1.rd`（WAWなし）
   - **MEM -> INT 依存時の同時発行抑止（EXストール配線排除アーキテクチャ）**:
-    - MA (Load) はメモリアクセスレイテンシが 3 サイクル（ADDR $\to$ MA1 $\to$ MA2）を要します。
+    - MA (Load) はメモリアクセスレイテンシが 4 サイクル（ADDR $\to$ MA1 $\to$ MA2 $\to$ ALN）を要します。
     - もし後続の INT が先行 MEM のロード結果レジスタ（`rd0`）を使用する場合、これらを同時発行してしまうと、EX段において先行 MEM のデータが返るまでの間、INT側のみを局所的にストールさせる必要があります。
     - しかし、EX段内部に INT-EU のみを選択的に停止させるストール制御パスや、L1Dキャッシュ出力から ALU 入力へ直接引き回す専用クロスフォワーディング MUX 配線を設けると、配線混雑度が極度に悪化し、ASIC 1.5GHz（$T_{\text{clk}} = 667\,\text{ps}$）のタイミング収束の重大なボトルネックとなります。
     - そこで本設計では、**「後続 INT が先行 MEM の結果を使用する場合、ID2段で同時発行を完全に不許可とし、先行 MEM のみを単独発行する」** 設計を採用します。
@@ -111,6 +120,7 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
 #### ⑤ ID3 (Instruction Decode 3) — バイパス解決 & EX直結
 - **フォワーディング (Bypass) 注入**:
   - EX段およびWB段から戻る最新バイパスデータを適用。
+  - ロード結果は、ALN 段で整列・符号拡張して ALN/WB レジスタに入れたデータを、次のサイクルにここで注入する。L1D 出力から ALU 入力への直接のバイパスは設けない。
 - **EX段への直結供給**:
   - Lane 0 のオペランド群は INT-EU と MA-EU の Lane 0 入力ポートへ直結。
   - Lane 1 のオペランド群は INT-EU と MA-EU の Lane 1 入力ポートへ直結。
@@ -118,12 +128,17 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
 
 #### ⑥ EX (Execution)
 - **INT-EU**: `int_en_l0` が有効なら Lane 0 を、`int_en_l1` が有効なら Lane 1 を演算（1-cycle）。
-- **MA-EU**: `ma_en_l0` が有効なら Lane 0 を、`ma_en_l1` が有効なら Lane 1 を実行（3-cycle: ADDR $\to$ MA1 $\to$ MA2 $\to$ WB直結）。
-  - **ADDR (Cycle 1)**: 64bit 実効アドレス加算 (`base + offset`)。
-  - **MA1 (Cycle 2)**: L1-DTLB アドレス変換 ＋ L1D キャッシュ要求投入。
-  - **MA2 (Cycle 3)**: L1D BRAM 読み出し待機（レイテンシ待機段） $\to$ L1D 出力レジスタで同期ラッチ。
-  - **WB (Cycle 4)**: L1D のバッファ出力を直接 WB 段へ配線し、バイトアライメント（シフト）・符号拡張を行って RegFile へ書き込み。
+  - ※今の実装では単サイクル ALU 1-cycle、整数乗算 `MUL_LAT=5` サイクル。
+- **MA-EU**: `ma_en_l0` が有効なら Lane 0 を、`ma_en_l1` が有効なら Lane 1 を実行（ADDR → MA1 → MA2 → ALN → WB）。各段は 1 サイクルで、ストールの時を除き、1 命令は 1 段に 1 サイクルだけ留まる。ヒットが続く時は毎サイクル 1 命令を受け付ける。
+  - **ADDR (Cycle 1)**: 64bit 実効アドレス加算 (`base + offset`)、バイトイネーブル生成、ストアデータ整列、アラインメント検査。
+  - **MA1 (Cycle 2)**: L1-DTLB アドレス変換と、L1D のタグ・データ RAM への要求を並行して行う。L1D のインデックスはページ内オフセットに収まるため、変換を待たない。DTLB の結果は MA2 の入力レジスタで受ける。
+  - **MA2 (Cycle 3)**: タグ比較とウェイ選択。DTLB の結果から例外・非キャッシュ・ミスを判定する。ロードデータは L1D 出力レジスタ（MA2/ALN レジスタ）で受ける。ストアはここでストアバッファへ入れる。
+  - **ALN (Cycle 4)**: L1D 出力レジスタのデータにバイトアライメント（シフト）・符号拡張を行い、ALN/WB レジスタで受ける。
+  - **WB (Cycle 5)**: ALN/WB レジスタから RegFile へ書き込み、同時にバイパスへ出す。例外もここで確定する。
+  - **LR / SC / AMO / CBO**: 先行する MA 命令とストアバッファが空になってから 1 命令ずつ実行する。AMO は読み出し、演算、書き込みを順に行い、その間は後続の MA 命令を受け付けない。
+  - **非キャッシュアクセス**: MA2 で例外が無いと確定した後に、1 回だけ要求を出す。
 - **Shared EX**: 共有 FP/SIMD ユニット実行。
+  - ※RVV / SIMD は未実装。
 
 #### ⑦ WB (Writeback / Commit)
 - **In-Order Commit**:
@@ -212,6 +227,7 @@ ASIC 1.5GHz（$T_{\text{clk}} = 667\,\text{ps}$）の超高周波動作を確実
   通常発行時 : Slot 0 = 先行命令 (Older),  Slot 1 = 後続命令 (Younger)  [slot1_is_older = 0]
   逆転発行時 : Slot 0 = 後続命令 (Younger), Slot 1 = 先行命令 (Older)    [slot1_is_older = 1]
 ```
+- ※`slot1_is_older` による逆転発行は未実装。
 
 #### 2.4.5 FMA (積和演算) の Dual-Slot 占有アーキテクチャ
 FMA 命令（$rs1 \times rs2 \pm rs3$）は 3 つのソースオペランドを必要とします。本プロセッサでは、浮動小数点レジスタファイル（FPR）に 3 リードポート目（3R1W）を増設することを厳禁とし、**既存のデュアルスロット（Slot 0: 2R + Slot 1: 2R）を 1 命令でフル占有する Dual-Slot 発行**を採用します。
@@ -231,6 +247,7 @@ FMA 命令（$rs1 \times rs2 \pm rs3$）は 3 つのソースオペランドを�
      後続の命令 `xxx` はポートも実行レーンも奪われるため、**自動的に発行不可（NOP / バブル化）**となります。
 - **アーキテクチャ上の利点**:
   - **FPR のポート増設ゼロ**: 整数レジスタ（GPR）と全く同じ 2 バンク複製（Slot 0 用 2R ＋ Slot 1 用 2R = 計 4R）を維持。
+  - ※FPR の 2 バンク複製は未実装。
   - **配線混雑の完全防止**: パイプライン（ID1 $\to$ ID2 $\to$ ID3 $\to$ EX）に「3本目の64-bitデータパス」や「3本目のフォワーディング比較器」を新設せず、既存の Lane 1 配線（`l1_src1`）を $rs3$ の受け渡しにそのまま流用。
   - **制御論理の極小化**: FMA は常に `FMA / NOP` の 1 パターンしか存在しないため、他命令との並列実行に伴う複雑なハザード検出回路や例外調停回路が一切不要。
 
@@ -253,23 +270,27 @@ FMA 命令（$rs1 \times rs2 \pm rs3$）は 3 つのソースオペランドを�
    ▼                   ▼                       ▼                       ▼                   ▼
 [ パターン 1 ]      [ パターン 2 ]          [ パターン 3 ]          [ パターン 4 ]      [ パターン 5 / 6 ]
 EX メモリストール   Load-Use ハザード       単一イシュー片肺        [MA, INT] コミット  共有EUビジー /
-(L1Dミス/バス待ち)  (1-bubble 挿入)         (Lane 1 バブル)         待機バブル          分岐ミス フラッシュ
+(L1Dミス/バス待ち)  (3-bubble 挿入)         (Lane 1 バブル)         待機バブル          分岐ミス フラッシュ
 ```
 
-#### パターン 1：EX段でのメモリストール (MA-EU L1Dキャッシュミス / バスウェイト)
-- **原因**: MA-EU が L1D キャッシュミス、L2 リフィル待ち、または TLB ミスを起こした時。
+#### パターン 1：メモリストール (L1D ミス / TLB ミス / L1D が要求を受け付けない時 / バスウェイト)
+- **原因**: MA2 で、命令がそのサイクルに完了できないと判明した時。
 - **制御挙動**:
-  - MA-EU が `ex_stall` をアサート。
-  - **上流全段ストール (Hold)**: 同一スレッド内の **`ID3, ID2, ID1, IF2, IF1` をすべてホールド（クロックイネーブル停止、PC更新停止）**。
-  - **WB段**: すでに完了済みの命令は排出し、未完了のEX段が解決するまでパイプラインを完全凍結。
-  - ※他スレッド（SMT）の独立パイプラインには一切波及しない。
+  - 段間レジスタ（ADDR/MA1、MA1/MA2）は停止させない。クロックイネーブルも持たない。
+  - 停止要求はレジスタで受け、次のサイクルに **`EX, ID3, ID2, ID1, IF2, IF1` をホールド**する。
+  - その間に MA1・MA2 を通過する後続の MA 命令は無効とし、完了できなかった命令と合わせて最大 3 エントリの待機バッファにプログラム順で保持する。
+  - 原因が解消したら、待機バッファの命令を古い順に ADDR/MA1 レジスタの入力へ戻し、MA1 から再実行する。L1D ミスを起こした命令自身は、リフィルの応答で完了する。
+  - 待機中の命令より若いストアは、ストアバッファへ入れない。
+  - **WB段**: すでに完了済みの先行命令は排出する。
+  - ※他の core の独立パイプラインには一切波及しない。
 
-#### パターン 2：ロード直後のデータ依存 (Load-Use Hazard) による 1サイクルバブル
-- **原因**: MA（Load命令）の直後の命令が、ロードされたレジスタ `rd` を参照する場合（README: `1-bubble follows ld`）。
+#### パターン 2：ロード直後のデータ依存 (Load-Use Hazard)
+- **原因**: MA（Load命令）の後続の命令が、ロードされたレジスタ `rd` を参照し、データがまだ得られていない場合。
 - **制御挙動**:
-  - MA命令は 2サイクル（ADDR $\to$ MA/L1Dリード）かかるため、データがフォワーディング可能になるのは 2サイクル目の終わり。
-  - **ID1/IF段**: 1サイクル間ストール（Hold）。
-  - **EX段へ**: **1サイクルのバブル（`valid = 0`）を注入**して 1 サイクル待機。
+  - ロードデータは Cycle 4（ALN）で整列され、Cycle 5（WB）でバイパスへ出る。
+  - 直後の命令が参照する場合、キャッシュヒット時は **3 サイクルのバブル**となる（ロードの ADDR から参照する命令の EX まで 4 サイクル）。間に独立な命令が入れば、その分だけ短くなる。
+  - 待つのは、対象のロードが MA1 か MA2 に在る間とする。ロードが ALN に在る時は待たず、次のサイクルに WB のバイパスを選ぶ。
+  - ミスの時はパターン 1 に従い、応答が WB に出るまで待つ。
 
 #### パターン 3：非互換ペア・依存競合による「Lane 1 片肺バブル」(Half-Width Bubble)
 - **原因**:
@@ -277,7 +298,7 @@ EX メモリストール   Load-Use ハザード       単一イシュー片肺 
   - 同一フェッチペア内の2命令間に RAW / WAW 競合がある場合。
   - **MEM -> INT 依存（Load-to-Use）競合**:
     - 先行命令が MEM (Load) で、後続の INT がそのロード結果（`rd0`）を使用する場合。
-    - MEM はメモリアクセスに 2 サイクル要するため、これを同時発行すると EX 段内で INT 側をストールさせ、かつ L1D キャッシュから ALU 入力への EX 間専用フォワーディング配線が必要となります。
+    - MEM はメモリアクセスに 4 サイクル（ADDR・MA1・MA2・ALN）要するため、これを同時発行すると EX 段内で INT 側をストールさせ、かつ L1D キャッシュから ALU 入力への EX 間専用フォワーディング配線が必要となります。
     - このような EX 段内部の局所ストール制御パスおよび専用バイパス配線はチップ面積とクリティカルパス（1.5GHz）を著しく圧迫するため、**「同時発行を行わず ID2 で発行抑止する」** アプローチを採用します。
 - **制御挙動**:
   - 先行命令 `inst0` のみ **Lane 0 で単独イシュー**。
@@ -285,17 +306,20 @@ EX メモリストール   Load-Use ハザード       単一イシュー片肺 
   - フェッチ側は 1 命令分のみ PC を進め（`pc = pc + 4`）、後続命令 `inst1` は次サイクルの `inst0`（Lane 0）として持ち越す。
   - これにより、EX 段には余分なストール線やバイパス配線を一切作らず、大幅な配線削減とタイミングマージン確保を実現。
 
-#### パターン 4：`[MA, INT]` 独立ペア時のコミット順序調整バブル (Commit Wait / Skew Bubble)
-- **原因**: 先行する Lane 0 が MA（2サイクル）、後続の Lane 1 が INT（1サイクル）のデュアルイシュー時（※INTがMA結果に依存しない独立ペアのみ）。
+#### パターン 4：先行 MA と後続 INT のコミット順序調整 (Commit Wait)
+- **原因**: 先行する MA の例外の有無は MA2（Cycle 3）まで確定しないが、後続の独立な INT は 1サイクルで演算を終える。
+  - ※`MA` → `INT` の同時発行は未実装。
 - **制御挙動**:
-  - 後続の INT は 1サイクルで EX 演算が完了するが、先行する MA のメモリアクセス例外（ページフォルト等）の有無は 2サイクル目まで確定しない。
-  - **Precise Exception 保証**: Lane 1 (INT) は演算結果を保持したまま、**Lane 0 (MA) の例外チェックが通るまで WB コミットを 1 サイクル待機（コミットバブル）**させる。先行 MA が例外を起こした場合は Lane 1 を即座に無効化（スクワッシュ）。
+  - **Precise Exception 保証**: INT の演算結果は、先行する MA の例外の有無が確定するまで保持し、WB コミットを待機させる。
+  - ヒットの時は MA2 で確定し、MA は ALN を経て WB へ進む。ミスと非キャッシュアクセスの時は、バスエラーの有無を含む応答まで待つ。
+  - 先行 MA が例外を起こした場合、後続の命令はすべて無効化（スクワッシュ）する。
 
 #### パターン 5：共有 EX (FP / SIMD) のビジーストール
-- **原因**: 他スレッドが共有 FP/SIMD ユニットを使用中、または CFP-EU1（除算 FDIV / 平方根 FSQRT 等の可変長多サイクル）が演算中の場合。
+- **原因**: 他の core が共有 FP/SIMD ユニットを使用中、または CFP-EU1（除算 FDIV / 平方根 FSQRT 等の可変長多サイクル）が演算中の場合。
+  - ※RVV / SIMD は未実装。
 - **制御挙動**:
   - 共有アービターがビジーを通知。
-  - 当該スレッドの **ID1/ID2/ID3 でイシュー保留ストール**をかけ、共有ユニットが空くまで待機（専用INT/MAには波及しない）。
+  - 当該 core の **ID1/ID2/ID3 でイシュー保留ストール**をかけ、共有ユニットが空くまで待機（専用INT/MAには波及しない）。
 
 #### パターン 6：分岐予測ミス / トラップによる「全段フラッシュ (Pipeline Clear)」
 - **原因**: 分岐命令の予測失敗、または ECALL / 外部割り込みの発生。
@@ -317,6 +341,8 @@ EX メモリストール   Load-Use ハザード       単一イシュー片肺 
 | **INT / MA** | **FP / SIMD** | 共有ユニット利用可能時 | `inst0` | `inst1` (FP/SIMD) | `int/ma_en_l0` | 共有イネーブル | 2命令 |
 | 依存あり | 依存あり | RAW / WAW 競合発生時（特に MEM$\to$INT） | `inst0` | バブル (`valid=0`) | - | - | 1命令 |
 
+- ※`MA` $\to$ `INT` の同時発行は未実装。
+
 ---
 
 ## 4. 全体ブロック図 (Comprehensive Block Diagram)
@@ -334,9 +360,9 @@ flowchart TB
         CLINT -->|"MTIP / MSIP (Hart 0/1/2)"| CSR_ALL["CSR Units (0/1/2)"]
     end
 
-    subgraph Thread_Pipes ["各スレッド専用パイプライン (Hart 0 / 1 / 2)"]
-        subgraph FrontEnd ["Front-End (各スレッド独立)"]
-            PC_BPU["PC Gen & BPU<br/>(BTB/BHT/RAS)"] --> IF1_IF2["IF1 / IF2<br/>(L1I Fetch & RVC Expander)"]
+    subgraph Core_Pipes ["各 core 専用パイプライン (Hart 0 / 1 / 2)"]
+        subgraph FrontEnd ["Front-End (各 core 独立)"]
+            PC_BPU["PC Gen & BPU<br/>(BTB/BHT/RAS)"] --> IF1_IF2["IF1 / IF2<br/>(L1I Fetch)"]
         end
 
         subgraph Decode_RF ["Decode & Operand Preparation (ID1, ID2, ID3)"]
@@ -352,11 +378,11 @@ flowchart TB
         subgraph Private_EX ["専用実行ユニット (Dedicated)"]
             ID3 -->|"Lane 0 バス (inst0)"| INT_EU["INT-EU (ALU)<br/>[1-cycle]<br/>int_en_l0 / int_en_l1"]
             ID3 -->|"Lane 1 バス (inst1)"| INT_EU
-            ID3 -->|"Lane 0 バス (inst0)"| MA_EU["MA-EU (AGU)<br/>[2-cycle: ADDR -> MA]<br/>ma_en_l0 / ma_en_l1"]
+            ID3 -->|"Lane 0 バス (inst0)"| MA_EU["MA-EU (AGU)<br/>[ADDR -> MA1 -> MA2 -> ALN]<br/>ma_en_l0 / ma_en_l1"]
             ID3 -->|"Lane 1 バス (inst1)"| MA_EU
         end
 
-        subgraph Thread_WB ["Writeback & Commit"]
+        subgraph Core_WB ["Writeback & Commit"]
             INT_EU --> WB["WB段 (Commit / GPR更新)<br/>Lane 0(先行) 例外時に Lane 1(後続) をスクワッシュ"]
             MA_EU --> WB
         end
@@ -371,8 +397,8 @@ flowchart TB
 
     subgraph Shared_EX_Units ["共有実行ユニット (Shared EX Blocks)"]
         ARBITER_FP["FP/SIMD Request Arbiter<br/>(調停 & スケジューラ)"]
-        ID3 -.->|"Lane 1: FP要求 (T1/T2/T3)"| ARBITER_FP
-        ID3 -.->|"Lane 1: SIMD要求 (T1/T2/T3)"| ARBITER_FP
+        ID3 -.->|"Lane 1: FP要求 (Hart 0/1/2)"| ARBITER_FP
+        ID3 -.->|"Lane 1: SIMD要求 (Hart 0/1/2)"| ARBITER_FP
 
         ARBITER_FP --> FP_EU1["FP-EU1 (単精度/倍精度 FADD/FMUL)<br/>[固定レイテンシ]"]
         ARBITER_FP --> FMA_EU1["FMA-EU1 (積和演算 FMA)<br/>[固定レイテンシ]"]
@@ -419,6 +445,7 @@ flowchart TB
     CSR0 <-->|"特権制御 / トラップ / PCリダイレクト"| FrontEnd
 ```
 
+
 ---
 
 ## 5. 主要インタフェース & 制御バス仕様
@@ -433,10 +460,10 @@ flowchart TB
 | **ID2段** | **EX段 (INT/MA)** | `int_en_l0/l1`, `ma_en_l0/l1` | 制御 | **EXユニットのレーン選択駆動イネーブル信号** |
 | **ID1段** | **RegFile** | `raddr_inst0_rs1/rs2`, `raddr_inst1_rs1/rs2` | アドレス | **命令固定ビット直結（MUXなし）の読み出しアドレス** |
 | **ID1段** | **Shared FP/SIMD Arbiter** | `req_valid`, `hart_id[1:0]`, `op_type`, `operands` | データ/制御 | FP/SIMDユニット利用要求とオペランド |
-| **Shared FP/SIMD** | **Hazard Unit** | `unit_busy`, `stall_thread[2:0]` | 制御 | ユニットビジー通知による該当スレッドのイシューストール |
-| **Shared FP/SIMD** | **WB段 (Commit)** | `resp_valid`, `hart_id[1:0]`, `dest_reg`, `res_data` | データ/制御 | 演算完了結果の各スレッドWriteback段への返却 |
+| **Shared FP/SIMD** | **Hazard Unit** | `unit_busy`, `stall_thread[2:0]` | 制御 | ユニットビジー通知による該当 core のイシューストール |
+| **Shared FP/SIMD** | **WB段 (Commit)** | `resp_valid`, `hart_id[1:0]`, `dest_reg`, `res_data` | データ/制御 | 演算完了結果の各 core の Writeback段への返却 |
 | **MA段 (AGU)** | **L1-DTLB / L1D** | `req_valid`, `vaddr[63:0]`, `wdata[63:0]`, `mem_op` | データ/制御 | ロード・ストア要求 |
-| **L1D Cache** | **Coherence Unit** | `snoop_req`, `snoop_resp`, `invalidate_line` | 制御 | スレッド間キャッシュ一貫性維持信号 |
+| **L1D Cache** | **Coherence Unit** | `snoop_req`, `snoop_resp`, `invalidate_line` | 制御 | core 間キャッシュ一貫性維持信号 |
 | **TLB / PTW** | **L2 Cache Arbiter** | `ptw_req_addr`, `ptw_data_resp` | データ/制御 | ページテーブルエントリ（PTE）フェッチ要求 |
 | **L1I / L1D** | **L2 Cache Arbiter** | `l2_req_valid`, `l2_req_type`, `line_addr`, `wline` | データ/制御 | キャッシュライン（64Byte）のリフィルおよびライトバック |
 
@@ -454,7 +481,7 @@ flowchart TB
 4. **共有ユニット調停 & MMU統合 (Phase 4)**:
    - FP/SIMD 調停器、L1/L2 TLB、およびハードウェアPTWの接続。
 5. **コヒーレンシ & L2キャッシュ統合 (Phase 5)**:
-   - 3スレッド間の一貫性制御と共有L2キャッシュの統合検証。
+   - 3 core 間の一貫性制御と共有L2キャッシュの統合検証。
 
 ---
 
@@ -488,25 +515,29 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 
 ### 7.2 CSR (Control and Status Register) レジスタマップ
 
-各Hart（スレッドパイプライン）は独立した `sukuna_csr_unit` を保持します。
+各Hart（core）は独立した `sukuna_csr_unit` を保持します。
 
 | アドレス | レジスタ名 | 権限 | 説明 |
 | :--- | :--- | :--- | :--- |
 | `0x300` | `mstatus` | M (RW) | マシンステータス (MIE, MPIE, MPP, FS, SUM, MXR, TVM, TW, TSR) |
-| `0x301` | `misa` | M (RO) | アーキテクチャ構成 (`RV64IMAFDCSU`, 64'h80000000_0014112D) |
+| `0x301` | `misa` | M (RO) | アーキテクチャ構成 (`RV64IMAFDSU`, 64'h80000000_00141129) |
 | `0x302` | `medeleg` | M (RW) | 例外委譲レジスタ (16-bit, S-modeへ委譲する例外ビット) |
 | `0x303` | `mideleg` | M (RW) | 割り込み委譲レジスタ (16-bit, S-modeへ委譲する割り込みビット) |
 | `0x304` | `mie` | M (RW) | マシン割り込みイネーブル (MEIE, MTIE, MSIE) |
 | `0x305` | `mtvec` | M (RW) | マシントラップベクタ基底アドレス (Direct / Vectored) |
+| `0x306` | `mcounteren` | M (RW) | S/U モードカウンタ (`cycle`/`time`/`instret`) 許可マスク |
+| `0x30A` | `menvcfg` | M (RW) | 環境設定 CSR (`CBCFE[6]`, `CBIE[5:4]`, WARL: `CBIE=2'b10`→`2'b00`) |
 | `0x340` | `mscratch`| M (RW) | マシン作業用スクラッチレジスタ (64-bit) |
 | `0x341` | `mepc` | M (RW) | マシン例外発生PC (トラップ時保存先) |
 | `0x342` | `mcause` | M (RW) | マシントラップ原因コード (MSB=割り込みフラグ, [4:0]=Cause) |
 | `0x343` | `mtval` | M (RW) | マシントラップ付加情報 (不正アドレス / 不正命令コード) |
 | `0x344` | `mip` | M (RO/W) | マシン割り込み保留 (外部PLIC/CLINT入力およびソフトウェア割り込み) |
-| `0xF14` | `mhartid` | M (RO) | ハードウェアスレッドID (`0`, `1`, `2`) |
+| `0xF14` | `mhartid` | M (RO) | ハードウェア hart ID (`0`, `1`, `2`) |
 | `0x100` | `sstatus` | S (RW) | `mstatus` のS-mode射影マスクビュー (`SIE, SPIE, SPP, FS, SUM, MXR`) |
 | `0x104` | `sie` | S (RW) | `mideleg` で委譲されたS-mode割り込みイネーブル (`SEIE, STIE, SSIE`) |
 | `0x105` | `stvec` | S (RW) | スーパーバイザトラップベクタ基底アドレス |
+| `0x106` | `scounteren` | S (RW) | U モードカウンタ許可マスク |
+| `0x10A` | `senvcfg` | S (RW) | スーパーバイザ環境設定 CSR (U-mode 用 `CBCFE[6]`, `CBIE[5:4]`) |
 | `0x140` | `sscratch`| S (RW) | スーパーバイザ作業用スクラッチレジスタ (64-bit) |
 | `0x141` | `sepc` | S (RW) | スーパーバイザ例外発生PC |
 | `0x142` | `scause` | S (RW) | スーパーバイザトラップ原因コード |
@@ -523,6 +554,7 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
    - フェッチ消費ステップを 1 (`consume_step = 1`) に制限し、次サイクルに後続命令を Lane 0 で再フェッチ。
 2. **投機的CSR汚染の完全防止 (WB Commit Separation)**:
    - **EX段**: CSRレジスタのゼロ遅延組み合わせ読み出し（`csr_raddr_o` $\to$ `csr_rdata_i`）およびアクセス権限チェック（`csr_illegal_i`）。
+     - ※今の実装では周波数のために段を分けており、EX 段の CSR 読み出しは 2 サイクル（1 サイクル目で `u_csr` の組み合わせ出力を `csr_rdata_q` / `csr_illegal_q` FF に登録して 1 サイクルストールし、2 サイクル目で RMW 演算と WB 送出を行う）。
    - **WB段**: 命令が先行例外なしで確定コミットした瞬間にのみ、CSRレジスタアレイへの書き込みコミット（`csr_commit_wen_o`）を実行。
    - これにより、EX段以前のストールや先行命令例外によるCSR破壊を完全に防止。
 
@@ -540,4 +572,104 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
 - **仮想記憶切り替え (`satp` 書換 / `SFENCE.VMA`)**:
   - WB段で `satp` の更新がコミットされた瞬間に `trap_flush_o` をアサートし、IF1のPCを `PC + 4` にリダイレクト。
   - MMUおよびTLBの古いアドレスマッピングによるパイプライン内の先行フェッチ命令を完全にパージ。
+
+---
+
+## 8. 標準 RISC-V `Zicbom`（キャッシュブロック管理拡張）
+
+DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスしハードウェア I/O コヒーレンシ非搭載のデバイス）とのソフトウェアキャッシュ整合を RISC-V 標準命令で完結させるため、**`Zicbom` 拡張（キャッシュブロック長 = 64B）** を完全実装しています。
+
+### 8.1 サポート命令とエンコーディング
+`MISC-MEM`（`opcode = 7'b0001111`, `funct3 = 3'b010`, `rd = 5'b00000`, `rs1` = 仮想アドレス）の 3 命令をサポートします（`cbo.zero` (`imm12 = 12'h004`, `Zicboz`) および不正な `imm12` / `rd != 0` は Illegal Instruction 例外 cause 2、`mtval = inst32` を送出）：
+
+| 命令 | エンコーディング (`rs1=0`) | `imm12` | 作用対象 |
+| :--- | :---: | :---: | :--- |
+| **`cbo.inval`** | `0x0000200F` | `12'h000` | 全 Hart L1D + 共有 L2 の対象 64B ラインを破棄（M-mode または `CBIE=2'b11` 時は**書き戻しなし真の破棄**、`CBIE=2'b01` 時は `cbo.flush` 実行） |
+| **`cbo.clean`** | `0x0010200F` | `12'h001` | 共有 L2 でヒットかつ Dirty なら 64B ラインを DDR4 へ AXI4 書き戻しし Dirty クリア（Valid 維持）。Miss / Clean は無動作 |
+| **`cbo.flush`** | `0x0020200F` | `12'h002` | 全 Hart L1D を無効化し、共有 L2 でヒットかつ Dirty なら 64B ラインを DDR4 へ AXI4 書き戻しして Valid/Dirty クリア（Clean ヒットは Valid クリアのみ、Miss は L1D 無効化のみ） |
+
+### 8.2 `menvcfg` (`0x30A`) / `senvcfg` (`0x10A`) CSR 仕様と特権制御
+- 実装ビット（他ビットは RO 0 / WARL）：
+  - **`CBCFE` (`bit [6]`)**: `1` で下位特権モードの `cbo.clean` / `cbo.flush` を許可、`0` で Illegal Instruction（cause 2）。
+  - **`CBIE` (`bits [5:4]`)**:
+    - `2'b00`: 下位特権モードの `cbo.inval` で Illegal Instruction（cause 2）。
+    - `2'b01`: 下位特権モードの `cbo.inval` を **flush (`cbo.flush`) として実行**（Dirty データを書き戻してから無効化）。
+    - `2'b10`: 予約値（WARL により書込時は `2'b00` に正規化）。
+    - `2'b11`: 下位特権モードの `cbo.inval` を **真の破棄（書き戻しなし）として実行**（RX DMA バッファに古い Dirty L2 ラインが上書きされる事故を防止）。
+- リセット値は `0`。`menvcfg` / `senvcfg` への書込コミット時はパイプラインフラッシュを発行し、直後の `cbo.*` 命令から即座に新設定を反映します。
+- 特権モード別挙動（RISC-V Zicbom §2.1 準拠）：
+  - **M-mode (`2'b11`)**: `menvcfg`/`senvcfg` によらず 3 命令すべて許可（`cbo.inval` は常に真の破棄）。
+  - **S-mode (`2'b01`)**: `menvcfg.CBCFE` / `menvcfg.CBIE` で制御。
+  - **U-mode (`2'b00`)**: `menvcfg` と `senvcfg` の階層制御（いずれかが `0`/`00` ならトラップ、非トラップ時にいずれかが `CBIE=01` なら flush、双方 `11` のとき真の破棄）。
+
+### 8.3 アドレス変換・例外・PMA 規則（RISC-V Zicbom §2.3 準拠）
+- **アドレス**: `rs1` を仮想アドレス（VA）として使用し、64B 境界アラインされたキャッシュブロック `{PA[39:6], 6'b0}` に作用します。アドレス非整列例外（cause 4/6）は発生しません。
+- **Sv39 変換 & `MPRV`**: DTLB 経由で Sv39 変換を実行し、M-mode バイパスおよび `mstatus.MPRV=1` 時の `MPP` 変換を通常ロード/ストアと同一に尊重します。
+- **ページ権限検査**:
+  - `cbo.clean` / `cbo.flush` / `cbo.inval`（全モード共通）: RISC-V CMO 仕様 §2.3 に準拠し、読出または書込権限（`A=1`, `U/SUM`, `R || (MXR && X)`）を検査し、**Dirty ビット（`D`）は検査・更新しません**（読出専用ページや `D=0` ページでも `cbo.inval` が成功します）。
+  - いずれの権限違反・未マップ・非正規 VA でも **Store/AMO Page Fault（cause 15）** を送出し、`mtval`/`stval` には `rs1` の元仮想アドレスを格納します。
+- **非キャッシュ／非 DDR 物理アドレス (PMA)**: 変換後 PA が DDR4 ウィンドウ外（`PA < 0x8000_0000` または `PA >= 0xC000_0000`：BootROM/OCM/CLINT/PLIC/MMIO 等）の場合、L2 要求・AXI トラフィックを一切発行せず安全な no-op として即座にリタイアします。
+
+### 8.4 キャッシュ階層動作と同期完了保証
+1. **ローカルストアバッファ排出**: EX 段で CBO 発行前に当該 Hart の L1D ストアバッファおよび L2 書込パイプライン（`l1d_sbuf_empty_i`）が空になるまで待機し、先行ストアが L2 に反映済みであることを保証します。
+2. **全 Hart L1D 無効化ブロードキャスト**: `cbo.inval` および `cbo.flush` 実行時、共有 `sukuna_l2_cache` が `back_inv_valid_o` を発行し、`sukuna_l1d_coherence` 経由で**全 Hart の L1D キャッシュ**および LR/SC 予約から対象 64B ラインを無効化します。
+3. **共有 L2 キャッシュ作用と同期完了**:
+   - `cbo.clean`: Hit & Dirty 時のみ 4-beat 128-bit AXI4 書き戻しを実行し、`B` 応答完了＋L2 Dirty ビットクリア後に完了応答を返却。
+   - `cbo.flush`: 全 Hart L1D 無効化＋Hit & Dirty 時は AXI4 書き戻し `B` 応答完了＋L2 Valid/Dirty クリア（Clean Hit / Miss 時は L1D スヌープ同期 2 サイクル待機）後に完了応答を返却。
+   - `cbo.inval`（真の破棄）: 全 Hart L1D 無効化＋L2 Hit 時は**AXI4 書き戻しなしで** Valid/Dirty クリア＋L1D スヌープ同期完了後に完了応答を返却。
+4. パイプラインは `cbo.*` の完了応答を受信するまで後続命令の MA-EU 投入を抑止（`ma_busy`）するため、`cbo.*` リタイア直後のロードや MMIO ドアベル書込は常にキャッシュ操作完了後として観測されます。
+
+---
+
+## 9. RV64FD 完全 IEEE-754 準拠共有 FPU
+
+UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）は、**全 RV64FD 命令**について IEEE-754-2008 / RISC-V RV64FD 仕様に完全準拠しています（全 5 丸めモード `RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`、不正 `rm >= 5` トラップ、`.S` 厳格 NaN-boxing、正規 qNaN、非正規化数入出力、after-rounding tininess 判定、および 5 種 `fflags` [`NV/DZ/OF/UF/NX`] の `fcsr` 累積）：
+
+- **FMA / FADD / FSUB / FMUL (`.S`/`.D`, 20 サイクル @ `MUL_LAT=5`)**:
+  - `FADD`/`FSUB`（`a * 1.0 ± b`）および `FMUL`（`a * b + (sign(a)^sign(b))*0.0`）を既存の 4-DSP 53×53 `am_mul`（全 106-bit 積保持）共用 IEEE-754 単一丸め FMA データパスへ統合し、追加 DSP ゼロで全特殊値・符号付きゼロ・丸めモード・`fflags` を完全準拠化。
+- **FDIV (`.S`: 36 サイクル / `.D`: 65 サイクル) & FSQRT (`.S`: 32 サイクル / `.D`: 61 サイクル)**:
+  - 共有 2 段 `norm53` 非正規化正規化器＋1-bit/cycle 回復型除算/開平 FSM＋共有 3 段 IEEE-754 丸め/パック器により、非正規化数入出力・剰余スティッキー・`DZ`/`NV`/`OF`/`UF`/`NX` を完全準拠化（追加 DSP ゼロ）。
+- **FCVT (`FCVT.D.S`: 2 サイクル, `FCVT.S.D`: 6 サイクル, `FCVT.W/WU/L/LU.S/D`: 6 サイクル, `FCVT.S/D.W/WU/L/LU`: 7 サイクル)**:
+  - `FCVT.D.S` は SP 非正規化数の正規化・正規 qNaN・sNaN `NV` に対応。
+  - `FCVT.S.D`・`FCVT.fp.int` は共有 3 段 IEEE-754 丸め器へ接続し全 5 丸めモードと `OF/UF/NX/NV` に対応。
+  - `FCVT.int.fp` は 65-bit スティッキー収集右シフト・全 5 丸めモード・RISC-V 飽和クランプ（`-0` への丸め時の符号なし変換合法性含む）・`NV`/`NX` に対応。
+- **FMIN/FMAX & FEQ/FLT/FLE (`.S`/`.D`, 2 サイクル) / FSGNJ & FCLASS & FMV (1 サイクル)**:
+  - `FMIN`/`FMAX` は `-0.0 < +0.0`・双方 NaN 時の正規 qNaN・sNaN のみ `NV` に対応。`FEQ` は sNaN のみ `NV`、`FLT`/`FLE` は全 NaN で `NV`。`FMV.X.W` を除く全 `.S` 命令で厳格 NaN-boxing を実施。
+- **特権・状態連動**: `mstatus.FS == 2'b00` では全 FP 命令が Illegal Instruction（cause 2）トラップし、正常コミット時は `mstatus.FS = 2'b11`（Dirty, `SD=1`）と `fcsr.fflags` を更新します（直後の 0-NOP `csrr mstatus/fflags` に対しても WB コミット同期待ちにより最新値を保証）。
+
+---
+
+## 10. 割り込み・PMA・バスエラー・特権動作の詳細仕様
+
+Sukuna-RISC（UltraScale+ 版）における精密割り込み、キャッシュ整合、PMA、バスエラー伝播、および特権・CSR・MMU の動作仕様は以下のとおりです：
+
+- **精密割り込み & キャッシュ整合**:
+  - EX 段 `int_pc_q` を `!int_busy` でゲートし、複数サイクル整数命令（`sll`/`srl`/`sra`/`mul*`/`div*`/`rem*`）の WB 到達サイクルに割り込みが発生しても結果破棄時の `mepc`/`sepc` が常に当該命令を指すことを保証。
+  - L1I `refill_start` 時に victim way の `valid_q[miss_idx]` を即座にクリアし、リダイレクト中断による新タグ＋旧データ混在ヒットを防止。
+  - EX 割り込みプリエンプト時に委譲判定（`l0_force_irq_deleg_q`）を `l0_force_irq_cause_q` と同期ラッチし、S 委譲割り込みと M 割り込みの競合を防止。
+  - AXI4 BIU の 512-bit キャッシュライン応答を常に 4 本のラッチ済みビートバッファ `{rdata_buf3_q..rdata_buf0_q}` から出力（`RVALID=0` 後の `m_axi_rdata` 非依存）。
+  - PLIC の Claim 読出しで `pending_q && !claimed_q` を原子的に再検証し、Claim 成立時に同一 ID を保持する全コンテキスト候補と進行中スキャンを無効化（および Complete 時の対象コンテキスト enable 検証）。
+- **フル物理アドレス PMA & バスエラー伝播**:
+  - `sukuna_defines.vh` に `SUKUNA_DDR_BASE = 40'h00_8000_0000` / `SUKUNA_DDR_END = 40'h00_C000_0000` を定義し、AGU の `is_uncached` と Zicbom `cbo_line_is_ddr` をフル PA 範囲比較化。オンチップ CLINT/PLIC デコードも `sel_addr[63:32] == 0` を要求し、4 GiB 超 PCIe 64-bit MMIO とのエイリアシング・誤キャッシュを防止。
+  - BIU → L2 → L2 Arbiter → L1D/L1I/PTW → AGU/IF2/MMU へキャッシュラインリフィル時の AXI4 `rresp` エラーを完全伝播し、DECERR/SLVERR 時にエラーラインを L2/L1D/L1I/TLB へ未登録としたうえで精密アクセスフォルトを送出：
+    - ロード / LR: Load Access Fault（cause 5、`mtval` = 仮想アドレス）
+    - ALU AMO（`amoadd.d` 等）: Store/AMO Access Fault（cause 7、`mtval` = 仮想アドレス、AMO ロック即解放）
+    - 命令フェッチ: Instruction Access Fault（cause 1、`mtval` = フェッチ PC）
+    - Sv39 PTW ページテーブル読出し: 要求種別に応じた Access Fault（I-fetch: cause 1、Load: cause 5、Store/AMO/CBO: cause 7、`mtval` = 仮想アドレス）
+  - **非同期ライト系バスエラー方針（RISC-V Unprivileged §1.6 / Privileged §3.6・§3.6.1 準拠）**:
+    - **(a) ストア・ライトミス時のリフィル（write-allocate）バスエラー**: **例外なし（精密／不精密とも非発行）・エラーログ CSR なし**。L2 はライン登録を抑止（`is_refill_wr` 無効化・`victim_ptr_q` 非更新）し、汚染ラインがキャッシュへ登録されることを防止します。L1D は 4 エントリ・ライトスルーストアバッファを持つためストア命令は L2 リフィル前にリタイア済みであり、RISC-V Unprivileged §1.6（精密例外境界）および Privileged §3.6 / §3.6.1（PMA 領域契約）上、リタイア後の非同期ストアエラーを精密トラップとして送出せず、有効 DDR4 PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)` の範囲外へのキャッシュ可能アクセス自体を PMA で禁止しています。
+    - **(b) Dirty キャッシュライン書き戻し（eviction / `cbo.clean` / `cbo.flush`）バスエラー**: **例外なし・エラーログ CSR なし**。BIU は AXI4 `B` チャネル応答（`m_axi_bresp`）を受理してハンドシェイクを完了し L2 を `S_IDLE` へ戻します。Dirty ラインの生成は有効な DDR4 UMA PMA 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)`（`0x0_8000_0000..0x0_BFFF_FFFF`）に厳密限定され（Privileged §3.6.1）、eviction 書き戻しはラインを汚した元ストア命令とは非同期に発生するためです（Unprivileged §1.6）。
+  - **非キャッシュ領域（OCM・BootROM 含む）の AMO / LR / SC 非対応仕様（PMA: AMONone / RsrvNone）**:
+    - キャッシュ可能 DDR4 領域 `[SUKUNA_DDR_BASE, SUKUNA_DDR_END)`（`0x0_8000_0000..0x0_BFFF_FFFF`）以外のすべての非キャッシュ領域（CLINT、PLIC、外部 MMIO デバイス、OCM `0x0002_0000..0x0002_7FFF`、BootROM `0x0001_0000..0x0001_7FFF` 等）では AMO および LR/SC をサポートしません。
+    - 非キャッシュ領域に対する `lr.{w,d}` は **Load Access Fault（cause 5）**、`sc.{w,d}`（予約の有無を問わず）および全 `amo*.{w,d}` は **Store/AMO Access Fault（cause 7）** を、**外部 AXI4 バス要求を一切発行せず**に精密送出します（`mtval`/`stval` = 元の仮想/物理アドレス、`rd` およびメモリは非更新）。
+    - 例外優先順位は RISC-V 仕様どおり **Address Misaligned（cause 4/6）→ Page Fault（cause 13/15）→ Access Fault（cause 5/7）** を厳守します。
+  - CLINT `mtimecmp`/`mtime`/`msip` 書込で `req_wstrb_i` バイトストローブを厳密適用。
+- **RISC-V 特権・CSR・MMU 準拠**:
+  - `sys_ma_stall` に `sys_csr_wen_q` を追加し、連続 CSR 書込→読出しで WB コミット後の最新値を保証。
+  - `satp` の非対応 MODE（`0`/`8` 以外）書込を WARL により全体無視、`mstatus.MPP=2` 無視、`medeleg`/`mideleg`/`mie`/`mtvec`/`stvec` の予約ビットを WARL マスク、`mepc`/`sepc` 下位 2 ビットを 0 固定（IALIGN=32）。
+  - 分岐/JALR の非整列ターゲット（`target[1]==1`）で Instruction Address Misaligned（cause 0）送出、U-mode `sfence.vma`・S-mode `TSR=1 sret`・予約 `SYSTEM`/`FP funct3` エンコーディングで Illegal Instruction（cause 2）送出、M-mode `TSR=1 sret` 正常実行、非委譲 S 割り込みの M トラップ cause 正確化、Vectored `mtvec`/`stvec` フル幅加算。
+  - L1-TLB リフィル開始時 ASID ラッチおよび要求 ID 照合・`sfence.vma` 同時調停抑止によるクロス ASID / フラッシュ境界汚染防止、MMU 調停キャプチャ時 `satp` フルラッチ（`MODE`/`ASID`/`PPN` 一貫伝播）、PTW の `PADDR_WIDTH` 超過 PPN フォルト検出。
+  - **Bare モード（M-mode または `satp.MODE == 0`）の上位アドレスビット仕様**: 物理アドレス幅は `PADDR_WIDTH = 40` bit であり、アドレス変換無効時（Bare モード）は仮想アドレスの下位 40 bit（`VA[39:0]`）をそのまま物理アドレスとして使用し、上位ビット `VA[63:40]` は無視されます（Access Fault は発生しません）。Sv39 有効時は `VA[63:38]` の符号拡張（正規アドレス検証）を厳密に検査し、非正規アドレスに対して Page Fault を送出します。
+
+
 

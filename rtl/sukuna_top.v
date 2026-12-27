@@ -2,7 +2,7 @@
 // Sukuna-RISC CPU Top-Level (Verilog 2005)
 // ============================================================================
 // Top-level module connecting:
-//   - Sukuna 3-SMT Core (sukuna_core)
+//   - Sukuna Multi-Core (sukuna_core, default 2 cores of one hart each, shared FPU, RV64G + Sv39)
 //   - Interrupt Subsystem (sukuna_interrupt_subsys: PLIC & CLINT)
 //   - Shared 256KB L2 Cache (sukuna_l2_cache)
 //   - AXI4 Master Bus Interface Unit (sukuna_biu_axi4)
@@ -86,25 +86,46 @@ module sukuna_top #(
   // --------------------------------------------------------------------------
   // Reset Synchronizer (Asynchronous Assert, Synchronous Deassert)
   // --------------------------------------------------------------------------
+  wire core_rst_raw_n = rst_ni & enable_i;
   wire sync_rst_n;
-  sk_rst_sync u_rst_sync (
-    .clk_i        (clk_i),
-    .async_rst_ni (rst_ni),
-    .sync_rst_no  (sync_rst_n)
+  am_sync #(
+    .W          (1),
+    .RESET_VALUE(1'b0)
+  ) u_rst_sync (
+    .clk  (clk_i),
+    .rst_n(core_rst_raw_n),
+    .d    (1'b1),
+    .q    (sync_rst_n)
   );
 
-  // Gated synchronized reset with enable
-  wire core_rst_n = sync_rst_n & enable_i;
+  // 2-level replicable reset pipeline tree: ASYNC_REG on am_sync prevents Vivado
+  // from duplicating u_rst_sync/s2 directly; core_rst_l1_q distributes s2 to
+  // regional clusters of core_rst_pipe_q leaf replicas for 400 MHz closure.
+  (* max_fanout = 64 *) reg core_rst_l1_q;
+  (* max_fanout = 64 *) reg core_rst_pipe_q;
+  always @(posedge clk_i or negedge core_rst_raw_n) begin
+    if (!core_rst_raw_n) begin
+      core_rst_l1_q   <= 1'b0;
+      core_rst_pipe_q <= 1'b0;
+    end else begin
+      core_rst_l1_q   <= sync_rst_n;
+      core_rst_pipe_q <= core_rst_l1_q;
+    end
+  end
 
-  // Interrupt routing wires
+  wire core_rst_n = core_rst_pipe_q;
+
+  // Interrupt & global timer routing wires
   wire [NUM_HARTS-1:0] meip;
   wire [NUM_HARTS-1:0] seip;
   wire [NUM_HARTS-1:0] mtip;
   wire [NUM_HARTS-1:0] msip;
+  wire [63:0]          clint_mtime;
 
   // Core <-> Shared L2 Cache wires
   wire                       l2_req_valid;
   wire                       l2_req_write;
+  wire [1:0]                 l2_req_cbo_op;
   wire [3:0]                 l2_req_source;
   wire [PADDR_WIDTH-1:2]     l2_req_paddr_w;
   wire [CACHE_LINE_BITS-1:0] l2_req_wdata;
@@ -112,6 +133,7 @@ module sukuna_top #(
   wire                       l2_resp_valid;
   wire [3:0]                 l2_resp_source;
   wire [CACHE_LINE_BITS-1:0] l2_resp_rdata;
+  wire                       l2_resp_err;
   wire                       l2_back_inv_valid;
   wire [PADDR_WIDTH-1:2]     l2_back_inv_paddr_w;
   wire                       l2_cache_write_pending;
@@ -123,9 +145,12 @@ module sukuna_top #(
   wire [CACHE_LINE_BITS-1:0] mem_req_wdata;
   wire                       mem_req_ready;
   wire                       mem_resp_valid;
+  wire                       mem_resp_good;
+  wire [3:0]                 mem_resp_good_way;
   wire [CACHE_LINE_BITS-1:0] mem_resp_rdata;
+  wire                       mem_resp_err;
 
-  wire l2_write_pending = (l2_req_valid && l2_req_write) || l2_cache_write_pending;
+  wire l2_write_pending = (l2_req_valid && (l2_req_write || (l2_req_cbo_op != `CBO_NONE))) || l2_cache_write_pending;
 
   // --------------------------------------------------------------------------
   // Dedicated Uncached & MMIO Controller
@@ -139,6 +164,7 @@ module sukuna_top #(
   wire [NUM_HARTS-1:0]                 uncached_core_req_ready;
   wire [NUM_HARTS-1:0]                 uncached_core_resp_valid;
   wire [NUM_HARTS*XLEN-1:0]            uncached_core_resp_rdata;
+  wire [NUM_HARTS-1:0]                 uncached_core_resp_err;
 
   wire                                 mmio_req_valid;
   wire                                 mmio_req_write;
@@ -148,6 +174,17 @@ module sukuna_top #(
   wire                                 mmio_req_ready;
   wire                                 mmio_resp_valid;
   wire [XLEN-1:0]                      mmio_resp_rdata;
+
+  // External Uncached / MMIO Bus (u_uncached_ctrl <-> u_biu_axi4)
+  wire                                 ext_mmio_req_valid;
+  wire                                 ext_mmio_req_write;
+  wire [XLEN-1:0]                      ext_mmio_req_addr;
+  wire [XLEN-1:0]                      ext_mmio_req_wdata;
+  wire [(XLEN/8)-1:0]                  ext_mmio_req_wstrb;
+  wire                                 ext_mmio_req_ready;
+  wire                                 ext_mmio_resp_valid;
+  wire [XLEN-1:0]                      ext_mmio_resp_rdata;
+  wire                                 ext_mmio_resp_err;
 
   sukuna_uncached_ctrl #(
     .NUM_HARTS  (NUM_HARTS),
@@ -165,6 +202,7 @@ module sukuna_top #(
     .core_req_ready_o (uncached_core_req_ready),
     .core_resp_valid_o(uncached_core_resp_valid),
     .core_resp_rdata_o(uncached_core_resp_rdata),
+    .core_resp_err_o  (uncached_core_resp_err),
 
     // On-chip MMIO (to sukuna_interrupt_subsys)
     .mmio_req_valid_o (mmio_req_valid),
@@ -176,15 +214,16 @@ module sukuna_top #(
     .mmio_resp_valid_i(mmio_resp_valid),
     .mmio_resp_rdata_i(mmio_resp_rdata),
 
-    // External Uncached Device
-    .ext_req_valid_o  (),
-    .ext_req_write_o  (),
-    .ext_req_addr_o   (),
-    .ext_req_wdata_o  (),
-    .ext_req_wstrb_o  (),
-    .ext_req_ready_i  (1'b0),
-    .ext_resp_valid_i (1'b0),
-    .ext_resp_rdata_i ({XLEN{1'b0}})
+    // External Uncached Device (Single-beat AXI4 via BIU)
+    .ext_req_valid_o  (ext_mmio_req_valid),
+    .ext_req_write_o  (ext_mmio_req_write),
+    .ext_req_addr_o   (ext_mmio_req_addr),
+    .ext_req_wdata_o  (ext_mmio_req_wdata),
+    .ext_req_wstrb_o  (ext_mmio_req_wstrb),
+    .ext_req_ready_i  (ext_mmio_req_ready),
+    .ext_resp_valid_i (ext_mmio_resp_valid),
+    .ext_resp_rdata_i (ext_mmio_resp_rdata),
+    .ext_resp_err_i   (ext_mmio_resp_err)
   );
 
   // --------------------------------------------------------------------------
@@ -209,11 +248,12 @@ module sukuna_top #(
     .meip_o           (meip),
     .seip_o           (seip),
     .mtip_o           (mtip),
-    .msip_o           (msip)
+    .msip_o           (msip),
+    .mtime_o          (clint_mtime)
   );
 
   // --------------------------------------------------------------------------
-  // Sukuna 3-SMT Core
+  // Sukuna Multi-Core (one hart per core, shared FPU)
   // --------------------------------------------------------------------------
   sukuna_core #(
     .NUM_HARTS      (NUM_HARTS),
@@ -229,8 +269,10 @@ module sukuna_top #(
     .seip_i          (seip),
     .mtip_i          (mtip),
     .msip_i          (msip),
+    .mtime_i         (clint_mtime),
     .l2_req_valid_o  (l2_req_valid),
     .l2_req_write_o  (l2_req_write),
+    .l2_req_cbo_op_o (l2_req_cbo_op),
     .l2_req_source_o (l2_req_source),
     .l2_req_paddr_w_o(l2_req_paddr_w),
     .l2_req_wdata_o  (l2_req_wdata),
@@ -238,6 +280,7 @@ module sukuna_top #(
     .l2_resp_valid_i (l2_resp_valid),
     .l2_resp_source_i(l2_resp_source),
     .l2_resp_rdata_i (l2_resp_rdata),
+    .l2_resp_err_i   (l2_resp_err),
     .l2_back_inv_valid_i  (l2_back_inv_valid),
     .l2_back_inv_paddr_w_i(l2_back_inv_paddr_w),
     .l2_write_pending_i   (l2_write_pending),
@@ -250,7 +293,8 @@ module sukuna_top #(
     .uncached_req_wdata_o  (uncached_core_req_wdata),
     .uncached_req_ready_i  (uncached_core_req_ready),
     .uncached_resp_valid_i (uncached_core_resp_valid),
-    .uncached_resp_rdata_i (uncached_core_resp_rdata)
+    .uncached_resp_rdata_i (uncached_core_resp_rdata),
+    .uncached_resp_err_i   (uncached_core_resp_err)
   );
 
   // --------------------------------------------------------------------------
@@ -264,6 +308,7 @@ module sukuna_top #(
     .rst_ni          (core_rst_n),
     .req_valid_i     (l2_req_valid),
     .req_write_i     (l2_req_write),
+    .req_cbo_op_i    (l2_req_cbo_op),
     .req_source_i    (l2_req_source),
     .req_paddr_w_i   (l2_req_paddr_w),
     .req_wdata_i     (l2_req_wdata),
@@ -271,6 +316,7 @@ module sukuna_top #(
     .resp_valid_o    (l2_resp_valid),
     .resp_source_o   (l2_resp_source),
     .resp_rdata_o    (l2_resp_rdata),
+    .resp_err_o      (l2_resp_err),
     .back_inv_valid_o  (l2_back_inv_valid),
     .back_inv_paddr_w_o(l2_back_inv_paddr_w),
     .write_pending_o   (l2_cache_write_pending),
@@ -280,7 +326,10 @@ module sukuna_top #(
     .mem_req_wdata_o (mem_req_wdata),
     .mem_req_ready_i (mem_req_ready),
     .mem_resp_valid_i(mem_resp_valid),
-    .mem_resp_rdata_i(mem_resp_rdata)
+    .mem_resp_good_i (mem_resp_good),
+    .mem_resp_good_way_i(mem_resp_good_way),
+    .mem_resp_rdata_i(mem_resp_rdata),
+    .mem_resp_err_i  (mem_resp_err)
   );
 
   // --------------------------------------------------------------------------
@@ -301,7 +350,19 @@ module sukuna_top #(
     .mem_req_wdata_i (mem_req_wdata),
     .mem_req_ready_o (mem_req_ready),
     .mem_resp_valid_o(mem_resp_valid),
+    .mem_resp_good_o (mem_resp_good),
+    .mem_resp_good_way_o(mem_resp_good_way),
     .mem_resp_rdata_o(mem_resp_rdata),
+    .mem_resp_err_o  (mem_resp_err),
+    .mmio_req_valid_i(ext_mmio_req_valid),
+    .mmio_req_write_i(ext_mmio_req_write),
+    .mmio_req_addr_i (ext_mmio_req_addr[AXI_ADDR_WIDTH-1:0]),
+    .mmio_req_wdata_i(ext_mmio_req_wdata),
+    .mmio_req_wstrb_i(ext_mmio_req_wstrb),
+    .mmio_req_ready_o(ext_mmio_req_ready),
+    .mmio_resp_valid_o(ext_mmio_resp_valid),
+    .mmio_resp_rdata_o(ext_mmio_resp_rdata),
+    .mmio_resp_err_o (ext_mmio_resp_err),
     .m_axi_awvalid   (m_axi_awvalid),
     .m_axi_awready   (m_axi_awready),
     .m_axi_awaddr    (m_axi_awaddr),
