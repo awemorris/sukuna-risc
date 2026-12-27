@@ -113,6 +113,9 @@ module sukuna_stage_if2 #(
 
   (* max_fanout = 16 *) wire wen_s0 = stall_n_i && !cyc2_state;
   (* max_fanout = 16 *) wire wen_s1 = stall_n_i && !hold_s_cyc1;
+  wire ce_s0_flg  = flush_i || (stall_n_i && (!cyc2_state || id_can_pair_inv_i));
+  wire clr_s0_flg = flush_i || cyc2_state;
+  wire ce_s1_flg  = flush_i || (stall_n_i && !hold_s_cyc1);
 
   // Registered outputs to ID stage
   assign if2_valid0_o         = reg_valid0_q;
@@ -187,74 +190,50 @@ module sukuna_stage_if2 #(
       reg_s1_ufpr2_q      <= 1'b0;
       slot1_is_older_q    <= 1'b0;
       s_taken_lo_q        <= 1'b0;
-    end else if (flush_i) begin
-      reg_valid0_q        <= 1'b0;
-      reg_fault0_q        <= 1'b0;
-      reg_acc_fault0_q    <= 1'b0;
-      reg_s0_miss_q       <= 1'b0;
-      reg_valid1_q        <= 1'b0;
-      reg_fault1_q        <= 1'b0;
-      reg_acc_fault1_q    <= 1'b0;
-      reg_s1_miss_q       <= 1'b0;
-      reg_can_pair_even_q <= 1'b0;
-      reg_s0_is_fma_q     <= 1'b0;
-      reg_s1_is_fma_q     <= 1'b0;
-      reg_s0_ugpr1_q      <= 1'b0;
-      reg_s0_ugpr2_q      <= 1'b0;
-      reg_s1_ugpr1_q      <= 1'b0;
-      reg_s1_ugpr2_q      <= 1'b0;
-      reg_s0_ufpr1_q      <= 1'b0;
-      reg_s0_ufpr2_q      <= 1'b0;
-      reg_s1_ufpr1_q      <= 1'b0;
-      reg_s1_ufpr2_q      <= 1'b0;
-      slot1_is_older_q    <= 1'b0;
-      s_taken_lo_q        <= 1'b0;
-    end else if (stall_n_i) begin
-      // Direct slot loads: s0 <- S[31:0], s1 <- S[63:32]
-      if (wen_s0) begin
-        reg_inst0_q      <= l1i_inst_i[31:0];
-        reg_pc0_q        <= if1_pc_i;
-        reg_fault0_q     <= if1_fault_i;
-        reg_acc_fault0_q <= in_acc_fault;
-        reg_valid0_q     <= resp_available && !if1_odd_i;
-        reg_s0_miss_q    <= resp_available && l1i_is_miss_i;
-        reg_s0_is_fma_q  <= in_s0_is_fma;
-        reg_s0_ugpr1_q   <= in_no_flt && l1i_meta_i[1];
-        reg_s0_ugpr2_q   <= in_no_flt && l1i_meta_i[2];
-        reg_s0_ufpr1_q   <= in_s0_ufpr1;
-        reg_s0_ufpr2_q   <= in_s0_ufpr2;
-      end else if (id_can_pair_inv_i) begin
-        // Cyc 2 (B+C paired): invalidate s0 -> Cyc 3a [-, D]
-        reg_valid0_q     <= 1'b0;
-        reg_fault0_q     <= 1'b0;
-        reg_acc_fault0_q <= 1'b0;
-        reg_s0_miss_q    <= 1'b0;
-        reg_s0_is_fma_q  <= 1'b0;
-        reg_s0_ugpr1_q   <= 1'b0;
-        reg_s0_ugpr2_q   <= 1'b0;
-        reg_s0_ufpr1_q   <= 1'b0;
-        reg_s0_ufpr2_q   <= 1'b0;
+    end else begin
+      if (ce_s0_flg) begin
+        reg_fault0_q     <= clr_s0_flg ? 1'b0 : if1_fault_i;
+        reg_acc_fault0_q <= clr_s0_flg ? 1'b0 : in_acc_fault;
+        reg_valid0_q     <= clr_s0_flg ? 1'b0 : (resp_available && !if1_odd_i);
+        reg_s0_miss_q    <= clr_s0_flg ? 1'b0 : (resp_available && l1i_is_miss_i);
+        reg_s0_is_fma_q  <= clr_s0_flg ? 1'b0 : in_s0_is_fma;
+        reg_s0_ugpr1_q   <= clr_s0_flg ? 1'b0 : (in_no_flt && l1i_meta_i[1]);
+        reg_s0_ugpr2_q   <= clr_s0_flg ? 1'b0 : (in_no_flt && l1i_meta_i[2]);
+        reg_s0_ufpr1_q   <= clr_s0_flg ? 1'b0 : in_s0_ufpr1;
+        reg_s0_ufpr2_q   <= clr_s0_flg ? 1'b0 : in_s0_ufpr2;
       end
 
-      if (wen_s1) begin
-        reg_inst1_q      <= l1i_inst_i[63:32];
-        reg_pc1_q        <= {if1_pc_i[XLEN-1:3], 3'b100};
-        reg_fault1_q     <= if1_fault_i;
-        reg_acc_fault1_q <= in_acc_fault;
-        reg_valid1_q     <= resp_available;
-        reg_s1_miss_q    <= resp_available && l1i_is_miss_i;
-        reg_s1_is_fma_q  <= in_s1_is_fma;
-        reg_s1_ugpr1_q   <= in_no_flt && l1i_meta_i[3];
-        reg_s1_ugpr2_q   <= in_no_flt && l1i_meta_i[4];
-        reg_s1_ufpr1_q   <= in_s1_ufpr1;
-        reg_s1_ufpr2_q   <= in_s1_ufpr2;
+      if (ce_s1_flg) begin
+        reg_fault1_q     <= flush_i ? 1'b0 : if1_fault_i;
+        reg_acc_fault1_q <= flush_i ? 1'b0 : in_acc_fault;
+        reg_valid1_q     <= flush_i ? 1'b0 : resp_available;
+        reg_s1_miss_q    <= flush_i ? 1'b0 : (resp_available && l1i_is_miss_i);
+        reg_s1_is_fma_q  <= flush_i ? 1'b0 : in_s1_is_fma;
+        reg_s1_ugpr1_q   <= flush_i ? 1'b0 : (in_no_flt && l1i_meta_i[3]);
+        reg_s1_ugpr2_q   <= flush_i ? 1'b0 : (in_no_flt && l1i_meta_i[4]);
+        reg_s1_ufpr1_q   <= flush_i ? 1'b0 : in_s1_ufpr1;
+        reg_s1_ufpr2_q   <= flush_i ? 1'b0 : in_s1_ufpr2;
       end
 
-      reg_can_pair_even_q <= hold_s_cyc1 ? 1'b0 : l1i_meta_i[0];
-      s_taken_lo_q        <= hold_s_cyc1 && resp_available && !l1i_is_miss_i;
-      slot1_is_older_q    <= hold_s_cyc1 ? 1'b1 :
-                             cyc2_state  ? id_can_pair_inv_i :
-                             (resp_available && if1_odd_i);
+      if (flush_i) begin
+        reg_can_pair_even_q <= 1'b0;
+        slot1_is_older_q    <= 1'b0;
+        s_taken_lo_q        <= 1'b0;
+      end else if (stall_n_i) begin
+        if (wen_s0) begin
+          reg_inst0_q <= l1i_inst_i[31:0];
+          reg_pc0_q   <= if1_pc_i;
+        end
+        if (wen_s1) begin
+          reg_inst1_q <= l1i_inst_i[63:32];
+          reg_pc1_q   <= {if1_pc_i[XLEN-1:3], 3'b100};
+        end
+        reg_can_pair_even_q <= hold_s_cyc1 ? 1'b0 : l1i_meta_i[0];
+        s_taken_lo_q        <= hold_s_cyc1 && resp_available && !l1i_is_miss_i;
+        slot1_is_older_q    <= hold_s_cyc1 ? 1'b1 :
+                               cyc2_state  ? id_can_pair_inv_i :
+                               (resp_available && if1_odd_i);
+      end
     end
   end
 
@@ -262,6 +241,37 @@ module sukuna_stage_if2 #(
   wire _unused = &{1'b0, _unused_hart, stall_i, s_taken_lo_q, 1'b0};
 
 `ifndef SYNTHESIS
+  reg [8:0] sh_s0_flg_q;
+  reg [8:0] sh_s1_flg_q;
+  wire [8:0] cur_s0_flg = {reg_valid0_q, reg_fault0_q, reg_acc_fault0_q, reg_s0_miss_q,
+                           reg_s0_is_fma_q, reg_s0_ugpr1_q, reg_s0_ugpr2_q, reg_s0_ufpr1_q, reg_s0_ufpr2_q};
+  wire [8:0] cur_s1_flg = {reg_valid1_q, reg_fault1_q, reg_acc_fault1_q, reg_s1_miss_q,
+                           reg_s1_is_fma_q, reg_s1_ugpr1_q, reg_s1_ugpr2_q, reg_s1_ufpr1_q, reg_s1_ufpr2_q};
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sh_s0_flg_q <= 9'd0;
+      sh_s1_flg_q <= 9'd0;
+    end else if (flush_i) begin
+      sh_s0_flg_q <= 9'd0;
+      sh_s1_flg_q <= 9'd0;
+    end else if (stall_n_i) begin
+      if (wen_s0) begin
+        sh_s0_flg_q <= {resp_available && !if1_odd_i, if1_fault_i, in_acc_fault,
+                        resp_available && l1i_is_miss_i, in_s0_is_fma,
+                        in_no_flt && l1i_meta_i[1], in_no_flt && l1i_meta_i[2],
+                        in_s0_ufpr1, in_s0_ufpr2};
+      end else if (id_can_pair_inv_i) begin
+        sh_s0_flg_q <= 9'd0;
+      end
+      if (wen_s1) begin
+        sh_s1_flg_q <= {resp_available, if1_fault_i, in_acc_fault,
+                        resp_available && l1i_is_miss_i, in_s1_is_fma,
+                        in_no_flt && l1i_meta_i[3], in_no_flt && l1i_meta_i[4],
+                        in_s1_ufpr1, in_s1_ufpr2};
+      end
+    end
+  end
+
   function automatic fn_chk_pair_blk(input [31:0] i0, input [31:0] i1);
     reg [6:0] op0, op1, f7_0;
     reg [2:0] f3_0, f3_1;
@@ -294,6 +304,12 @@ module sukuna_stage_if2 #(
       end
       if (wen_s1 !== (!stall_i && !hold_s_cyc1)) begin
         $fatal(1, "stage_if2: wen_s1 mismatch");
+      end
+      if (cur_s0_flg !== sh_s0_flg_q) begin
+        $fatal(1, "stage_if2: slot0 flag CE shadow mismatch");
+      end
+      if (cur_s1_flg !== sh_s1_flg_q) begin
+        $fatal(1, "stage_if2: slot1 flag CE shadow mismatch");
       end
     end
     if (rst_ni && !flush_i && !stall_i) begin
