@@ -557,7 +557,7 @@ module sukuna_stage_ex #(
 
   // Decouple br_go_en from trap_flush (flush_i = trap_flush || flush_pipe_i); redirect_valid_q & flush_pipe_q OR with trap_flush!
   // Pre-combine br_go_en && !br_target_bit1 before cmp_ltu so addsub_cb hits only 1 LUT3!
-  wire br_go_en = l0_valid_i && !priv_has_exc && !ex_freeze && !flush_pipe_i;
+  wire br_go_en = l0_valid_i && !priv_has_exc && !ex_freeze && !flush_pipe_i && !interrupt_pending_i;
 
   // --------------------------------------------------------------------------
   // INT-EU Operand Routing (Lane 0 only — 0-MUX direct from fwd_l0_src1/2!)
@@ -568,7 +568,7 @@ module sukuna_stage_ex #(
   wire l0_op_is_sys = l0_is_sys_i;
   wire ma_irq_preempt;
   wire int_valid    = !int_freeze && l0_valid_i && int_en_l0_i && !l0_op_is_fp && !l0_op_is_sys &&
-                      !is_jump0 && !priv_has_exc && !ma_irq_preempt;
+                      !is_jump0 && !priv_has_exc && !interrupt_pending_i;
 
   wire [XLEN-1:0] int_src1    = fwd_l0_src1;
   wire [XLEN-1:0] int_src2    = fwd_l0_src2;
@@ -579,7 +579,7 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] jump_link_pc = l0_pc_i + 64'd4;
   // Decouple ext_wb_valid from cmp_ltu (is_jump0 is always taken -> only check fast 1-LUT4 br_target_bit1!)
   wire br_target_bit1;
-  wire            ext_wb_valid = (!ex_freeze && ((is_csr_op && !csr_illegal) || (is_jump0 && !br_target_bit1))) || fp_commit_now;
+  wire            ext_wb_valid = (!ex_freeze && ((is_csr_op && !csr_illegal) || (is_jump0 && !br_target_bit1 && !interrupt_pending_i))) || fp_commit_now;
   // Data-mux select decoupled from ex_freeze AND fp_resp_valid_i (uses registered csr_rdata_q!)
   wire            fp_in_ex     = (fp_state_q == FP_WAIT) || (fp_state_q == FP_HOLD);
   wire            ext_wb_sel   = is_csr_op || is_jump0 || fp_in_ex;
@@ -667,9 +667,14 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] ma_offset = ma_en_l0_i ? l0_imm_i    : l1_imm_i;
   wire [XLEN-1:0] ma_wdata  = ma_en_l0_i ? (is_fp_store ? fwd_fpr_src2 : fwd_l0_src2) : fwd_l1_src2;
 
-  // Preempt memory ops BEFORE entering MA-EU when an asynchronous interrupt is pending (drain MA first!)
-  wire irq_ma_drain_stall = interrupt_pending_i && ma_valid && (ma_busy || ma_out_valid);
-  assign ma_irq_preempt   = ma_valid && !ex_freeze && !flush_i && interrupt_pending_i && !ma_busy && !ma_out_valid;
+  // Preempt eligible EX instructions when async IRQ is pending (drain in-flight MA & WB CSR/sys first!)
+  // Moves IRQ acceptance to l0_force_irq_q so WB irq_taken is 1 FF (breaks ma_busy -> u_wb -> trap_flush!)
+  wire ex_irq_elig        = l0_valid_i && !priv_has_exc && !is_priv_op && !is_csr_op && !br_misal_pre && !is_fp_op;
+  wire wb_sys_in_flight   = sys_csr_wen_q || sys_mret_q || sys_sret_q || sys_wfi_q ||
+                            sys_sfence_q || sys_fence_i_q || sys_exc_q || br_misal_q || l0_force_irq_q;
+  wire ex_irq_wait        = ma_busy || ma_out_valid || wb_l0_pending_q || wb_sys_in_flight;
+  wire irq_ma_drain_stall = interrupt_pending_i && ex_irq_elig && ex_irq_wait;
+  assign ma_irq_preempt   = ex_irq_elig && !ex_freeze && !flush_i && interrupt_pending_i && !ex_irq_wait;
   wire ma_req_valid       = ma_valid && !ex_freeze && !flush_i && !interrupt_pending_i;
 
   wire            ma_accept_rdy;
