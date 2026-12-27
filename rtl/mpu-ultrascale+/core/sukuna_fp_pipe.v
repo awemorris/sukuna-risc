@@ -2157,6 +2157,15 @@ module sukuna_fp_pipe #(
                               ({5{x_src0_q[X_2C]}}  & c2_fflags_q) |
                               ({5{x_src0_q[X_F2I]}} & f2i_fflags_q);
 
+  // Bits of the two copies of a shifter, or of a word, that no one takes.
+  wire _unused = &{1'b0, m_src_bus[4:0], s1_ma_lo[52:27], s1_ma_hi[26:0], s1_mb_lo[52:27], s1_mb_hi[26:0],
+                   s1_mc_lo[52:27], s1_mc_hi[26:0], fine_lo[67:34], fine_hi[33:0],
+                   align0[163:41], align1[163:82], align1[40:0], align2[163:123], align2[81:0], align3[122:0],
+                   p_ext0[163:82], p_ext1[81:0], y_hi_co, s9_hi_q[81:80],
+                   norm85_0[84:29], norm85_1[84:58], norm85_1[28:0], norm85_2[57:0],
+                   i2f_norm0[63:32], i2f_norm1[31:0], div_sub[53], op1_b_dp[62:0], box_b_1c[30:0],
+                   s2_ds_subn_sh[23], 1'b0};
+
 endmodule
 
 `default_nettype wire
