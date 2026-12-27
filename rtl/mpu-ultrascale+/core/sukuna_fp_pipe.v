@@ -515,9 +515,9 @@ module sukuna_fp_pipe #(
   genvar gn;
   generate
     for (gn = 0; gn < NS; gn = gn + 1) begin : g_slot_m
-      reg [4:0]       rd_q;
-      reg [TAG_W-1:0] tag_q;
-      reg [4:0]       src_q;
+      reg [4:0]       rd_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+      reg [TAG_W-1:0] tag_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+      reg [4:0]       src_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
       wire ins_n = (|fire_c) && pos_w[gn];
       wire clm_n = (gn == NS - 1) && div_claim_q;
