@@ -157,6 +157,9 @@ int main(int argc, char **argv) {
   }
   u->rst_ni = 1;
 
+  uint64_t l1d_err_kill_cnt[2] = {0, 0};
+  uint64_t l1d_err_kill_younger_cnt[2] = {0, 0};
+
   auto observe_hart = [&](int h) {
     /* Extract WB signals */
     bool l0_c, l1_c, rf_w0, rf_w1, l1_wfpr, fpr_w, ffl_w, tr_v, tr_irq, old_l1, l1_exc;
@@ -211,6 +214,16 @@ int main(int argc, char **argv) {
       s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
+      if (ex->u_agu_eu__DOT__s2b_l1d_err_kill) {
+        l1d_err_kill_cnt[h]++;
+        if (ex->u_agu_eu__DOT__s0_valid_q || ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2a_valid_q)
+          l1d_err_kill_younger_cnt[h]++;
+      }
+      if ((ex->u_agu_eu__DOT__s2b_l1d_err_kill ? 1 : 0) !=
+          ((ex->u_agu_eu__DOT__l1d_resp_valid_i && ex->u_agu_eu__DOT__l1d_resp_err_i) ? 1 : 0)) {
+        std::fprintf(stderr, "ASSERT FAIL [L1D err kill eq] h=%d cyc=%llu\n", h, (unsigned long long)cycles);
+        assert_fails++;
+      }
       {
         uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
         uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
@@ -274,6 +287,16 @@ int main(int argc, char **argv) {
       s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
+      if (ex->u_agu_eu__DOT__s2b_l1d_err_kill) {
+        l1d_err_kill_cnt[h]++;
+        if (ex->u_agu_eu__DOT__s0_valid_q || ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2a_valid_q)
+          l1d_err_kill_younger_cnt[h]++;
+      }
+      if ((ex->u_agu_eu__DOT__s2b_l1d_err_kill ? 1 : 0) !=
+          ((ex->u_agu_eu__DOT__l1d_resp_valid_i && ex->u_agu_eu__DOT__l1d_resp_err_i) ? 1 : 0)) {
+        std::fprintf(stderr, "ASSERT FAIL [L1D err kill eq] h=%d cyc=%llu\n", h, (unsigned long long)cycles);
+        assert_fails++;
+      }
       {
         uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
         uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
@@ -558,6 +581,13 @@ int main(int argc, char **argv) {
                        (ex->u_agu_eu__DOT__buf_valid_q ? 1 : 0) +
                        (ex->u_agu_eu__DOT__cbo_active_q ? 1 : 0) +
                        sc_amo;
+  }
+
+  uint64_t l1d_err_tot = l1d_err_kill_cnt[0] + l1d_err_kill_cnt[1];
+  uint64_t l1d_err_yng = l1d_err_kill_younger_cnt[0] + l1d_err_kill_younger_cnt[1];
+  if (l1d_err_tot > 0) {
+    std::printf("L1D_ERR_KILL_MON: total=%llu with_younger=%llu\n",
+                (unsigned long long)l1d_err_tot, (unsigned long long)l1d_err_yng);
   }
 
   u->final();
