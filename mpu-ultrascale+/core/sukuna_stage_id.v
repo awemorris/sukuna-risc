@@ -832,11 +832,11 @@ module sukuna_stage_id #(
   wire ref_14_stall = (ref_s0_r1_ns || ref_s0_r2_ns || ref_s1_r1_ns || ref_s1_r2_ns || ref_f1_ns || ref_f2_ns || ref_f3_ns) ||
                       ((ref_s0_r1_2b || ref_s0_r2_2b || ref_s1_r1_2b || ref_s1_r2_2b || ref_f1_2b || ref_f2_2b || ref_f3_2b) && !ma_s2b_resp_ok_i);
 
-  wire orig_lu_nos2b = (issue_s0 && (l0_rs1_lu_nos2b || l0_rs2_lu_nos2b)) ||
-                       (issue_s1 && (l1_rs1_lu_nos2b || l1_rs2_lu_nos2b)) ||
+  wire orig_lu_nos2b = (issue_s0 && !if2_fault0_i && !if2_acc_fault0_i && (l0_rs1_lu_nos2b || l0_rs2_lu_nos2b)) ||
+                       (issue_s1 && !if2_fault1_i && !if2_acc_fault1_i && (l1_rs1_lu_nos2b || l1_rs2_lu_nos2b)) ||
                        (older_valid && (fpr1_lu_nos2b || fpr2_lu_nos2b || fpr3_lu_nos2b));
-  wire orig_lu_s2b   = (issue_s0 && (l0_rs1_hit_s2b || l0_rs2_hit_s2b)) ||
-                       (issue_s1 && (l1_rs1_hit_s2b || l1_rs2_hit_s2b)) ||
+  wire orig_lu_s2b   = (issue_s0 && !if2_fault0_i && !if2_acc_fault0_i && (l0_rs1_hit_s2b || l0_rs2_hit_s2b)) ||
+                       (issue_s1 && !if2_fault1_i && !if2_acc_fault1_i && (l1_rs1_hit_s2b || l1_rs2_hit_s2b)) ||
                        (older_valid && ((uses_fpr1 && fpr1_hit_s2b) || (uses_fpr2 && fpr2_hit_s2b) || (uses_fpr3 && fpr3_hit_s2b)));
   wire orig_lu_stall = orig_lu_nos2b || (orig_lu_s2b && !ma_s2b_resp_ok_i);
 
