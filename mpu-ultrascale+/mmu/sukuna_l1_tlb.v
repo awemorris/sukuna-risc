@@ -329,8 +329,6 @@ module sukuna_l1_tlb #(
   wire eq_cached_ok_ref = is_bare ? bare_is_ddr
                                   : (canonical_ok && !fault_hold_match && cam_is_ddr && !(|match_fault_vec));
   wire eq_cached_ok_lkp = hit_o && !page_fault_o && !is_uncached_o;
-  wire eq_refill_start  = lookup_valid_i && !is_bare && !tlb_hit && canonical_ok && !refill_fault_hold_q && !refill_busy_q;
-  wire eq_refill_old    = lookup_valid_i && !is_bare && !tlb_hit && canonical_ok && !refill_fault_hold_q && !refill_busy_q;
   reg [63:0] eq_tlb_checks_q;
   reg [63:0] eq_tlb_lkp_checks_q;
   reg [63:0] eq_tlb_mismatches_q;
@@ -341,9 +339,6 @@ module sukuna_l1_tlb #(
       eq_tlb_mismatches_q <= 64'd0;
     end else begin
       eq_tlb_checks_q <= eq_tlb_checks_q + 64'd1;
-      if (eq_refill_start !== eq_refill_old) begin
-        $fatal(1, "l1_tlb: refill start condition mismatch");
-      end
       if (cached_ok_o !== eq_cached_ok_ref) begin
         eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
         $display("ERROR [l1_tlb IS_ITLB=%0d] cached_ok_o mismatch: got=%b ref=%b",

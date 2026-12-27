@@ -49,7 +49,8 @@ clr_pt:
     li      t1, (0x80F00 << 10) | 0x01   /* non-leaf pointing to DECERR -> cause 1 */
     sd      t1, 24(t2)
 
-    /* L0 (@ 0x80042000): identity map 0x80000000..0x8005FFFF (96 pages, RWX) */
+    /* L0 (@ 0x80042000): identity map 0x80000000..0x8005FFFF (96 pages, RWX)
+     * plus entry 511 (VA 0x801FF000) -> PA 0x80030000 (RWX) for 4KB boundary crossing into 0x80200000 */
     li      t3, 0x80042000
     li      t4, 0x80000
     li      t5, 96
@@ -61,6 +62,31 @@ fill_l0:
     addi    t4, t4, 1
     addi    t5, t5, -1
     bnez    t5, fill_l0
+    li      t3, 0x80042FF8      /* L0[511] = VA 0x801FF000 */
+    li      t1, (0x80030 << 10) | 0xCF
+    sd      t1, 0(t3)
+
+    /* Place 4KB-boundary stall sequence at PA 0x80030FE8..0x80030FFC (VA 0x801FFFE8..0x801FFFFC):
+     *   0xFE8: div  t2, t0, t1   (0x0262c3b3)  -- EX stall while IF1 crosses to 0x80200000
+     *   0xFEC: ld   t3, 0(s8)    (0x000c3e03)  -- load-use producer
+     *   0xFF0: add  t3, t3, t2   (0x007e0e33)  -- load-use stall
+     *   0xFF4: mul  t5, t0, t1   (0x02628f33)  -- non-pairable IF2 stall
+     *   0xFF8: mul  t6, t1, t0   (0x02530fb3)
+     *   0xFFC: nop               (0x00000013)  -- falls through to 0x80200000!
+     */
+    li      t0, 0x80030FE8
+    li      t1, 0x0262c3b3
+    sw      t1, 0(t0)
+    li      t1, 0x000c3e03
+    sw      t1, 4(t0)
+    li      t1, 0x007e0e33
+    sw      t1, 8(t0)
+    li      t1, 0x02628f33
+    sw      t1, 12(t0)
+    li      t1, 0x02530fb3
+    sw      t1, 16(t0)
+    li      t1, 0x00000013
+    sw      t1, 20(t0)
 
     /* Place valid return stub at PA 0x80200000 (addi a5, a5, 1; ret) */
     li      t0, 0x80200000
@@ -204,6 +230,54 @@ ret_3b:
     bne     a2, t0, fail_3
     bne     a3, s4, fail_3
 
+    /* ======================================================================
+     * Group 4: 4KB page-boundary crossing (VA 0x801FFFE8 -> 0x80200000) with
+     *          same-cycle EX div / load-use / IF2 stall + ITLB miss / fault
+     * ====================================================================== */
+
+    /* 4a. Same-cycle 4KB boundary ITLB miss + EX div / load-use / IF2 stall */
+    sfence.vma
+    li      t0, 1234567
+    li      t1, 13
+    li      t4, 0x801FFFE8
+    jalr    ra, t4, 0           /* crosses 0x801FFFFC -> 0x80200000 (ITLB miss) -> a5 += 1 -> ret */
+    li      t0, 5
+    bne     a5, t0, fail_4
+
+    /* 4b. Same-cycle 4KB boundary inst page fault (cause 12) + stalls */
+    li      t2, 0x80041000
+    li      t1, (0x80200 << 10) | 0xC7   /* X=0 on 0x80200000 */
+    sd      t1, 8(t2)
+    sfence.vma
+    lla     s7, ret_4b
+    li      t0, 1234567
+    li      t1, 13
+    li      t4, 0x801FFFE8
+    jalr    ra, t4, 0
+    j       fail_4
+ret_4b:
+    bne     a1, s2, fail_4
+    li      t0, 12
+    bne     a2, t0, fail_4
+    bne     a3, s2, fail_4
+
+    /* 4c. Same-cycle 4KB boundary inst access fault (PTW DECERR, cause 1) + stalls */
+    li      t2, 0x80041000
+    li      t1, (0x80F00 << 10) | 0x01   /* non-leaf -> DECERR on 0x80200000 */
+    sd      t1, 8(t2)
+    sfence.vma
+    lla     s7, ret_4c
+    li      t0, 1234567
+    li      t1, 13
+    li      t4, 0x801FFFE8
+    jalr    ra, t4, 0
+    j       fail_4
+ret_4c:
+    bne     a1, s2, fail_4
+    li      t0, 1
+    bne     a2, t0, fail_4
+    bne     a3, s2, fail_4
+
     /* Return to M-mode via ecall */
     lla     s7, ret_done
     ecall
@@ -211,7 +285,7 @@ ret_3b:
 ret_done:
     csrw    satp, zero
     sfence.vma
-    li      t0, 3
+    li      t0, 4
     sd      t0, 0(s11)
     sd      zero, 8(s11)
     j       park_hart1
@@ -243,6 +317,15 @@ exit_fail_3:
     li      t0, 0x403
     sd      t0, 8(s11)
     j       park_hart1
+fail_4:
+    lla     s7, exit_fail_4
+    ecall
+exit_fail_4:
+    csrw    satp, zero
+    sfence.vma
+    li      t0, 0x404
+    sd      t0, 8(s11)
+    j       park_hart1
 
 .balign 8
 trap_handler:
@@ -256,6 +339,8 @@ trap_handler:
     lla     t0, exit_fail_2
     beq     s7, t0, to_mmode
     lla     t0, exit_fail_3
+    beq     s7, t0, to_mmode
+    lla     t0, exit_fail_4
     beq     s7, t0, to_mmode
     j       1f
 to_mmode:
