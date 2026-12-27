@@ -423,8 +423,8 @@ module sukuna_agu_eu #(
   // --------------------------------------------------------------------------
   // EX acceptance (flip-flops only)
   // --------------------------------------------------------------------------
-  reg  s1_serial_blk_q;   // S1 holds a serial access
-  reg  s2_blk_q;          // S2 holds a discarded or serial access
+  (* dont_touch = "true" *) reg s1_serial_blk_q;  // S1 holds a serial access
+  (* dont_touch = "true" *) reg s2_blk_q;         // S2 holds a discarded or serial access
   wire accept_rdy = !hold_q && !(|wq_valid_q) && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
   wire ex_accept_now = req_valid_i && accept_rdy && !kill_next;
 

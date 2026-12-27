@@ -291,14 +291,14 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] int_wb_data;
   wire [XLEN-1:0] ma_wb_data;
 
-  reg [6:0]      ma_cap_vld_q;
+  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_q;
   reg [XLEN-1:0] ma_cap_data_q [0:6];
   // Copies of ma_cap_vld_q that select the operand bits [15:0], [31:16],
   // [47:32] and [63:48]
-  (* keep = "true", equivalent_register_removal = "no" *) reg [6:0] ma_cap_vld_s0_q;
-  (* keep = "true", equivalent_register_removal = "no" *) reg [6:0] ma_cap_vld_s1_q;
-  (* keep = "true", equivalent_register_removal = "no" *) reg [6:0] ma_cap_vld_s2_q;
-  (* keep = "true", equivalent_register_removal = "no" *) reg [6:0] ma_cap_vld_s3_q;
+  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s0_q;
+  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s1_q;
+  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s2_q;
+  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s3_q;
   wire [XLEN-1:0] eff_ma_wb [0:6];
   genvar ck;
   generate
@@ -313,18 +313,18 @@ module sukuna_stage_ex #(
   // The GPR operands are selected twice. The first copy feeds only the adder,
   // the compares and the branch target; the second copy (_b) feeds the shifter,
   // multiplier, divider, CSR and FP requests and the memory access unit
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                                    (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb[0] :
-                                                    l0_src1_i;
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                                    (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb[1] :
-                                                    l0_src2_i;
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                                    (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb[2] :
-                                                    l1_src1_i;
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                                    (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb[3] :
-                                                    l1_src2_i;
+  wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb[0] :
+                                l0_src1_i;
+  wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb[1] :
+                                l0_src2_i;
+  wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb[2] :
+                                l1_src1_i;
+  wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data :
+                                (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb[3] :
+                                l1_src2_i;
 
   (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src1_b = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
                                                       (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb[0] :
@@ -1237,8 +1237,8 @@ module sukuna_stage_ex #(
   wire [4:0] wb_rd_next = other_ex_stall ? rd_next_frz : rd_next_go;
 
   // Two copies: one addresses the register files, one feeds the ID compares
-  (* keep = "true", equivalent_register_removal = "no" *) reg [4:0] wb_rd_q;
-  (* keep = "true", equivalent_register_removal = "no" *) reg [4:0] wb_rd_id_q;
+  (* dont_touch = "true" *) reg [4:0] wb_rd_q;
+  (* dont_touch = "true" *) reg [4:0] wb_rd_id_q;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       wb_rd_q    <= 5'd0;

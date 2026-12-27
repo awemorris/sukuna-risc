@@ -94,10 +94,10 @@ module sukuna_csr_unit #(
   output wire                   senvcfg_cbcfe_o,
   // Legality of CBO and FP instructions under the current privilege and CSRs,
   // held in flip-flops that change in the same cycle as their sources
-  output reg                    cbo_inval_ill_o,  // cbo.inval is illegal
-  output reg                    cbo_cf_ill_o,     // cbo.clean / cbo.flush are illegal
-  output reg                    fp_off_o,         // mstatus.FS is Off
-  output reg                    frm_bad_o,        // frm holds a reserved rounding mode
+  (* dont_touch = "true" *) output reg                    cbo_inval_ill_o,  // cbo.inval is illegal
+  (* dont_touch = "true" *) output reg                    cbo_cf_ill_o,     // cbo.clean / cbo.flush are illegal
+  (* dont_touch = "true" *) output reg                    fp_off_o,         // mstatus.FS is Off
+  (* dont_touch = "true" *) output reg                    frm_bad_o,        // frm holds a reserved rounding mode
   output wire                   sfence_flush_o,
   output reg                    wfi_sleep_o,     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
