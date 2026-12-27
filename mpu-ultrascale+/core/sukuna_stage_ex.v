@@ -78,6 +78,10 @@ module sukuna_stage_ex #(
 
   // Enable Bits & Slot Order from ID
   input  wire                   slot1_is_older_i,
+  input  wire                   s1_older_s1_lo_i,
+  input  wire                   s1_older_s1_hi_i,
+  input  wire                   s1_older_s2_lo_i,
+  input  wire                   s1_older_s2_hi_i,
   input  wire                   int_en_l0_i,
   input  wire                   int_en_l1_i,
   input  wire                   ma_en_l0_i,
@@ -314,8 +318,10 @@ module sukuna_stage_ex #(
   wire [4:0]      m_rd          = slot1_is_older_i ? l1_rd_i          : l0_rd_i;
   wire [4:0]      m_rs1         = slot1_is_older_i ? l1_rs1_i         : l0_rs1_i;
   wire [4:0]      m_rs2         = slot1_is_older_i ? l1_rs2_i         : l0_rs2_i;
-  wire [XLEN-1:0] m_src1        = slot1_is_older_i ? fwd_l1_src1      : fwd_l0_src1;
-  wire [XLEN-1:0] m_src2        = slot1_is_older_i ? fwd_l1_src2      : fwd_l0_src2;
+  wire [XLEN-1:0] m_src1        = {s1_older_s1_hi_i ? fwd_l1_src1[XLEN-1:32] : fwd_l0_src1[XLEN-1:32],
+                                   s1_older_s1_lo_i ? fwd_l1_src1[31:0]      : fwd_l0_src1[31:0]};
+  wire [XLEN-1:0] m_src2        = {s1_older_s2_hi_i ? fwd_l1_src2[XLEN-1:32] : fwd_l0_src2[XLEN-1:32],
+                                   s1_older_s2_lo_i ? fwd_l1_src2[31:0]      : fwd_l0_src2[31:0]};
   wire [XLEN-1:0] m_imm         = slot1_is_older_i ? l1_imm_i         : l0_imm_i;
   wire [4:0]      m_alu_op      = slot1_is_older_i ? l1_alu_op_i      : l0_alu_op_i;
   wire [7:0]      m_mem_op      = slot1_is_older_i ? l1_mem_op_i      : l0_mem_op_i;
@@ -1153,6 +1159,14 @@ module sukuna_stage_ex #(
                                  ((wb_seq_diff_nohold != 5'd0) && !wb_seq_diff_nohold[4]));
 
 `ifndef SYNTHESIS
+  always @(posedge clk_i) begin
+    if (rst_ni) begin
+      if ((s1_older_s1_lo_i !== slot1_is_older_i) || (s1_older_s1_hi_i !== slot1_is_older_i) ||
+          (s1_older_s2_lo_i !== slot1_is_older_i) || (s1_older_s2_hi_i !== slot1_is_older_i)) begin
+        $fatal(1, "stage_ex: replicated slot1_is_older mismatch");
+      end
+    end
+  end
   wire [4:0] int_wb_seq       = wb_hold_cap_q ? wb_hold_seq_q : int_wb_seq_q;
   wire [4:0] wb_seq_diff      = int_wb_seq - ma_out_seq;
   wire       orig_slot1_older = ma_out_valid && (!int_wb_valid || ((wb_seq_diff != 5'd0) && !wb_seq_diff[4]));

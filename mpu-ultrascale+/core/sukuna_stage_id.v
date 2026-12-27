@@ -154,6 +154,10 @@ module sukuna_stage_id #(
 
   // Control Enable Bits & Slot Order to EX
   (* max_fanout = 16 *) output reg ex_slot1_is_older_o,
+  (* keep = "true", max_fanout = 8 *) output reg ex_s1_older_s1_lo_o,
+  (* keep = "true", max_fanout = 8 *) output reg ex_s1_older_s1_hi_o,
+  (* keep = "true", max_fanout = 8 *) output reg ex_s1_older_s2_lo_o,
+  (* keep = "true", max_fanout = 8 *) output reg ex_s1_older_s2_hi_o,
   output reg              ex_int_en_l0_o,
   output reg              ex_int_en_l1_o,
   output reg              ex_ma_en_l0_o,
@@ -649,6 +653,10 @@ module sukuna_stage_id #(
       ex_l1_fp_uses_rm_o   <= 1'b0;
 
       ex_slot1_is_older_o  <= 1'b0;
+      ex_s1_older_s1_lo_o  <= 1'b0;
+      ex_s1_older_s1_hi_o  <= 1'b0;
+      ex_s1_older_s2_lo_o  <= 1'b0;
+      ex_s1_older_s2_hi_o  <= 1'b0;
       ex_int_en_l0_o       <= 1'b0;
       ex_int_en_l1_o       <= 1'b0;
       ex_ma_en_l0_o        <= 1'b0;
@@ -713,6 +721,10 @@ module sukuna_stage_id #(
 
       if (stall_n_i) begin
         ex_slot1_is_older_o  <= if2_slot1_is_older_i;
+        ex_s1_older_s1_lo_o  <= if2_slot1_is_older_i;
+        ex_s1_older_s1_hi_o  <= if2_slot1_is_older_i;
+        ex_s1_older_s2_lo_o  <= if2_slot1_is_older_i;
+        ex_s1_older_s2_hi_o  <= if2_slot1_is_older_i;
 
         // Straight-through Lane 0
         ex_l0_pc_o           <= if2_pc0_i;

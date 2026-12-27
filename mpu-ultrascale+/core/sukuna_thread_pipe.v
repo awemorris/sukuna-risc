@@ -236,6 +236,7 @@ module sukuna_thread_pipe #(
   wire [XLEN-1:0] ex_l0_fpr_src1, ex_l0_fpr_src2, ex_l0_fpr_src3;
   wire            ex_l0_fp_uses_rm, ex_l1_fp_uses_rm;
   wire            ex_slot1_is_older;
+  wire            ex_s1_older_s1_lo, ex_s1_older_s1_hi, ex_s1_older_s2_lo, ex_s1_older_s2_hi;
   wire            ex_int_en_l0, ex_int_en_l1, ex_ma_en_l0, ex_ma_en_l1;
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
@@ -585,6 +586,10 @@ module sukuna_thread_pipe #(
     .ex_l1_is_word_o      (ex_l1_is_word),
     .ex_l1_fp_uses_rm_o   (ex_l1_fp_uses_rm),
     .ex_slot1_is_older_o  (ex_slot1_is_older),
+    .ex_s1_older_s1_lo_o  (ex_s1_older_s1_lo),
+    .ex_s1_older_s1_hi_o  (ex_s1_older_s1_hi),
+    .ex_s1_older_s2_lo_o  (ex_s1_older_s2_lo),
+    .ex_s1_older_s2_hi_o  (ex_s1_older_s2_hi),
     .ex_int_en_l0_o       (ex_int_en_l0),
     .ex_int_en_l1_o       (ex_int_en_l1),
     .ex_ma_en_l0_o        (ex_ma_en_l0),
@@ -680,6 +685,10 @@ module sukuna_thread_pipe #(
     .l1_rs1_i              (ex_l1_rs1),
     .l1_rs2_i              (ex_l1_rs2),
     .slot1_is_older_i      (ex_slot1_is_older),
+    .s1_older_s1_lo_i      (ex_s1_older_s1_lo),
+    .s1_older_s1_hi_i      (ex_s1_older_s1_hi),
+    .s1_older_s2_lo_i      (ex_s1_older_s2_lo),
+    .s1_older_s2_hi_i      (ex_s1_older_s2_hi),
     .int_en_l0_i           (ex_int_en_l0),
     .int_en_l1_i           (ex_int_en_l1),
     .ma_en_l0_i            (ex_ma_en_l0),
