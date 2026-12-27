@@ -85,7 +85,6 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
 - **Fetch Buffer & RVC Expansion**: 
   - L1I から返された命令データ（64bitまたは32bit）を受信。
   - RV64C 圧縮命令（16bit）を 32bit 基本命令へインライン展開。
-  - ※RV64C は未実装。今の ISA は RV64G。
   - プログラム順序における先行命令 `inst0` と後続命令 `inst1` を抽出。
 
 #### ③ ID1 (Instruction Decode 1) — 高速レジスタ要求 & 基本デコード
