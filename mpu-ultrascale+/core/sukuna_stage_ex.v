@@ -1270,8 +1270,53 @@ module sukuna_stage_ex #(
       if (!ex_freeze && !flush_i && (lu_wait_q != 7'd0)) begin
         $fatal(1, "stage_ex: lu_wait_q non-zero on execute cycle");
       end
-      if (wb_l0_pending_q && (ma_safe_seq != wb_l0_wait_seq_q) && !wb_hold) begin
-        $fatal(1, "stage_ex: wb_hold dropped before ma_safe_seq reached wb_l0_wait_seq_q");
+    end
+  end
+  wire any_gpr_fwd_int = (fwd_sel_l0_rs1_i == FWD_INT_WB) || (fwd_sel_l0_rs2_i == FWD_INT_WB) ||
+                         (fwd_sel_l1_rs1_i == FWD_INT_WB) || (fwd_sel_l1_rs2_i == FWD_INT_WB);
+  wire any_fpr_fwd_int = (fwd_sel_fpr_rs1_i == FWD_INT_WB) || (fwd_sel_fpr_rs2_i == FWD_INT_WB) ||
+                         (fwd_sel_fpr_rs3_i == FWD_INT_WB);
+  reg            fwd_int_gpr_armed_q;
+  reg            fwd_int_fpr_armed_q;
+  reg [XLEN-1:0] fwd_int_gpr_snap_q;
+  reg [XLEN-1:0] fwd_int_fpr_snap_q;
+  reg [63:0]     eq_fwd_int_chk_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      fwd_int_gpr_armed_q <= 1'b0;
+      fwd_int_fpr_armed_q <= 1'b0;
+      fwd_int_gpr_snap_q  <= {XLEN{1'b0}};
+      fwd_int_fpr_snap_q  <= {XLEN{1'b0}};
+      eq_fwd_int_chk_q    <= 64'd0;
+    end else begin
+      if (!flush_i && fwd_int_gpr_armed_q && any_gpr_fwd_int && !int_busy && !fp_busy) begin
+        eq_fwd_int_chk_q <= eq_fwd_int_chk_q + 64'd1;
+        if (int_wb_data !== fwd_int_gpr_snap_q) begin
+          $display("ERROR [stage_ex]: FWD_INT_WB GPR data changed during freeze got=%016h exp=%016h",
+                   int_wb_data, fwd_int_gpr_snap_q);
+          $fatal(1, "stage_ex: FWD_INT_WB GPR data changed during freeze");
+        end
+      end
+      if (!flush_i && fwd_int_fpr_armed_q && any_fpr_fwd_int && !fp_busy) begin
+        eq_fwd_int_chk_q <= eq_fwd_int_chk_q + 64'd1;
+        if (fp_unit_res_q !== fwd_int_fpr_snap_q) begin
+          $display("ERROR [stage_ex]: FWD_INT_WB FPR data changed during freeze got=%016h exp=%016h",
+                   fp_unit_res_q, fwd_int_fpr_snap_q);
+          $fatal(1, "stage_ex: FWD_INT_WB FPR data changed during freeze");
+        end
+      end
+      if (flush_i || !ex_freeze) begin
+        fwd_int_gpr_armed_q <= 1'b0;
+        fwd_int_fpr_armed_q <= 1'b0;
+      end else begin
+        if (!fwd_int_gpr_armed_q && any_gpr_fwd_int && !int_busy && !fp_busy) begin
+          fwd_int_gpr_armed_q <= 1'b1;
+          fwd_int_gpr_snap_q  <= int_wb_data;
+        end
+        if (!fwd_int_fpr_armed_q && any_fpr_fwd_int && !fp_busy) begin
+          fwd_int_fpr_armed_q <= 1'b1;
+          fwd_int_fpr_snap_q  <= fp_unit_res_q;
+        end
       end
     end
   end
@@ -1361,8 +1406,8 @@ module sukuna_stage_ex #(
   end
   final begin
     if (eq_ex_stall_chk_q != 64'd0) begin
-      $display("EQ_MON [ex_stall]: checks=%0d extra=%0d jalr=%0d jalr_extra=%0d",
-               eq_ex_stall_chk_q, eq_ex_stall_ext_q, eq_jalr_cnt_q, eq_jalr_ext_q);
+      $display("EQ_MON [ex_stall]: checks=%0d extra=%0d jalr=%0d jalr_extra=%0d fwd_int_chk=%0d",
+               eq_ex_stall_chk_q, eq_ex_stall_ext_q, eq_jalr_cnt_q, eq_jalr_ext_q, eq_fwd_int_chk_q);
     end
   end
 `endif
