@@ -22,4 +22,18 @@ for v in load store amo lrsc lr-line fence fetch walk uncached see irq-pulse; do
   done
  done
 done
+for pair in 0:0 0:1 1:0 3:2 7:1 20:3; do
+ p0=${pair%:*}; p1=${pair#*:}
+ f=$w/sc-contend-$p0-$p1
+ riscv64-linux-gnu-gcc -march=rv64gc_zicbom -Wa,-march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d -nostdlib -nostartfiles -static \
+   -Wl,--build-id=none -Wl,-Ttext=0x80000000 -DPAD=$p0 -DPAD1=$p1 -x assembler-with-cpp -o $f.elf "$here/sc_contend.S" 2>$f.err \
+   && riscv64-linux-gnu-objcopy -O binary $f.elf $f.bin || { echo "ASM $f"; head -3 $f.err; exit 1; }
+ for mode in fix rnd; do
+  if [ $mode = fix ]; then dly="+rdelay=9 +wdelay=5"; else dly="+rand_axi=7"; fi
+  timeout 120 $top +bin=$f.bin $dly +max=3000000 > $f-$mode.out 2> $f-$mode.log; rc=$?
+  n=$((n+1))
+  if [ $rc = 0 ]; then r=ok; else r=BAD; bad=$((bad+1)); fi
+  echo "$r sc-contend $p0:$p1 $mode rc=$rc"
+ done
+done
 echo "runs $n bad $bad"; [ $bad = 0 ]
