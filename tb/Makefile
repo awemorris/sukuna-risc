@@ -1,10 +1,9 @@
 # Consolidated Sukuna RISC Regression Suite
-ROOT := $(abspath $(CURDIR)/../../../../..)
-MPU  := $(ROOT)/rtl/soc/mp1/mpu/mpu-ultrascale+
-LIB  := $(ROOT)/rtl/lib/lib-v003-ultrascale+
+ROOT := $(abspath $(CURDIR)/..)
+MPU  := $(ROOT)/rtl/mpu-ultrascale+
+LIB  := $(MPU)/lib
 LIBY := $(shell find $(LIB) -type d | sed 's/^/-y /')
-DUT_SRCS := $(shell find $(MPU) $(LIB) -type f \( -name '*.v' -o -name '*.vh' \)) $(MPU)/../sukuna_top.v
-WORK := $(ROOT)/build/mp1-mpu-tb
+WORK := $(ROOT)/build/tb
 JOBS ?= 1
 
 GCC  := riscv64-linux-gnu-gcc
@@ -14,9 +13,7 @@ OBJC := riscv64-linux-gnu-objcopy
 
 all: run fp-check
 
-MPU_SRCS := $(MPU)/../sukuna_top.v $(shell find $(MPU) -name '*.v' -o -name '*.vh')
-LIB_SRCS := $(shell find $(LIB) -name '*.v' -o -name '*.vh')
-DUT_SRCS := $(MPU_SRCS) $(LIB_SRCS)
+DUT_SRCS := $(MPU)/../sukuna_top.v $(shell find $(MPU) -name '*.v' -o -name '*.vh')
 
 $(WORK)/obj_audit/Vsukuna_top: tb_sukuna_audit.cpp $(DUT_SRCS)
 	@mkdir -p $(WORK)
@@ -103,16 +100,18 @@ agu-lr-snoop: $(WORK)/obj_agu_lr_snoop/Vtb_agu_lr_snoop
 clean:
 	rm -rf $(WORK)
 
-BASE_REV ?= eafd52f3
+# The lockstep targets compare the working tree with BASE_REV, a commit of
+# this repository with the same directory layout.
+BASE_REV ?= HEAD
 BASE_SHA := $(shell git -C $(ROOT) rev-parse --short=12 $(BASE_REV)^{commit} 2>/dev/null || echo $(BASE_REV) | tr '/: ' '___')
 BASE_DIR := $(WORK)/base_$(BASE_SHA)
-BASE_MPU := $(BASE_DIR)/rtl/soc/mp1/mpu/mpu-ultrascale+
-BASE_LIB := $(BASE_DIR)/rtl/lib/lib-v003-ultrascale+
+BASE_MPU := $(BASE_DIR)/rtl/mpu-ultrascale+
+BASE_LIB := $(BASE_MPU)/lib
 VERILATOR_EXTRA ?=
 
 $(BASE_DIR)/.extracted:
 	@mkdir -p $(BASE_DIR)
-	git -C $(ROOT) archive $(BASE_REV) rtl/soc/mp1/mpu rtl/lib/lib-v003-ultrascale+ | tar -x -C $(BASE_DIR)
+	git -C $(ROOT) archive $(BASE_REV) rtl | tar -x -C $(BASE_DIR)
 	@touch $@
 
 $(WORK)/obj_mmu_gold_$(BASE_SHA)/Vmmu_gold__ALL.a: $(BASE_DIR)/.extracted
