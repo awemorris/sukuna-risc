@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run fp-check agu-lr-snoop retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run fp-check agu-lr-snoop retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe
 
 all: run fp-check
 
@@ -392,3 +392,36 @@ retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=9 +wdelay=5 +max=1000000 +check_harts=3
 	bash livelock/live.sh $(WORK)/obj_retire/Vretire_top $(WORK)/live $(LIVE_LIMIT)
 	bash livelock/irq.sh $(WORK)/obj_retire/Vretire_top $(WORK)/irq
+
+# Unit comparison of the floating-point unit: every instruction is also run on
+# sukuna_fp_unit, one at a time.  The last run flips one bit on purpose and
+# must fail.
+FP_PIPE_VFLAGS := -O3 -Wno-fatal -Wno-lint -Wno-PINMISSING --x-assign 0 --x-initial 0 \
+	-CFLAGS "-O2"
+FP_PIPE_PER    ?= 500
+FP_PIPE_COUNT  ?= 200000
+FP_PIPE_SEED   ?= 1
+FP_PIPE_DUT    ?= ref
+VINC           := -isystem /usr/share/verilator/include -isystem /usr/share/verilator/include/vltstd
+
+$(WORK)/obj_fp_ref/Vfp_ref__ALL.a: $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --cc --build -j $(JOBS) $(FP_PIPE_VFLAGS) --prefix Vfp_ref \
+	  -I$(MPU)/include $(LIBY) \
+	  --top-module sukuna_fp_unit --Mdir $(WORK)/obj_fp_ref \
+	  $(MPU)/core/sukuna_fp_unit.v
+
+$(WORK)/tb_fp_pipe.o: tb_fp_pipe.cpp $(WORK)/obj_fp_ref/Vfp_ref__ALL.a
+	g++ -O2 -std=c++17 -Wall -Wextra -Werror $(VINC) -I$(WORK)/obj_fp_ref -c tb_fp_pipe.cpp -o $@
+
+$(WORK)/tb_fp_pipe: $(WORK)/tb_fp_pipe.o
+	g++ -O2 -std=c++17 $(VINC) $(WORK)/tb_fp_pipe.o $(WORK)/obj_fp_ref/Vfp_ref__ALL.a \
+	  /usr/share/verilator/include/verilated.cpp /usr/share/verilator/include/verilated_threads.cpp \
+	  -lpthread -o $@
+
+fp-pipe: $(WORK)/tb_fp_pipe
+	$(WORK)/tb_fp_pipe +dut=$(FP_PIPE_DUT) +mode=dir +per=$(FP_PIPE_PER) +seed=$(FP_PIPE_SEED)
+	$(WORK)/tb_fp_pipe +dut=$(FP_PIPE_DUT) +mode=rand +count=$(FP_PIPE_COUNT) +seed=$(FP_PIPE_SEED)
+	! $(WORK)/tb_fp_pipe +dut=$(FP_PIPE_DUT) +count=1000 +breakin=500 > $(WORK)/fp_pipe_break.txt
+	! $(WORK)/tb_fp_pipe +dut=$(FP_PIPE_DUT) +count=1000 +break=500 >> $(WORK)/fp_pipe_break.txt
+	@grep -E "^(DIFF|FAIL|dut=)" $(WORK)/fp_pipe_break.txt
