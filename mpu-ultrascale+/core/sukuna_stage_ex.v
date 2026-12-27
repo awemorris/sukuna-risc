@@ -437,7 +437,9 @@ module sukuna_stage_ex #(
         fp_req_rd_q     <= m_rd;
         fp_req_funct7_q <= m_csr_addr[11:5];
         fp_req_funct3_q <= eff_fp_rm;
-        fp_req_rs2_q    <= m_rs2;
+        // The rs2 field of FCVT selects the integer type (W/WU/L/LU).  m_rs2 is a
+        // GPR index and reads as 0 for FP ops, so take the raw instruction field.
+        fp_req_rs2_q    <= m_csr_addr[4:0];
         fp_req_fpr1_q   <= fwd_fpr_src1;
         fp_req_fpr2_q   <= fwd_fpr_src2;
         fp_req_fpr3_q   <= fwd_fpr_src3;
