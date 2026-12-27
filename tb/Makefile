@@ -330,7 +330,7 @@ $(WORK)/ex_lu_wait_directed.bin: sw/ex_lu_wait_directed.S sw/link.ld
 	  -Wl,-Tsw/link.ld -o $(WORK)/ex_lu_wait_directed.elf sw/ex_lu_wait_directed.S
 	$(OBJC) -O binary $(WORK)/ex_lu_wait_directed.elf $(WORK)/ex_lu_wait_directed.bin
 
-DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed
+DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed ma4_directed
 
 $(DIRECTED_EXTRA:%=$(WORK)/%.bin): $(WORK)/%.bin: sw/%.S sw/link.ld
 	@mkdir -p $(WORK)

@@ -12,6 +12,10 @@
  *   +check=<path>              Compare ordered retire stream against golden (cycle-independent)
  *   +check_harts=<mask>        Bitmask of harts to record/compare (default 1 = hart 0)
  *
+ * Bus counters: a read of 0x1000_0400 returns the number of reads of that
+ * address so far (this one included); a read of 0x1000_0410 returns the
+ * number of writes to 0x1000_0410.
+ *
  * Live assertions checked every cycle for all harts:
  *   A1. No sbuf overflow: sbuf_count_q <= 4 and !(sbuf_push && sbuf_full)
  *   A3. No younger Lane-0 commit when older Lane-1 traps: !(l0_can_commit && older_is_l1 && l1_exc_i)
@@ -36,6 +40,8 @@ namespace {
 constexpr uint64_t RAM_BASE   = 0x80000000ULL;
 constexpr uint64_t RAM_SIZE   = 15ULL << 20;
 constexpr uint64_t FAULT_BASE = 0x80F00000ULL;
+constexpr uint64_t CNT_RD     = 0x10000400ULL;
+constexpr uint64_t CNT_WR     = 0x10000410ULL;
 constexpr uint64_t FAULT_END  = 0x81000000ULL;
 
 enum EventKind : uint8_t {
@@ -123,8 +129,12 @@ int main(int argc, char **argv) {
   std::fclose(f);
   (void)n;
 
+  uint64_t cnt_reads = 0, cnt_writes = 0;
+
   auto rd8 = [&](uint64_t a) -> uint8_t {
     if (a >= RAM_BASE && a < RAM_BASE + RAM_SIZE) return ram[a - RAM_BASE];
+    if (a - CNT_RD < 8) return static_cast<uint8_t>(cnt_reads >> (8 * (a - CNT_RD)));
+    if (a - CNT_WR < 8) return static_cast<uint8_t>(cnt_writes >> (8 * (a - CNT_WR)));
     return 0;
   };
 
@@ -441,6 +451,7 @@ int main(int argc, char **argv) {
     }
 
     if (ar_hs) {
+      if ((u->m_axi_araddr & ~7ULL) == CNT_RD) cnt_reads++;
       raddr = u->m_axi_araddr; rlen = u->m_axi_arlen; rsize = u->m_axi_arsize;
       rcnt = rand_axi ? static_cast<int>(xrand() % 11ULL) : rdelay;
       rbeatno = 0; rstate = 1; n_arready = false;
@@ -470,6 +481,7 @@ int main(int argc, char **argv) {
     bool n_awready = awready, n_wready = wready, n_bvalid = bvalid;
     int n_bresp = bresp;
     if (aw_hs) {
+      if ((u->m_axi_awaddr & ~7ULL) == CNT_WR) cnt_writes++;
       waddr = u->m_axi_awaddr; wsize = u->m_axi_awsize; wbeatno = 0;
       wstate = 1; n_awready = false; n_wready = true;
     }
