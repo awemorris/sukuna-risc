@@ -396,6 +396,8 @@ struct Dut {
   virtual Resp resp() = 0;
   virtual void tick() = 0;
   virtual bool is_pipe() const = 0;
+  // The length class the device decodes for the request of a hart.
+  virtual unsigned len(int) { return 0; }
 };
 
 // The reference unit behind the handshake of the pipelined unit.
@@ -489,6 +491,7 @@ struct PipeDut : Dut {
     u->eval();
   }
   unsigned ready() override { return u->req_ready_o; }
+  unsigned len(int h) override { return (u->len_o >> (8 * h)) & 0xffu; }
   Resp resp() override {
     Resp r;
     r.valid = u->resp_valid_o;
@@ -712,6 +715,9 @@ struct Bench {
       }
 
       dut->drive(valid, given);
+      for (int h = 0; h < NH; ++h)
+        if (dut->is_pipe() && valid[h] && dut->len(h) != 1u << OPS[req[h].op].cls)
+          die("the length decoder gave another class");
       unsigned ready = dut->ready();
       Resp r = dut->resp();
       bool busy_want = dut->is_pipe() && div_exit > cycle;
