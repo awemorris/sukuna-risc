@@ -14,13 +14,16 @@ Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T
   - **Hart 0 (T1: Kernel)**: OSカーネル、ドライバ、外部割り込み処理
   - **Hart 1 (T2: Foreground)**: アプリケーションメインスレッド
   - **Hart 2 (T3: Background)**: バックグラウンドサービス、ワーカースレッド
+  - ※mp1 の実装は 2 hart（L1D は 16 KB × 2）。
 - **パイプライン段数**: 7段インオーダー（各スレッド独立フロントエンド〜EX）
   - `IF1` $\to$ `IF2` $\to$ `ID1` $\to$ `ID2` $\to$ `ID3` $\to$ `EX` $\to$ `WB`
+  - ※`IF1b` の `IF2` への統合は未実装。
 - **イシュー方式**: レーン固定型 非対称デュアルイシュー (In-order Dual-Lane with EX Enable Control)
   - **Lane 0**: 常にプログラム順序の先行命令 (`inst0`, Older)
   - **Lane 1**: 常にプログラム順序の後続命令 (`inst1`, Younger)
   - **EX内部イネーブル制御**: EXユニット（INT-EU, MA-EU）は両レーンから配線を受け、1-bit イネーブル信号で駆動（データパスのスワップ MUX を完全排除）
   - 同時発行ペア: `INT + MA` または `MA + INT`（依存関係・ハザードなし、MA-EU非ストール時）
+  - ※`MA` $\to$ `INT` の同時発行は未実装。
 - **キャッシュ階層**:
   - パラメータ化 N-way セットアソシアティブ ($2 \le N \le 32$)
   - L1I: 48KB (各スレッド専用 16KB × 3, デフォルト 4-way)
@@ -62,7 +65,7 @@ Sukuna-RISC は 1コア / 3スレッド（3-Hart: Hart 0=T1, Hart 1=T2, Hart 2=T
   - **INT-EU**: Lane 0 と Lane 1 の両方から入力を受領。`int_en_l0` または `int_en_l1` で駆動。
   - **MA-EU**: Lane 0 と Lane 1 の両方から入力を受領。`ma_en_l0` または `ma_en_l1` で駆動。
   - **`[INT, MA]` 発行時**: `int_en_l0 = 1`, `ma_en_l1 = 1`
-  - **`[MA, INT]` 発行時**: `ma_en_l0 = 1`, `int_en_l1 = 1`
+  - **`[MA, INT]` 発行時**: `ma_en_l0 = 1`, `int_en_l1 = 1`（※`MA` $\to$ `INT` の同時発行は未実装）
 
 #### コミットと例外処理（Precise Exception）の自然な成立
 Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定されているため：
@@ -74,12 +77,15 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
 
 #### ① IF1 (Instruction Fetch 1)
 - **PC Generation**: 分岐予測、例外/トラップリダイレクト、または通常インクリメント (+4 / +8) によるフェッチPC決定。
+  - ※動的な分岐予測（BPU）は未実装。
 - **L1-ITLB & L1I Access**: L1-ITLB での仮想アドレス変換（1サイクル）と L1I キャッシュタグ/データアレイのアクセス開始。
+  - ※`IF1b` の `IF2` への統合は未実装。
 
 #### ② IF2 (Instruction Fetch 2)
 - **Fetch Buffer & RVC Expansion**: 
   - L1I から返された命令データ（64bitまたは32bit）を受信。
   - RV64C 圧縮命令（16bit）を 32bit 基本命令へインライン展開。
+  - ※RV64C は未実装。今の ISA は RV64G。
   - プログラム順序における先行命令 `inst0` と後続命令 `inst1` を抽出。
 
 #### ③ ID1 (Instruction Decode 1) — 高速レジスタ要求 & 基本デコード
@@ -127,7 +133,7 @@ Lane 0 が常に先行（Older）、Lane 1 が常に後続（Younger）に固定
     - ストアキャッシュミス時はライトスルー・no-write-allocate（L1D ライン登録なし、ストアバッファ経由で L2 へ直接書込）とする。
     - `sc.{w,d}`（`S_AGU_SC`）は遷移直後の 1 サイクル（`sc_wait_q`）で `AMO_SC` を提示して L1D の `is_sc_pipe_q` と L2 アービタの AMO ロック調停を同期させてから要求を発行する。
   - **BUF $\to$ WB**: L1D のステージ 3 登録応答を受け、バイト整列・符号拡張済みデータを `BUF` FF 経由で `WB` へ供給する（キャッシュヒットロードの load-use レイテンシは 4 サイクル、連続キャッシュヒットロードのスループットは 1 命令 / 1 サイクル）。
-- **Shared EX**: 共有 FP ユニット実行。
+- **Shared EX**: 共有 FP/SIMD ユニット実行（※RVV / SIMD は未実装）。
 
 #### ⑦ WB (Writeback / Commit)
 - **In-Order Commit**:
@@ -216,6 +222,7 @@ ASIC 1.5GHz（$T_{\text{clk}} = 667\,\text{ps}$）の超高周波動作を確実
   通常発行時 : Slot 0 = 先行命令 (Older),  Slot 1 = 後続命令 (Younger)  [slot1_is_older = 0]
   逆転発行時 : Slot 0 = 後続命令 (Younger), Slot 1 = 先行命令 (Older)    [slot1_is_older = 1]
 ```
+- ※`slot1_is_older` による逆転発行は未実装。
 
 #### 2.4.5 FMA (積和演算) の Dual-Slot 占有アーキテクチャ
 FMA 命令（$rs1 \times rs2 \pm rs3$）は 3 つのソースオペランドを必要とします。本プロセッサでは、浮動小数点レジスタファイル（FPR）に 3 リードポート目（3R1W）を増設することを厳禁とし、**既存のデュアルスロット（Slot 0: 2R + Slot 1: 2R）を 1 命令でフル占有する Dual-Slot 発行**を採用します。
@@ -235,6 +242,7 @@ FMA 命令（$rs1 \times rs2 \pm rs3$）は 3 つのソースオペランドを�
      後続の命令 `xxx` はポートも実行レーンも奪われるため、**自動的に発行不可（NOP / バブル化）**となります。
 - **アーキテクチャ上の利点**:
   - **FPR のポート増設ゼロ**: 整数レジスタ（GPR）と全く同じ 2 バンク複製（Slot 0 用 2R ＋ Slot 1 用 2R = 計 4R）を維持。
+  - ※FPR の 2 バンク複製は未実装。
   - **配線混雑の完全防止**: パイプライン（ID1 $\to$ ID2 $\to$ ID3 $\to$ EX）に「3本目の64-bitデータパス」や「3本目のフォワーディング比較器」を新設せず、既存の Lane 1 配線（`l1_src1`）を $rs3$ の受け渡しにそのまま流用。
   - **制御論理の極小化**: FMA は常に `FMA / NOP` の 1 パターンしか存在しないため、他命令との並列実行に伴う複雑なハザード検出回路や例外調停回路が一切不要。
 
@@ -298,6 +306,7 @@ EX メモリストール   Load-Use ハザード       単一イシュー片肺 
 
 #### パターン 5：共有 EX (FP / SIMD) のビジーストール
 - **原因**: 他スレッドが共有 FP/SIMD ユニットを使用中、または CFP-EU1（除算 FDIV / 平方根 FSQRT 等の可変長多サイクル）が演算中の場合。
+  - ※RVV / SIMD は未実装。
 - **制御挙動**:
   - 共有アービターがビジーを通知。
   - 当該スレッドの **ID1/ID2/ID3 でイシュー保留ストール**をかけ、共有ユニットが空くまで待機（専用INT/MAには波及しない）。
@@ -534,6 +543,7 @@ Sukuna-RISC は、UNIX系OS（Linux, FreeBSD）およびリアルタイムOSの�
    - フェッチ消費ステップを 1 (`consume_step = 1`) に制限し、次サイクルに後続命令を Lane 0 で再フェッチ。
 2. **投機的CSR汚染の完全防止 (WB Commit Separation)**:
    - **EX段**: CSRレジスタのゼロ遅延組み合わせ読み出し（`csr_raddr_o` $\to$ `csr_rdata_i`）およびアクセス権限チェック（`csr_illegal_i`）。
+     - ※今の実装では周波数のために段を分けており、EX 段の CSR 読み出しは 2 サイクル（1 サイクル目で `u_csr` の組み合わせ出力を `csr_rdata_q` / `csr_illegal_q` FF に登録して 1 サイクルストールし、2 サイクル目で RMW 演算と WB 送出を行う）。
    - **WB段**: 命令が先行例外なしで確定コミットした瞬間にのみ、CSRレジスタアレイへの書き込みコミット（`csr_commit_wen_o`）を実行。
    - これにより、EX段以前のストールや先行命令例外によるCSR破壊を完全に防止。
 
