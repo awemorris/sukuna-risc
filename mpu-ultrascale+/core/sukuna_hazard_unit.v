@@ -37,7 +37,7 @@ module sukuna_hazard_unit (
 
   (* keep = "true" *) wire l1i_adv_en_int  = ex_stall_n_i && !id_load_use_stall_i && !if2_stall_req_i;
   (* keep = "true" *) wire stall_if1_n_int = ex_stall_n_i && !id_load_use_stall_i && !if2_stall_req_i && !l1i_miss_i;
-  (* keep = "true" *) wire stall_if2_n_int = ex_stall_n_i && !id_load_use_stall_i;
+  wire stall_if2_n_int = ex_stall_n_i && !id_load_use_stall_i;
 
   assign l1i_adv_en_o  = l1i_adv_en_int;
   assign stall_if1_n_o = stall_if1_n_int;
