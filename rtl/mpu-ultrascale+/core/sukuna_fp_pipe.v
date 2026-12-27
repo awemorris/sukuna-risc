@@ -33,9 +33,11 @@
 // (moves, sign injection and FCLASS; compare, FMIN/FMAX, FCVT.D.S; FP to
 // integer).
 //
-// Data flip-flops have no reset and no enable; only valid bits are reset.  A
-// control bit that drives more than 32 bits of a stage has copies, each used
-// by its own slice of the word.
+// The data flip-flops of the pipeline have no reset and no enable; only valid
+// bits, the arbiter's turn and the division counter are reset.  The registers
+// of the divider hold their operands and destination with an enable.  The main
+// control bits that drive a wide word have copies, each used by its own slice
+// of the word.
 // ============================================================================
 
 `include "sukuna_defines.vh"
