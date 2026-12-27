@@ -18,6 +18,7 @@ module sukuna_stage_if2 #(
 
   // Pipeline flow controls
   input  wire             stall_i,
+  input  wire             stall_n_i,
   input  wire             flush_i,
   input  wire             id_can_pair_inv_i,
 
@@ -110,8 +111,8 @@ module sukuna_stage_if2 #(
   wire in_acc_fault   = if1_acc_fault_i || (l1i_resp_valid_i && l1i_err_i);
   wire resp_available = if1_valid_i && !l1i_miss_i && (l1i_resp_valid_i || if1_fault_i);
 
-  (* max_fanout = 16 *) wire wen_s0 = !stall_i && !cyc2_state;
-  (* max_fanout = 16 *) wire wen_s1 = !stall_i && !hold_s_cyc1;
+  (* max_fanout = 16 *) wire wen_s0 = stall_n_i && !cyc2_state;
+  (* max_fanout = 16 *) wire wen_s1 = stall_n_i && !hold_s_cyc1;
 
   // Registered outputs to ID stage
   assign if2_valid0_o         = reg_valid0_q;
@@ -208,7 +209,7 @@ module sukuna_stage_if2 #(
       reg_s1_ufpr2_q      <= 1'b0;
       slot1_is_older_q    <= 1'b0;
       s_taken_lo_q        <= 1'b0;
-    end else if (!stall_i) begin
+    end else if (stall_n_i) begin
       // Direct slot loads: s0 <- S[31:0], s1 <- S[63:32]
       if (wen_s0) begin
         reg_inst0_q      <= l1i_inst_i[31:0];
@@ -258,7 +259,7 @@ module sukuna_stage_if2 #(
   end
 
   wire [31:0] _unused_hart = HART_ID;
-  wire _unused = &{1'b0, _unused_hart, s_taken_lo_q, 1'b0};
+  wire _unused = &{1'b0, _unused_hart, stall_i, s_taken_lo_q, 1'b0};
 
 `ifndef SYNTHESIS
   function automatic fn_chk_pair_blk(input [31:0] i0, input [31:0] i1);
@@ -284,6 +285,17 @@ module sukuna_stage_if2 #(
   endfunction
 
   always @(posedge clk_i) begin
+    if (rst_ni) begin
+      if (stall_n_i !== !stall_i) begin
+        $fatal(1, "stage_if2: stall_n_i mismatch");
+      end
+      if (wen_s0 !== (!stall_i && !cyc2_state)) begin
+        $fatal(1, "stage_if2: wen_s0 mismatch");
+      end
+      if (wen_s1 !== (!stall_i && !hold_s_cyc1)) begin
+        $fatal(1, "stage_if2: wen_s1 mismatch");
+      end
+    end
     if (rst_ni && !flush_i && !stall_i) begin
       if (eff_v0 && eff_v1) begin
         if (!slot1_is_older_q && (reg_pc1_q !== (reg_pc0_q + 64'd4))) begin

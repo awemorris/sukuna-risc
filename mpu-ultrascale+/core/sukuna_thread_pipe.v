@@ -130,7 +130,7 @@ module sukuna_thread_pipe #(
   // --------------------------------------------------------------------------
   // Hazard & Stall Wires
   // --------------------------------------------------------------------------
-  wire l1i_adv_en, stall_if1, stall_if2, stall_id, stall_ex;
+  wire l1i_adv_en, stall_if1_n, stall_if2_n, stall_if1, stall_if2, stall_id, stall_ex;
   wire flush_if1, flush_if2, flush_id, flush_ex;
   wire ex_stall, ex_stall_n;
   wire id_load_use_stall;
@@ -334,6 +334,7 @@ module sukuna_thread_pipe #(
     .clk_i            (clk_i),
     .rst_ni           (rst_ni),
     .stall_i          (stall_if1),
+    .stall_n_i        (stall_if1_n),
     .l1i_miss_i       (l1i_miss_i),
     .if2_stall_req_i  (if2_stall_req),
     .flush_i          (sync_flush_if1),
@@ -365,6 +366,7 @@ module sukuna_thread_pipe #(
     .clk_i               (clk_i),
     .rst_ni              (rst_ni),
     .stall_i             (stall_if2),
+    .stall_n_i           (stall_if2_n),
     .flush_i             (flush_if2_combined),
     .id_can_pair_inv_i   (id_can_pair_inv),
     .if1_valid_i         (if1_valid),
@@ -928,6 +930,8 @@ module sukuna_thread_pipe #(
     .branch_mispredict_i(branch_mispredict),
     .trap_flush_i       (trap_flush),
     .l1i_adv_en_o       (l1i_adv_en),
+    .stall_if1_n_o      (stall_if1_n),
+    .stall_if2_n_o      (stall_if2_n),
     .stall_if1_o        (stall_if1),
     .stall_if2_o        (stall_if2),
     .stall_id_o         (stall_id),

@@ -24,6 +24,7 @@ module sukuna_stage_if1 #(
 
   // Pipeline flow controls
   input  wire                   stall_i,
+  input  wire                   stall_n_i,
   input  wire                   l1i_miss_i,
   input  wire                   if2_stall_req_i,
   input  wire                   flush_i,
@@ -64,7 +65,7 @@ module sukuna_stage_if1 #(
   // Single IF1->IF2 register stage (if1_*_o) aligns PC with L1I Stage-2 lookup.
   // L1I miss is deferred to FF (l1i_miss_i = miss_busy_q); BRAM-Hold freezes via stall_i.
   wire [XLEN-1:0] pc_plus8   = pc_q + 64'd8;
-  wire            req_active = rst_ni && !flush_i && !stall_i && !l1i_miss_i && !wfi_sleep_i && !itlb_miss_q;
+  wire            req_active = rst_ni && !flush_i && stall_n_i && !wfi_sleep_i && !itlb_miss_q;
   wire [XLEN-1:0] miss_target_pc  = prev_frozen_q ? if1_pc_o  : prev_if1_pc_q;
   wire            miss_target_odd = prev_frozen_q ? if1_odd_o : prev_if1_odd_q;
 
@@ -94,8 +95,8 @@ module sukuna_stage_if1 #(
       if1_acc_fault_o <= 1'b0;
     end else begin
       if (!l1i_miss_i) begin
-        prev_frozen_q <= stall_i;
-        if (!stall_i) begin
+        prev_frozen_q <= !stall_n_i;
+        if (stall_n_i) begin
           prev_if1_pc_q  <= if1_pc_o;
           prev_if1_odd_q <= if1_odd_o;
         end
@@ -117,7 +118,7 @@ module sukuna_stage_if1 #(
           if1_fault_o     <= 1'b0;
           if1_acc_fault_o <= 1'b0;
         end
-      end else if (!stall_i) begin
+      end else if (stall_n_i) begin
         if1_valid_o     <= itlb_hit_i && req_active;
         if1_pc_o        <= pc_q;
         if1_odd_o       <= pend_odd_q;
@@ -125,7 +126,7 @@ module sukuna_stage_if1 #(
         if1_acc_fault_o <= itlb_hit_i && itlb_acc_fault_i && req_active;
       end
 
-      if (!itlb_miss_q && !stall_i) begin
+      if (!itlb_miss_q && stall_n_i) begin
         miss_pc_q  <= pc_q;
         miss_odd_q <= pend_odd_q;
       end
@@ -141,7 +142,7 @@ module sukuna_stage_if1 #(
           pend_odd_q  <= 1'b0;
           itlb_miss_q <= 1'b0;
         end
-      end else if (!stall_i) begin
+      end else if (stall_n_i) begin
         if (itlb_miss_q) begin
           pc_q        <= miss_pc_q;
           pend_odd_q  <= miss_odd_q;
@@ -156,6 +157,20 @@ module sukuna_stage_if1 #(
   end
 
   wire [31:0] _unused_hart = HART_ID;
-  wire _unused = &{1'b0, _unused_hart, if2_stall_req_i, 1'b0};
+  wire _unused = &{1'b0, _unused_hart, stall_i, if2_stall_req_i, 1'b0};
+
+`ifndef SYNTHESIS
+  wire orig_req_active = rst_ni && !flush_i && !stall_i && !l1i_miss_i && !wfi_sleep_i && !itlb_miss_q;
+  always @(posedge clk_i) begin
+    if (rst_ni) begin
+      if (stall_n_i !== !stall_i) begin
+        $fatal(1, "stage_if1: stall_n_i mismatch");
+      end
+      if (req_active !== orig_req_active) begin
+        $fatal(1, "stage_if1: req_active mismatch");
+      end
+    end
+  end
+`endif
 
 endmodule
