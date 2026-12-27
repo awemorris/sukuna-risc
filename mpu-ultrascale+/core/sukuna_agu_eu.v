@@ -323,6 +323,8 @@ module sukuna_agu_eu #(
   reg                     s2b_tlb_acc_fault_q;
   reg                     s2b_tlb_unc_q;
   reg                     s2b_tlb_exc_q;
+  reg                     s2b_tlb_ok_q;
+  reg                     s2b_is_uncached_q;
   reg                     s2b_spec_l1d_q;
   reg                     s2b_is_sc_q;
   reg                     s2b_is_cbo_q;
@@ -364,8 +366,7 @@ module sukuna_agu_eu #(
   // FF-only S2B / S2A DTLB status (evaluated 1 cycle after speculative S1 dispatch)
   wire s2b_tlb_miss      = !s2b_tlb_hit_q;
   wire s2b_tlb_exc       = s2b_tlb_exc_q;
-  wire s2b_is_uncached_q = s2b_tlb_hit_q && !s2b_tlb_fault_q && s2b_tlb_unc_q && !s2b_is_amo_any_q && !s2b_is_cbo_q;
-  wire s2b_tlb_ok        = s2b_tlb_hit_q && !s2b_tlb_fault_q && !s2b_tlb_unc_q;
+  wire s2b_tlb_ok        = s2b_tlb_ok_q;
   wire s2b_spec_invalid  = s2b_valid_q && s2b_spec_l1d_q && !s2b_tlb_ok;
   wire s2b_ff_exc        = agu_idle_q && s2b_valid_q && s2b_tlb_exc;
   wire s2b_tlb_miss_go   = agu_idle_q && s2b_valid_q && s2b_tlb_miss;
@@ -856,6 +857,8 @@ module sukuna_agu_eu #(
       s2b_tlb_acc_fault_q     <= 1'b0;
       s2b_tlb_unc_q           <= 1'b0;
       s2b_tlb_exc_q           <= 1'b0;
+      s2b_tlb_ok_q            <= 1'b0;
+      s2b_is_uncached_q       <= 1'b0;
       s2b_spec_l1d_q          <= 1'b0;
       s2b_is_sc_q             <= 1'b0;
       s2b_is_cbo_q            <= 1'b0;
@@ -1050,6 +1053,8 @@ module sukuna_agu_eu #(
           s2b_tlb_acc_fault_q <= dtlb_acc_fault_i;
           s2b_tlb_unc_q       <= dtlb_is_uncached_i;
           s2b_tlb_exc_q       <= dtlb_fault_i || (dtlb_is_uncached_i && s2b_is_amo_any_q);
+          s2b_tlb_ok_q        <= !dtlb_fault_i && !dtlb_is_uncached_i;
+          s2b_is_uncached_q   <= !dtlb_fault_i && dtlb_is_uncached_i && !s2b_is_amo_any_q && !s2b_is_cbo_q;
           s2b_paddr_w_q       <= dtlb_paddr_w_i;
           store_paddr_w_q     <= dtlb_paddr_w_i;
         end
@@ -1079,6 +1084,8 @@ module sukuna_agu_eu #(
           s2b_tlb_acc_fault_q<= s2a_tlb_acc_fault_q;
           s2b_tlb_unc_q      <= s2a_tlb_unc_q;
           s2b_tlb_exc_q      <= s2a_tlb_hit_q && s2a_tlb_fault_q;
+          s2b_tlb_ok_q       <= s2a_tlb_ok;
+          s2b_is_uncached_q  <= s2a_tlb_hit_q && !s2a_tlb_fault_q && s2a_tlb_unc_q;
           s2a_valid_q        <= s1_launch_s2;
           s2a_spec_l1d_q     <= s1_launch_cached;
           if (s1_launch_s2) begin
@@ -1106,6 +1113,8 @@ module sukuna_agu_eu #(
             s2b_tlb_acc_fault_q <= dtlb_acc_fault_i;
             s2b_tlb_unc_q       <= dtlb_is_uncached_i;
             s2b_tlb_exc_q       <= dtlb_hit_i && (dtlb_fault_i || (dtlb_is_uncached_i && s1_is_amo_any_q));
+            s2b_tlb_ok_q        <= dtlb_hit_i && !dtlb_fault_i && !dtlb_is_uncached_i;
+            s2b_is_uncached_q   <= dtlb_hit_i && !dtlb_fault_i && dtlb_is_uncached_i && !s1_is_amo_any_q && !s1_is_cbo_q;
           end else begin
             s2b_valid_q     <= 1'b0;
             s2b_spec_l1d_q  <= 1'b0;
@@ -1376,6 +1385,14 @@ module sukuna_agu_eu #(
       if (s2b_tlb_exc_q !== (s2b_tlb_hit_q && (s2b_tlb_fault_q || (s2b_tlb_unc_q && s2b_is_amo_any_q)))) begin
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
         $fatal(1, "agu_eu: s2b_tlb_exc_q mismatch");
+      end
+      if (s2b_tlb_ok_q !== (s2b_tlb_hit_q && !s2b_tlb_fault_q && !s2b_tlb_unc_q)) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $fatal(1, "agu_eu: s2b_tlb_ok_q mismatch");
+      end
+      if (s2b_valid_q && (s2b_is_uncached_q !== (s2b_tlb_hit_q && !s2b_tlb_fault_q && s2b_tlb_unc_q && !s2b_is_amo_any_q && !s2b_is_cbo_q))) begin
+        eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
+        $fatal(1, "agu_eu: s2b_is_uncached_q mismatch");
       end
       if (ma_inflight_cnt > 3'd5) begin
         eq_agu_mismatches_q <= eq_agu_mismatches_q + 64'd1;
