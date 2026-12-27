@@ -337,7 +337,7 @@ module sukuna_agu_eu #(
   wire s2_exc    = s2_act && (s2_misaligned_q || s2_tlb_exc_q);
   wire s2_replay = s2_act && !s2_misaligned_q &&
                    (!s2_tlb_hit_q || (s2_tlb_ok_q && s2_l1d_elig_q && !s2_acc_q));
-  wire s2_block  = s2_act && (!s2_tlb_ok_q || (s2_l1d_elig_q && !s2_acc_q));
+  wire s2_block  = s2_act && (s2_misaligned_q || !s2_tlb_ok_q || (s2_l1d_elig_q && !s2_acc_q));
 
   // --------------------------------------------------------------------------
   // Stage 1 (MA1)
