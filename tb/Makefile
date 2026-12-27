@@ -148,6 +148,8 @@ $(WORK)/lockstep_top_$(BASE_SHA): tb_lockstep_top.cpp $(WORK)/obj_top_gold_$(BAS
 
 LOCKSTEP_SEEDS  ?= 200
 LOCKSTEP_CYCLES ?= 6000
+# lockstep-top compares the top outputs every cycle: use it only between
+# revisions with the same pipeline stages
 lockstep-top: $(WORK)/lockstep_top_$(BASE_SHA) $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
 	$(WORK)/lockstep_top_$(BASE_SHA) +seeds=$(LOCKSTEP_SEEDS) +cycles=$(LOCKSTEP_CYCLES) \
 	  +prog=$(WORK)/audit_suite.bin +prog=$(WORK)/uncached_amo.bin \
@@ -328,12 +330,21 @@ $(WORK)/ex_lu_wait_directed.bin: sw/ex_lu_wait_directed.S sw/link.ld
 	  -Wl,-Tsw/link.ld -o $(WORK)/ex_lu_wait_directed.elf sw/ex_lu_wait_directed.S
 	$(OBJC) -O binary $(WORK)/ex_lu_wait_directed.elf $(WORK)/ex_lu_wait_directed.bin
 
-retire-directed: $(WORK)/obj_retire/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $(WORK)/l1d_err_follow_directed.bin $(WORK)/ex_lu_wait_directed.bin
-	@for b in fp_gpr_lu_directed l1d_err_follow_directed ex_lu_wait_directed; do \
+DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed
+
+$(DIRECTED_EXTRA:%=$(WORK)/%.bin): $(WORK)/%.bin: sw/%.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/$*.elf $<
+	$(OBJC) -O binary $(WORK)/$*.elf $@
+
+retire-directed: $(WORK)/obj_retire/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $(WORK)/l1d_err_follow_directed.bin $(WORK)/ex_lu_wait_directed.bin $(DIRECTED_EXTRA:%=$(WORK)/%.bin)
+	@for b in fp_gpr_lu_directed l1d_err_follow_directed ex_lu_wait_directed $(DIRECTED_EXTRA); do \
 	  echo "=== [retire-directed] $$b ==="; \
 	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=0 +max=500000 || exit 1; \
 	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=1 +wdelay=1 +max=500000 || exit 1; \
 	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=7 +wdelay=3 +max=500000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=20 +max=500000 || exit 1; \
 	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=1 +max=500000 || exit 1; \
 	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=2 +max=500000 || exit 1; \
 	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=3 +max=500000 || exit 1; \
@@ -342,8 +353,10 @@ retire-directed: $(WORK)/obj_retire/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $
 RND_FIRST ?= 1
 RND_LAST  ?= 20
 RND_COUNT ?= 400
+# REF_BIN: retire binary of a reference RTL; without it the DUT is compared with itself
+REF_BIN ?=
 retire-rnd: $(WORK)/obj_retire/Vretire_top
-	bash rnd/run_rnd.sh $(RND_FIRST) $(RND_LAST) $(RND_COUNT) $(WORK)/obj_retire/Vretire_top $(WORK)
+	bash rnd/run_rnd.sh $(RND_FIRST) $(RND_LAST) $(RND_COUNT) $(WORK)/obj_retire/Vretire_top $(WORK) $(REF_BIN)
 
 LIVELOCK_MAX ?= 200000
 retire-livelock: $(WORK)/obj_retire/Vretire_top

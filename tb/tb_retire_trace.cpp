@@ -14,7 +14,6 @@
  *
  * Live assertions checked every cycle for all harts:
  *   A1. No sbuf overflow: sbuf_count_q <= 4 and !(sbuf_push && sbuf_full)
- *   A2. S1 exit exclusivity: s1_valid_q && s1_clear_now => exact 1 of {exc, launch_s2, cbo, sc}
  *   A3. No younger Lane-0 commit when older Lane-1 traps: !(l0_can_commit && older_is_l1 && l1_exc_i)
  *   A4. No forbidden guard MMIO store (0x1000_0300) ever reaches AXI AW
  *   A5. MA conservation at test completion: accepted_ma == resp_ma (when idle)
@@ -168,7 +167,7 @@ int main(int argc, char **argv) {
     uint64_t pc0, pc1, wd0, wd1, l1_data, fwd, tr_pc, tr_tval;
 
     /* Extract AGU & L1D signals */
-    bool agu_accept, s1_v, s1_clr, s1_exc, s1_s2, s1_cbo, s1_sc;
+    bool agu_accept;
     uint8_t killed_cnt;
     bool agu_resp, unc_v, unc_rdy, unc_wr;
     uint64_t unc_addr, unc_wdata;
@@ -207,37 +206,22 @@ int main(int argc, char **argv) {
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
       agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
-      s1_v       = ex->u_agu_eu__DOT__s1_valid_q;
-      s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
-      s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
-      s1_s2      = ex->u_agu_eu__DOT__s1_launch_s2;
-      s1_cbo     = 0;
-      s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
-      if (ex->u_agu_eu__DOT__s2b_l1d_err_kill) {
+      if (ex->u_agu_eu__DOT__l1d_err_next_i) {
         l1d_err_kill_cnt[h]++;
-        if (ex->u_agu_eu__DOT__s0_valid_q || ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2a_valid_q)
+        if (ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2_valid_q || ex->u_agu_eu__DOT__wq_valid_q)
           l1d_err_kill_younger_cnt[h]++;
         if (ex->u_agu_eu__DOT__l1d_req_valid_o)
           l1d_err_kill_req_cnt[h]++;
       }
-      if ((ex->u_agu_eu__DOT__s2b_l1d_err_kill ? 1 : 0) !=
-          ((ex->u_agu_eu__DOT__l1d_resp_valid_i && ex->u_agu_eu__DOT__l1d_resp_err_i) ? 1 : 0)) {
-        std::fprintf(stderr, "ASSERT FAIL [L1D err kill eq] h=%d cyc=%llu\n", h, (unsigned long long)cycles);
-        assert_fails++;
-      }
       {
-        uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
-        uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
-        agu_inflight = (ex->u_agu_eu__DOT__s0_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2a_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2b_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2a_exc_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__buf_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__cbo_active_q ? 1 : 0) +
-                       sc_amo;
+        uint8_t wq = ex->u_agu_eu__DOT__wq_valid_q;
+        agu_inflight = (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__hold_q ? 1 : 0) +
+                       (wq & 1) + ((wq >> 1) & 1) +
+                       (agu_resp ? 1 : 0);
       }
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;
       unc_rdy   = ex->u_agu_eu__DOT__uncached_req_ready_i;
@@ -282,37 +266,22 @@ int main(int argc, char **argv) {
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_stage_ex;
       agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
-      s1_v       = ex->u_agu_eu__DOT__s1_valid_q;
-      s1_clr     = ex->u_agu_eu__DOT__s1_clear_now;
-      s1_exc     = ex->u_agu_eu__DOT__s1_has_exc;
-      s1_s2      = ex->u_agu_eu__DOT__s1_launch_s2;
-      s1_cbo     = 0;
-      s1_sc      = 0;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
-      if (ex->u_agu_eu__DOT__s2b_l1d_err_kill) {
+      if (ex->u_agu_eu__DOT__l1d_err_next_i) {
         l1d_err_kill_cnt[h]++;
-        if (ex->u_agu_eu__DOT__s0_valid_q || ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2a_valid_q)
+        if (ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2_valid_q || ex->u_agu_eu__DOT__wq_valid_q)
           l1d_err_kill_younger_cnt[h]++;
         if (ex->u_agu_eu__DOT__l1d_req_valid_o)
           l1d_err_kill_req_cnt[h]++;
       }
-      if ((ex->u_agu_eu__DOT__s2b_l1d_err_kill ? 1 : 0) !=
-          ((ex->u_agu_eu__DOT__l1d_resp_valid_i && ex->u_agu_eu__DOT__l1d_resp_err_i) ? 1 : 0)) {
-        std::fprintf(stderr, "ASSERT FAIL [L1D err kill eq] h=%d cyc=%llu\n", h, (unsigned long long)cycles);
-        assert_fails++;
-      }
       {
-        uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
-        uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
-        agu_inflight = (ex->u_agu_eu__DOT__s0_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2a_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2b_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2a_exc_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__buf_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__cbo_active_q ? 1 : 0) +
-                       sc_amo;
+        uint8_t wq = ex->u_agu_eu__DOT__wq_valid_q;
+        agu_inflight = (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__hold_q ? 1 : 0) +
+                       (wq & 1) + ((wq >> 1) & 1) +
+                       (agu_resp ? 1 : 0);
       }
       unc_v     = ex->u_agu_eu__DOT__uncached_req_valid_o;
       unc_rdy   = ex->u_agu_eu__DOT__uncached_req_ready_i;
@@ -334,14 +303,6 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "ASSERT FAIL [A1 sbuf overflow] h=%d cyc=%llu cnt=%u push=%d full=%d\n",
                    h, (unsigned long long)cycles, sb_cnt, sb_push, sb_full);
       assert_fails++;
-    }
-    if (s1_v && s1_clr) {
-      int targets = (s1_exc ? 1 : 0) + (s1_s2 ? 1 : 0) + (s1_cbo ? 1 : 0) + ((!s1_exc && s1_sc) ? 1 : 0);
-      if (targets != 1) {
-        std::fprintf(stderr, "ASSERT FAIL [A2 S1 exit] h=%d cyc=%llu targets=%d (exc=%d s2=%d cbo=%d sc=%d)\n",
-                     h, (unsigned long long)cycles, targets, s1_exc, s1_s2, s1_cbo, s1_sc);
-        assert_fails++;
-      }
     }
     if (l0_c && old_l1 && l1_exc) {
       std::fprintf(stderr, "ASSERT FAIL [A3 commit on older trap] h=%d cyc=%llu pc0=0x%llx\n",
@@ -576,16 +537,12 @@ int main(int argc, char **argv) {
     auto *ex = (h == 0)
       ? u->rootp->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex
       : u->rootp->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_stage_ex;
-    uint8_t st = ex->u_agu_eu__DOT__agu_state_q;
-    uint8_t sc_amo = (st == 1 || st == 2 || st == 3) ? 1 : 0;
-    exit_inflight[h] = (ex->u_agu_eu__DOT__s0_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2a_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2b_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__s2a_exc_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__buf_valid_q ? 1 : 0) +
-                       (ex->u_agu_eu__DOT__cbo_active_q ? 1 : 0) +
-                       sc_amo;
+    uint8_t wq = ex->u_agu_eu__DOT__wq_valid_q;
+    exit_inflight[h] = (ex->u_agu_eu__DOT__s1_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__s2_valid_q ? 1 : 0) +
+                       (ex->u_agu_eu__DOT__hold_q ? 1 : 0) +
+                       (wq & 1) + ((wq >> 1) & 1) +
+                       (ex->u_agu_eu__DOT__resp_valid_o ? 1 : 0);
   }
 
   uint64_t l1d_err_tot = l1d_err_kill_cnt[0] + l1d_err_kill_cnt[1];

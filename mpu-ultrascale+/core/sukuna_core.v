@@ -108,14 +108,11 @@ module sukuna_core #(
   wire [NUM_HARTS*8-1:0]               l1d_req_byte_en;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1d_paddr_w;
   wire [NUM_HARTS*XLEN-1:0]            l1d_wdata;
-  wire [NUM_HARTS-1:0]                 agu_kill_younger;
   wire [NUM_HARTS-1:0]                 l1d_cancel_req;
-  wire [NUM_HARTS-1:0]                 l1d_cancel_rep;
   wire [NUM_HARTS-1:0]                 l1d_req_ready;
   wire [NUM_HARTS-1:0]                 l1d_resp_valid;
   wire [NUM_HARTS*XLEN-1:0]            l1d_rdata;
   wire [NUM_HARTS-1:0]                 l1d_resp_err;
-  wire [NUM_HARTS-1:0]                 l1d_miss_stall;
   wire [NUM_HARTS-1:0]                 l1d_done;
   wire [NUM_HARTS-1:0]                 l1d_err_next;
   wire [NUM_HARTS-1:0]                 l1d_sbuf_empty;
@@ -351,14 +348,11 @@ module sukuna_core #(
         .l1d_req_byte_en_o     (l1d_req_byte_en[h*8 +: 8]),
         .l1d_paddr_w_o         (l1d_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1d_wdata_o           (l1d_wdata[h*XLEN +: XLEN]),
-        .agu_kill_younger_o    (agu_kill_younger[h]),
         .l1d_cancel_req_o      (l1d_cancel_req[h]),
-        .l1d_cancel_rep_o      (l1d_cancel_rep[h]),
         .l1d_req_ready_i       (l1d_req_ready[h]),
         .l1d_resp_valid_i      (l1d_resp_valid[h]),
         .l1d_rdata_i           (l1d_rdata[h*XLEN +: XLEN]),
         .l1d_resp_err_i        (l1d_resp_err[h]),
-        .l1d_miss_stall_i      (l1d_miss_stall[h]),
         .l1d_done_i            (l1d_done[h]),
         .l1d_err_next_i        (l1d_err_next[h]),
         .l1d_sbuf_empty_i      (l1d_sbuf_all_empty_q[h]),
@@ -472,14 +466,11 @@ module sukuna_core #(
     .mem_byte_en_i        (l1d_req_byte_en),
     .mem_paddr_w_i        (l1d_paddr_w),
     .mem_wdata_i          (l1d_wdata),
-    .agu_kill_younger_i   (agu_kill_younger),
     .l1d_cancel_req_i     (l1d_cancel_req),
-    .l1d_cancel_rep_i     (l1d_cancel_rep),
     .mem_req_ready_o      (l1d_req_ready),
     .mem_resp_valid_o     (l1d_resp_valid),
     .mem_rdata_o          (l1d_rdata),
     .mem_resp_err_o       (l1d_resp_err),
-    .mem_miss_stall_o     (l1d_miss_stall),
     .mem_done_o           (l1d_done),
     .mem_err_next_o       (l1d_err_next),
     .l1d_sbuf_empty_o     (l1d_sbuf_empty),
@@ -517,6 +508,14 @@ module sukuna_core #(
   genvar eq_h;
   generate
     for (eq_h = 0; eq_h < NUM_HARTS; eq_h = eq_h + 1) begin : gen_eq_kill
+      reg eq_kill_q;
+      always @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          eq_kill_q <= 1'b0;
+        end else begin
+          eq_kill_q <= gen_threads[eq_h].u_thread.u_stage_ex.u_agu_eu.kill_next;
+        end
+      end
       always @(posedge clk_i) begin
         if (rst_ni) begin
           if (l1d_cancel_req[eq_h] &&
@@ -528,18 +527,21 @@ module sukuna_core #(
                      u_l1_subsys.gen_l1_caches[eq_h].u_l1d.demand_miss);
             $fatal(1, "sukuna_core l1d_cancel_req leak failed");
           end
-          if (gen_threads[eq_h].u_thread.u_stage_ex.u_agu_eu.s1_has_exc &&
-              (u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q ||
-               u_l1_subsys.gen_l1_caches[eq_h].u_l1d.rep_valid_q ||
-               u_l1_subsys.gen_l1_caches[eq_h].u_l1d.mem_req_valid_i ||
-               u_l1_subsys.gen_l1_caches[eq_h].u_l1d.resp_valid_q)) begin
-            $display("ERROR [sukuna_core] hart=%0d s1_has_exc with L1D active: req=%0b rep=%0b mem_v=%0b resp=%0b",
-                     eq_h,
-                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q,
-                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.rep_valid_q,
-                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.mem_req_valid_i,
-                     u_l1_subsys.gen_l1_caches[eq_h].u_l1d.resp_valid_q);
-            $fatal(1, "sukuna_core s1_has_exc L1D equivalence failed");
+          if (l1d_cancel_req[eq_h] && !u_l1_subsys.gen_l1_caches[eq_h].u_l1d.spec_in_req_q) begin
+            $fatal(1, "sukuna_core l1d_cancel_req without a request to cancel");
+          end
+          if (gen_threads[eq_h].u_thread.u_stage_ex.u_agu_eu.s2_act &&
+              gen_threads[eq_h].u_thread.u_stage_ex.u_agu_eu.s2_acc_q &&
+              !(u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q &&
+                (u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_paddr_w_q ==
+                 gen_threads[eq_h].u_thread.u_stage_ex.u_agu_eu.s2_paddr_w_q))) begin
+            $display("ERROR [sukuna_core] hart=%0d S2 accepted access is not in the L1D: req=%0b",
+                     eq_h, u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q);
+            $fatal(1, "sukuna_core S2 L1D request check failed");
+          end
+          if (eq_kill_q && u_l1_subsys.gen_l1_caches[eq_h].u_l1d.req_valid_q) begin
+            $display("ERROR [sukuna_core] hart=%0d L1D request left after a kill", eq_h);
+            $fatal(1, "sukuna_core L1D not empty after kill");
           end
         end
       end

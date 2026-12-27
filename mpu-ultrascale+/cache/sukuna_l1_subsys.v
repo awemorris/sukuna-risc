@@ -37,14 +37,11 @@ module sukuna_l1_subsys #(
   input  wire [NUM_HARTS*8-1:0]                 mem_byte_en_i,
   input  wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0]   mem_paddr_w_i,
   input  wire [NUM_HARTS*XLEN-1:0]              mem_wdata_i,
-  input  wire [NUM_HARTS-1:0]                   agu_kill_younger_i,
   input  wire [NUM_HARTS-1:0]                   l1d_cancel_req_i,
-  input  wire [NUM_HARTS-1:0]                   l1d_cancel_rep_i,
   output wire [NUM_HARTS-1:0]                   mem_req_ready_o,
   output wire [NUM_HARTS-1:0]                   mem_resp_valid_o,
   output wire [NUM_HARTS*XLEN-1:0]              mem_rdata_o,
   output wire [NUM_HARTS-1:0]                   mem_resp_err_o,
-  output wire [NUM_HARTS-1:0]                   mem_miss_stall_o,
   output wire [NUM_HARTS-1:0]                   mem_done_o,
   output wire [NUM_HARTS-1:0]                   mem_err_next_o,
   output wire [NUM_HARTS-1:0]                   l1d_sbuf_empty_o,
@@ -160,14 +157,11 @@ module sukuna_l1_subsys #(
         .mem_byte_en_i      (mem_byte_en_i[h*8 +: 8]),
         .mem_paddr_w_i      (mem_paddr_w_i[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .mem_wdata_i        (mem_wdata_i[h*XLEN +: XLEN]),
-        .agu_kill_younger_i (agu_kill_younger_i[h]),
         .l1d_cancel_req_i   (l1d_cancel_req_i[h]),
-        .l1d_cancel_rep_i   (l1d_cancel_rep_i[h]),
         .mem_req_ready_o    (mem_req_ready_o[h]),
         .mem_resp_valid_o   (mem_resp_valid_o[h]),
         .mem_rdata_o        (mem_rdata_o[h*XLEN +: XLEN]),
         .mem_resp_err_o     (mem_resp_err_o[h]),
-        .mem_miss_stall_o   (mem_miss_stall_o[h]),
         .mem_done_o         (mem_done_o[h]),
         .mem_err_next_o     (mem_err_next_o[h]),
         .sbuf_empty_o       (l1d_sbuf_empty_o[h]),
@@ -264,7 +258,6 @@ module sukuna_l1_subsys #(
   generate
     for (ha = 0; ha < NUM_HARTS; ha = ha + 1) begin : g_sc_arb_chk
       wire sc_acc_now = mem_req_valid_i[ha] && mem_req_ready_o[ha] &&
-                        !agu_kill_younger_i[ha] &&
                         (mem_req_op_i[ha*4 +: 4] == `AMO_SC);
       reg sc_acc_d1_q;
       always @(posedge clk_i or negedge rst_ni) begin
