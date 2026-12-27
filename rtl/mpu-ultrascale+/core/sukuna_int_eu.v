@@ -27,8 +27,10 @@ module sukuna_int_eu #(
   input  wire [4:0]      alu_op_i,
   input  wire            is_sub_i,
   input  wire            is_word_i,
-  input  wire [XLEN-1:0] src1_i,
+  input  wire [XLEN-1:0] src1_i,      // add / sub / compare / logic operands
   input  wire [XLEN-1:0] src2_i,
+  input  wire [XLEN-1:0] src1_b_i,    // shift / multiply / divide operands (same values)
+  input  wire [XLEN-1:0] src2_b_i,
   input  wire [4:0]      rd_i,
 
   // Unified Lane-0 external writeback injection (CSR / JAL / Shared FPU -> single result_o FF)
@@ -95,10 +97,10 @@ module sukuna_int_eu #(
   wire shift_left  = (alu_op_i == `ALU_SLL);
   wire shift_arith = (alu_op_i == `ALU_SRA);
 
-  wire [5:0]      effective_shamt = is_word_i ? {1'b0, src2_i[4:0]} : src2_i[5:0];
+  wire [5:0]      effective_shamt = is_word_i ? {1'b0, src2_b_i[4:0]} : src2_b_i[5:0];
   wire [XLEN-1:0] shift_operand   = is_word_i ?
-                                    ((alu_op_i == `ALU_SRA) ? {{32{src1_i[31]}}, src1_i[31:0]} :
-                                                              {32'd0, src1_i[31:0]}) : src1_i;
+                                    ((alu_op_i == `ALU_SRA) ? {{32{src1_b_i[31]}}, src1_b_i[31:0]} :
+                                                              {32'd0, src1_b_i[31:0]}) : src1_b_i;
 
   wire sh_fill_s1 = shift_arith ? shift_operand[XLEN-1] : 1'b0;
   reg [XLEN-1:0] sh_coarse_s1;
@@ -177,10 +179,10 @@ module sukuna_int_eu #(
   wire mul_a_signed = (alu_op_i != `ALU_MULHU);
   wire mul_b_signed = (alu_op_i == `ALU_MUL) || (alu_op_i == `ALU_MULH);
 
-  wire [64:0] mul_a = mul_a_signed ? (is_word_i ? {{33{src1_i[31]}}, src1_i[31:0]} : {src1_i[XLEN-1], src1_i})
-                                   : (is_word_i ? {{33{1'b0}}, src1_i[31:0]} : {1'b0, src1_i});
-  wire [64:0] mul_b = mul_b_signed ? (is_word_i ? {{33{src2_i[31]}}, src2_i[31:0]} : {src2_i[XLEN-1], src2_i})
-                                   : (is_word_i ? {{33{1'b0}}, src2_i[31:0]} : {1'b0, src2_i});
+  wire [64:0] mul_a = mul_a_signed ? (is_word_i ? {{33{src1_b_i[31]}}, src1_b_i[31:0]} : {src1_b_i[XLEN-1], src1_b_i})
+                                   : (is_word_i ? {{33{1'b0}}, src1_b_i[31:0]} : {1'b0, src1_b_i});
+  wire [64:0] mul_b = mul_b_signed ? (is_word_i ? {{33{src2_b_i[31]}}, src2_b_i[31:0]} : {src2_b_i[XLEN-1], src2_b_i})
+                                   : (is_word_i ? {{33{1'b0}}, src2_b_i[31:0]} : {1'b0, src2_b_i});
 
   generate
     if (MUL_LAT >= 5) begin : gen_mul_split5
@@ -368,8 +370,8 @@ module sukuna_int_eu #(
   reg  div_word_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [4:0] div_rd_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
-  wire [XLEN-1:0] div_src1 = is_word_i ? (is_div_signed ? {{32{src1_i[31]}}, src1_i[31:0]} : {{32{1'b0}}, src1_i[31:0]}) : src1_i;
-  wire [XLEN-1:0] div_src2 = is_word_i ? (is_div_signed ? {{32{src2_i[31]}}, src2_i[31:0]} : {{32{1'b0}}, src2_i[31:0]}) : src2_i;
+  wire [XLEN-1:0] div_src1 = is_word_i ? (is_div_signed ? {{32{src1_b_i[31]}}, src1_b_i[31:0]} : {{32{1'b0}}, src1_b_i[31:0]}) : src1_b_i;
+  wire [XLEN-1:0] div_src2 = is_word_i ? (is_div_signed ? {{32{src2_b_i[31]}}, src2_b_i[31:0]} : {{32{1'b0}}, src2_b_i[31:0]}) : src2_b_i;
 
   // 1-cycle input pipeline register + registered flush to am_div_signed (breaks WB->flush->rem_reg/CE!)
   reg            div_start_q;
