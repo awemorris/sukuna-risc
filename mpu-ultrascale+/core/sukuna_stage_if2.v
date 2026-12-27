@@ -20,9 +20,6 @@ module sukuna_stage_if2 #(
   input  wire             stall_i,
   input  wire             stall_n_i,
   input  wire             ex_stall_n_i,
-  input  wire             id_lu_nos2b_i,
-  input  wire             id_lu_s2b_i,
-  input  wire             ma_s2b_resp_ok_i,
   input  wire             flush_i,
   input  wire             id_can_pair_inv_i,
 
@@ -115,9 +112,9 @@ module sukuna_stage_if2 #(
   wire in_acc_fault   = if1_acc_fault_i || (l1i_resp_valid_i && l1i_err_i);
   wire resp_available = if1_valid_i && !l1i_miss_i && (l1i_resp_valid_i || if1_fault_i);
 
-  wire ce_s0_data = ex_stall_n_i && !id_lu_nos2b_i && (!id_lu_s2b_i || ma_s2b_resp_ok_i) && !cyc2_state;
-  wire ce_s1_data = ex_stall_n_i && !id_lu_nos2b_i && (!id_lu_s2b_i || ma_s2b_resp_ok_i) && !hold_s_cyc1;
-  wire ce_s0_flg  = flush_i || (ex_stall_n_i && !id_lu_nos2b_i && (!id_lu_s2b_i || ma_s2b_resp_ok_i) && (!cyc2_state || id_can_pair_inv_i));
+  wire ce_s0_data = ex_stall_n_i && !cyc2_state;
+  wire ce_s1_data = ex_stall_n_i && !hold_s_cyc1;
+  wire ce_s0_flg  = flush_i || (ex_stall_n_i && (!cyc2_state || id_can_pair_inv_i));
   wire clr_s0_flg = flush_i || cyc2_state;
   wire ce_s1_flg  = flush_i || ce_s1_data;
 

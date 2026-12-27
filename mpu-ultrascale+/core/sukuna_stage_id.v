@@ -17,9 +17,7 @@ module sukuna_stage_id #(
   input  wire             stall_n_i,
   input  wire             flush_i,
   output wire             id_can_pair_inv_o,
-  output wire             id_load_use_stall_o,
-  output wire             id_lu_nos2b_o,
-  output wire             id_lu_s2b_o,
+  output wire [6:0]       id_wait_entry_o,
 
   // Inputs from IF2
   input  wire             if2_valid0_i,
@@ -174,6 +172,9 @@ module sukuna_stage_id #(
   output reg  [4:0]       ex_l0_rs2_o,
   output reg  [4:0]       ex_l1_rs1_o,
   output reg  [4:0]       ex_l1_rs2_o,
+  output reg  [4:0]       ex_fpr_rs1_o,
+  output reg  [4:0]       ex_fpr_rs2_o,
+  output reg  [4:0]       ex_fpr_rs3_o,
 
   // Pre-decoded Forwarding Select Signals to EX MUXes
   output reg  [1:0]       ex_fwd_sel_l0_rs1_o,
@@ -328,7 +329,8 @@ module sukuna_stage_id #(
   wire l0_rs1_hit_ma_ok = l0_rs1_hit_s2b && ma_s2b_resp_ok_i;
   (* max_fanout = 16 *) wire l0_rs1_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs1_0);
   (* max_fanout = 16 *) wire l0_rs1_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs1_0);
-  wire [1:0] sel_l0_rs1_comb = l0_rs1_hit_int ? FWD_INT_WB : l0_rs1_hit_ma_ok ? FWD_MA_WB : FWD_NONE;
+  wire [6:0] wait_entry;
+  wire [1:0] sel_l0_rs1_comb = l0_rs1_hit_int ? FWD_INT_WB : (wait_entry[0] || l0_rs1_hit_ma_ok) ? FWD_MA_WB : FWD_NONE;
   wire [XLEN-1:0] l0_rs1_wb_mux =
     d0_no_rs1                       ? {XLEN{1'b0}} :
     (l0_rs1_wb_l0 && l0_rs1_wb_l1)  ? (ex_wb_slot1_older_i ? fwd_wb_l0_data_i : fwd_wb_l1_data_i) :
@@ -350,7 +352,7 @@ module sukuna_stage_id #(
   wire l0_rs2_hit_ma_ok = l0_rs2_hit_s2b && ma_s2b_resp_ok_i;
   (* max_fanout = 16 *) wire l0_rs2_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs2_0);
   (* max_fanout = 16 *) wire l0_rs2_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs2_0);
-  wire [1:0] sel_l0_rs2_comb = l0_rs2_hit_int ? FWD_INT_WB : l0_rs2_hit_ma_ok ? FWD_MA_WB : FWD_NONE;
+  wire [1:0] sel_l0_rs2_comb = l0_rs2_hit_int ? FWD_INT_WB : (wait_entry[1] || l0_rs2_hit_ma_ok) ? FWD_MA_WB : FWD_NONE;
   wire [XLEN-1:0] l0_rs2_wb_mux =
     d0_no_rs2                       ? {XLEN{1'b0}} :
     (l0_rs2_wb_l0 && l0_rs2_wb_l1)  ? (ex_wb_slot1_older_i ? fwd_wb_l0_data_i : fwd_wb_l1_data_i) :
@@ -372,7 +374,7 @@ module sukuna_stage_id #(
   wire l1_rs1_hit_ma_ok = l1_rs1_hit_s2b && ma_s2b_resp_ok_i;
   (* max_fanout = 16 *) wire l1_rs1_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs1_1);
   (* max_fanout = 16 *) wire l1_rs1_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs1_1);
-  wire [1:0] sel_l1_rs1_comb = l1_rs1_hit_int ? FWD_INT_WB : l1_rs1_hit_ma_ok ? FWD_MA_WB : FWD_NONE;
+  wire [1:0] sel_l1_rs1_comb = l1_rs1_hit_int ? FWD_INT_WB : (wait_entry[2] || l1_rs1_hit_ma_ok) ? FWD_MA_WB : FWD_NONE;
   wire [XLEN-1:0] l1_rs1_wb_mux =
     d1_no_rs1                       ? {XLEN{1'b0}} :
     (l1_rs1_wb_l0 && l1_rs1_wb_l1)  ? (ex_wb_slot1_older_i ? fwd_wb_l0_data_i : fwd_wb_l1_data_i) :
@@ -394,7 +396,7 @@ module sukuna_stage_id #(
   wire l1_rs2_hit_ma_ok = l1_rs2_hit_s2b && ma_s2b_resp_ok_i;
   (* max_fanout = 16 *) wire l1_rs2_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs2_1);
   (* max_fanout = 16 *) wire l1_rs2_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs2_1);
-  wire [1:0] sel_l1_rs2_comb = l1_rs2_hit_int ? FWD_INT_WB : l1_rs2_hit_ma_ok ? FWD_MA_WB : FWD_NONE;
+  wire [1:0] sel_l1_rs2_comb = l1_rs2_hit_int ? FWD_INT_WB : (wait_entry[3] || l1_rs2_hit_ma_ok) ? FWD_MA_WB : FWD_NONE;
   wire [XLEN-1:0] l1_rs2_wb_mux =
     d1_no_rs2                       ? {XLEN{1'b0}} :
     (l1_rs2_wb_l0 && l1_rs2_wb_l1)  ? (ex_wb_slot1_older_i ? fwd_wb_l0_data_i : fwd_wb_l1_data_i) :
@@ -443,9 +445,9 @@ module sukuna_stage_id #(
   wire fpr3_lu_nos2b  = uses_fpr3 && !fpr3_hit_int && fpr3_hit_nos2b;
   wire fpr3_hit_ma_ok = fpr3_hit_s2b && ma_s2b_resp_ok_i;
 
-  wire [1:0] sel_fpr_rs1_comb = fpr1_hit_int ? FWD_INT_WB : fpr1_hit_ma_ok ? FWD_MA_WB : FWD_NONE;
-  wire [1:0] sel_fpr_rs2_comb = fpr2_hit_int ? FWD_INT_WB : fpr2_hit_ma_ok ? FWD_MA_WB : FWD_NONE;
-  wire [1:0] sel_fpr_rs3_comb = fpr3_hit_int ? FWD_INT_WB : fpr3_hit_ma_ok ? FWD_MA_WB : FWD_NONE;
+  wire [1:0] sel_fpr_rs1_comb = fpr1_hit_int ? FWD_INT_WB : (wait_entry[4] || fpr1_hit_ma_ok) ? FWD_MA_WB : FWD_NONE;
+  wire [1:0] sel_fpr_rs2_comb = fpr2_hit_int ? FWD_INT_WB : (wait_entry[5] || fpr2_hit_ma_ok) ? FWD_MA_WB : FWD_NONE;
+  wire [1:0] sel_fpr_rs3_comb = fpr3_hit_int ? FWD_INT_WB : (wait_entry[6] || fpr3_hit_ma_ok) ? FWD_MA_WB : FWD_NONE;
 
   // Pre-registered EX MA load-use producer flags
   reg ex_l0_lu_gpr_q, ex_l1_lu_gpr_q, ex_l0_lu_fpr_q, ex_l1_lu_fpr_q;
@@ -491,67 +493,70 @@ module sukuna_stage_id #(
   wire [5:0] lu_src_s1_r1 = {if2_s1_ufpr1_i, raw_rs1_1};
   wire [5:0] lu_src_s1_r2 = {if2_s1_ufpr2_i, raw_rs2_1};
 
-  wire lu_s0_r1_ns = lu_e_s0_r1 && (
-                     (lu_v_e0 && (lu_k_e0 == lu_src_s0_r1)) ||
-                     (lu_v_e1 && (lu_k_e1 == lu_src_s0_r1)) ||
-                     (lu_v_m0 && (lu_k_m0 == lu_src_s0_r1)) ||
-                     (lu_v_m1 && (lu_k_m1 == lu_src_s0_r1)) ||
-                     (lu_v_ma && (lu_k_ma == lu_src_s0_r1)));
-  wire lu_s0_r1_2b = lu_e_s0_r1 && lu_v_mb && (lu_k_mb == lu_src_s0_r1);
+  wire lu_s0_r1_raw = (lu_v_e0 && (lu_k_e0 == lu_src_s0_r1)) ||
+                      (lu_v_e1 && (lu_k_e1 == lu_src_s0_r1)) ||
+                      (lu_v_m0 && (lu_k_m0 == lu_src_s0_r1)) ||
+                      (lu_v_m1 && (lu_k_m1 == lu_src_s0_r1)) ||
+                      (lu_v_ma && (lu_k_ma == lu_src_s0_r1)) ||
+                      (lu_v_mb && (lu_k_mb == lu_src_s0_r1) && !ma_s2b_resp_ok_i);
 
-  wire lu_s0_r2_ns = lu_e_s0_r2 && (
-                     (lu_v_e0 && (lu_k_e0 == lu_src_s0_r2)) ||
-                     (lu_v_e1 && (lu_k_e1 == lu_src_s0_r2)) ||
-                     (lu_v_m0 && (lu_k_m0 == lu_src_s0_r2)) ||
-                     (lu_v_m1 && (lu_k_m1 == lu_src_s0_r2)) ||
-                     (lu_v_ma && (lu_k_ma == lu_src_s0_r2)));
-  wire lu_s0_r2_2b = lu_e_s0_r2 && lu_v_mb && (lu_k_mb == lu_src_s0_r2);
+  wire lu_s0_r2_raw = (lu_v_e0 && (lu_k_e0 == lu_src_s0_r2)) ||
+                      (lu_v_e1 && (lu_k_e1 == lu_src_s0_r2)) ||
+                      (lu_v_m0 && (lu_k_m0 == lu_src_s0_r2)) ||
+                      (lu_v_m1 && (lu_k_m1 == lu_src_s0_r2)) ||
+                      (lu_v_ma && (lu_k_ma == lu_src_s0_r2)) ||
+                      (lu_v_mb && (lu_k_mb == lu_src_s0_r2) && !ma_s2b_resp_ok_i);
 
-  wire lu_s1_r1_ns = lu_e_s1_r1 && (
-                     (lu_v_e0 && (lu_k_e0 == lu_src_s1_r1)) ||
-                     (lu_v_e1 && (lu_k_e1 == lu_src_s1_r1)) ||
-                     (lu_v_m0 && (lu_k_m0 == lu_src_s1_r1)) ||
-                     (lu_v_m1 && (lu_k_m1 == lu_src_s1_r1)) ||
-                     (lu_v_ma && (lu_k_ma == lu_src_s1_r1)));
-  wire lu_s1_r1_2b = lu_e_s1_r1 && lu_v_mb && (lu_k_mb == lu_src_s1_r1);
+  wire lu_s1_r1_raw = (lu_v_e0 && (lu_k_e0 == lu_src_s1_r1)) ||
+                      (lu_v_e1 && (lu_k_e1 == lu_src_s1_r1)) ||
+                      (lu_v_m0 && (lu_k_m0 == lu_src_s1_r1)) ||
+                      (lu_v_m1 && (lu_k_m1 == lu_src_s1_r1)) ||
+                      (lu_v_ma && (lu_k_ma == lu_src_s1_r1)) ||
+                      (lu_v_mb && (lu_k_mb == lu_src_s1_r1) && !ma_s2b_resp_ok_i);
 
-  wire lu_s1_r2_ns = lu_e_s1_r2 && (
-                     (lu_v_e0 && (lu_k_e0 == lu_src_s1_r2)) ||
-                     (lu_v_e1 && (lu_k_e1 == lu_src_s1_r2)) ||
-                     (lu_v_m0 && (lu_k_m0 == lu_src_s1_r2)) ||
-                     (lu_v_m1 && (lu_k_m1 == lu_src_s1_r2)) ||
-                     (lu_v_ma && (lu_k_ma == lu_src_s1_r2)));
-  wire lu_s1_r2_2b = lu_e_s1_r2 && lu_v_mb && (lu_k_mb == lu_src_s1_r2);
+  wire lu_s1_r2_raw = (lu_v_e0 && (lu_k_e0 == lu_src_s1_r2)) ||
+                      (lu_v_e1 && (lu_k_e1 == lu_src_s1_r2)) ||
+                      (lu_v_m0 && (lu_k_m0 == lu_src_s1_r2)) ||
+                      (lu_v_m1 && (lu_k_m1 == lu_src_s1_r2)) ||
+                      (lu_v_ma && (lu_k_ma == lu_src_s1_r2)) ||
+                      (lu_v_mb && (lu_k_mb == lu_src_s1_r2) && !ma_s2b_resp_ok_i);
 
-  wire lu_s0_f3_ns = lu_s0_f3_en && (
-                     (ex_l0_lu_fpr_q && (ex_l0_rd_o  == raw_rs3_0)) ||
-                     (ex_l1_lu_fpr_q && (ex_l1_rd_o  == raw_rs3_0)) ||
-                     (ma_s0_is_fp_i  && (ma_s0_rd_i  == raw_rs3_0)) ||
-                     (ma_s1_is_fp_i  && (ma_s1_rd_i  == raw_rs3_0)) ||
-                     (ma_s2a_is_fp_i && (ma_s2a_rd_i == raw_rs3_0)));
-  wire lu_s0_f3_2b = lu_s0_f3_en && ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_0);
+  wire lu_s0_f3_hit = lu_s0_f3_en && (
+                      (ex_l0_lu_fpr_q && (ex_l0_rd_o  == raw_rs3_0)) ||
+                      (ex_l1_lu_fpr_q && (ex_l1_rd_o  == raw_rs3_0)) ||
+                      (ma_s0_is_fp_i  && (ma_s0_rd_i  == raw_rs3_0)) ||
+                      (ma_s1_is_fp_i  && (ma_s1_rd_i  == raw_rs3_0)) ||
+                      (ma_s2a_is_fp_i && (ma_s2a_rd_i == raw_rs3_0)) ||
+                      (ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_0) && !ma_s2b_resp_ok_i));
 
-  wire lu_s1_f3_ns = lu_s1_f3_en && (
-                     (ex_l0_lu_fpr_q && (ex_l0_rd_o  == raw_rs3_1)) ||
-                     (ex_l1_lu_fpr_q && (ex_l1_rd_o  == raw_rs3_1)) ||
-                     (ma_s0_is_fp_i  && (ma_s0_rd_i  == raw_rs3_1)) ||
-                     (ma_s1_is_fp_i  && (ma_s1_rd_i  == raw_rs3_1)) ||
-                     (ma_s2a_is_fp_i && (ma_s2a_rd_i == raw_rs3_1)));
-  wire lu_s1_f3_2b = lu_s1_f3_en && ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_1);
+  wire lu_s1_f3_hit = lu_s1_f3_en && (
+                      (ex_l0_lu_fpr_q && (ex_l0_rd_o  == raw_rs3_1)) ||
+                      (ex_l1_lu_fpr_q && (ex_l1_rd_o  == raw_rs3_1)) ||
+                      (ma_s0_is_fp_i  && (ma_s0_rd_i  == raw_rs3_1)) ||
+                      (ma_s1_is_fp_i  && (ma_s1_rd_i  == raw_rs3_1)) ||
+                      (ma_s2a_is_fp_i && (ma_s2a_rd_i == raw_rs3_1)) ||
+                      (ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_1) && !ma_s2b_resp_ok_i));
+
+  wire lu_l0_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_0);
+  wire lu_l0_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_0);
+  wire lu_l1_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_1);
+  wire lu_l1_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_1);
+
+  assign wait_entry[0] = lu_s0_r1_en && lu_s0_r1_raw && !lu_l0_rs1_hit_int;
+  assign wait_entry[1] = lu_s0_r2_en && lu_s0_r2_raw && !lu_l0_rs2_hit_int;
+  assign wait_entry[2] = lu_s1_r1_en && lu_s1_r1_raw && !lu_l1_rs1_hit_int;
+  assign wait_entry[3] = lu_s1_r2_en && lu_s1_r2_raw && !lu_l1_rs2_hit_int;
+  assign wait_entry[4] = (if2_slot1_is_older_i ? (lu_s1_f1_en && lu_s1_r1_raw) : (lu_s0_f1_en && lu_s0_r1_raw)) && !fpr1_hit_int;
+  assign wait_entry[5] = (if2_slot1_is_older_i ? (lu_s1_f2_en && lu_s1_r2_raw) : (lu_s0_f2_en && lu_s0_r2_raw)) && !fpr2_hit_int;
+  assign wait_entry[6] = (if2_slot1_is_older_i ? lu_s1_f3_hit : lu_s0_f3_hit) && !fpr3_hit_int;
+  assign id_wait_entry_o = wait_entry;
 
   wire older_valid = if2_slot1_is_older_i ? eff_s1_valid : eff_s0_valid;
-
-  (* keep = "true" *) wire lu_stall_nos2b = lu_s0_r1_ns || lu_s0_r2_ns || lu_s1_r1_ns || lu_s1_r2_ns ||
-                                            lu_s0_f3_ns || lu_s1_f3_ns;
-  (* keep = "true" *) wire lu_stall_s2b   = lu_s0_r1_2b || lu_s0_r2_2b || lu_s1_r1_2b || lu_s1_r2_2b ||
-                                            lu_s0_f3_2b || lu_s1_f3_2b;
-  assign id_lu_nos2b_o       = lu_stall_nos2b;
-  assign id_lu_s2b_o         = lu_stall_s2b;
-  assign id_load_use_stall_o = lu_stall_nos2b || (lu_stall_s2b && !ma_s2b_resp_ok_i);
 
   wire _unused_id = &{1'b0, ma_s0_valid_i, ma_s1_valid_i, ma_s2a_valid_i, ma_s2b_valid_i,
                       d0_is_int, d1_is_int, d0_dual_alu, d0_ld_int, d1_dual_ma, d1_ld_int, d1_st_int,
                       d1_writes_gpr, d1_uses_rs2, d1_use_imm, d1_use_pc,
+                      lu_e_s0_r1, lu_e_s0_r2, lu_e_s1_r1, lu_e_s1_r2,
                       l0_rs1_lu_nos2b, l0_rs2_lu_nos2b, l1_rs1_lu_nos2b, l1_rs2_lu_nos2b,
                       fpr1_lu_nos2b, fpr2_lu_nos2b, fpr3_lu_nos2b, 1'b0};
 
@@ -598,8 +603,8 @@ module sukuna_stage_id #(
   reg [4:0] issue_seq_q;
   wire [4:0] seq_p1 = issue_seq_q + 5'd1;
   wire [4:0] seq_p2 = issue_seq_q + 5'd2;
-  wire       fire_s0 = !flush_i && !stall_i && !id_load_use_stall_o && issue_s0;
-  wire       fire_s1 = !flush_i && !stall_i && !id_load_use_stall_o && issue_s1;
+  wire       fire_s0 = !flush_i && !stall_i && issue_s0;
+  wire       fire_s1 = !flush_i && !stall_i && issue_s1;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -671,6 +676,9 @@ module sukuna_stage_id #(
       ex_l0_rs2_o          <= 5'd0;
       ex_l1_rs1_o          <= 5'd0;
       ex_l1_rs2_o          <= 5'd0;
+      ex_fpr_rs1_o         <= 5'd0;
+      ex_fpr_rs2_o         <= 5'd0;
+      ex_fpr_rs3_o         <= 5'd0;
 
       ex_fwd_sel_l0_rs1_o  <= FWD_NONE;
       ex_fwd_sel_l0_rs2_o  <= FWD_NONE;
@@ -695,29 +703,29 @@ module sukuna_stage_id #(
       ex_br_or_jal_imm1_o  <= 1'b0;
       ex_is_jalr_o         <= 1'b0;
     end else begin
-      ex_l0_lu_gpr_q     <= !flush_i && (stall_i ? ex_l0_lu_gpr_q     : (next_l0_lu_gpr        && !id_load_use_stall_o));
-      ex_l1_lu_gpr_q     <= !flush_i && (stall_i ? ex_l1_lu_gpr_q     : (next_l1_lu_gpr        && !id_load_use_stall_o));
-      ex_l0_lu_fpr_q     <= !flush_i && (stall_i ? ex_l0_lu_fpr_q     : (next_l0_lu_fpr        && !id_load_use_stall_o));
-      ex_l1_lu_fpr_q     <= !flush_i && (stall_i ? ex_l1_lu_fpr_q     : (next_l1_lu_fpr        && !id_load_use_stall_o));
-      ex_valid_o         <= !flush_i && (stall_i ? ex_valid_o         : (next_ex_valid         && !id_load_use_stall_o));
-      ex_has_ma_o        <= !flush_i && (stall_i ? ex_has_ma_o        : (next_ex_has_ma        && !id_load_use_stall_o));
-      ex_is_serial_ma_o  <= !flush_i && (stall_i ? ex_is_serial_ma_o  : (next_ex_is_serial_ma  && !id_load_use_stall_o));
-      ex_is_csr_o        <= !flush_i && (stall_i ? ex_is_csr_o        : (next_ex_is_csr        && !id_load_use_stall_o));
-      ex_sys_or_id_exc_o <= !flush_i && (stall_i ? ex_sys_or_id_exc_o : (next_ex_sys_or_id_exc && !id_load_use_stall_o));
-      ex_waits_ma_o       <= !flush_i && (stall_i ? ex_waits_ma_o       : (next_ex_waits_ma       && !id_load_use_stall_o));
-      ex_br_or_jal_imm1_o <= !flush_i && (stall_i ? ex_br_or_jal_imm1_o : (next_ex_br_or_jal_imm1 && !id_load_use_stall_o));
-      ex_is_jalr_o        <= !flush_i && (stall_i ? ex_is_jalr_o        : (next_ex_is_jalr        && !id_load_use_stall_o));
+      ex_l0_lu_gpr_q      <= !flush_i && (stall_i ? ex_l0_lu_gpr_q      : next_l0_lu_gpr);
+      ex_l1_lu_gpr_q      <= !flush_i && (stall_i ? ex_l1_lu_gpr_q      : next_l1_lu_gpr);
+      ex_l0_lu_fpr_q      <= !flush_i && (stall_i ? ex_l0_lu_fpr_q      : next_l0_lu_fpr);
+      ex_l1_lu_fpr_q      <= !flush_i && (stall_i ? ex_l1_lu_fpr_q      : next_l1_lu_fpr);
+      ex_valid_o          <= !flush_i && (stall_i ? ex_valid_o          : next_ex_valid);
+      ex_has_ma_o         <= !flush_i && (stall_i ? ex_has_ma_o         : next_ex_has_ma);
+      ex_is_serial_ma_o   <= !flush_i && (stall_i ? ex_is_serial_ma_o   : next_ex_is_serial_ma);
+      ex_is_csr_o         <= !flush_i && (stall_i ? ex_is_csr_o         : next_ex_is_csr);
+      ex_sys_or_id_exc_o  <= !flush_i && (stall_i ? ex_sys_or_id_exc_o  : next_ex_sys_or_id_exc);
+      ex_waits_ma_o       <= !flush_i && (stall_i ? ex_waits_ma_o       : next_ex_waits_ma);
+      ex_br_or_jal_imm1_o <= !flush_i && (stall_i ? ex_br_or_jal_imm1_o : next_ex_br_or_jal_imm1);
+      ex_is_jalr_o        <= !flush_i && (stall_i ? ex_is_jalr_o        : next_ex_is_jalr);
       if (fire_s0 && fire_s1) begin
         issue_seq_q <= seq_p2;
       end else if (fire_s0 || fire_s1) begin
         issue_seq_q <= seq_p1;
       end
-      ex_l0_valid_o  <= !flush_i && (stall_i ? ex_l0_valid_o  : (issue_s0 && !id_load_use_stall_o));
-      ex_l1_valid_o  <= !flush_i && (stall_i ? ex_l1_valid_o  : (issue_s1 && !id_load_use_stall_o));
-      ex_int_en_l0_o <= !flush_i && (stall_i ? ex_int_en_l0_o : (next_int_en_l0 && !id_load_use_stall_o));
-      ex_int_en_l1_o <= !flush_i && (stall_i ? ex_int_en_l1_o : (next_int_en_l1 && !id_load_use_stall_o));
-      ex_ma_en_l0_o  <= !flush_i && (stall_i ? ex_ma_en_l0_o  : (next_ma_en_l0  && !id_load_use_stall_o));
-      ex_ma_en_l1_o  <= !flush_i && (stall_i ? ex_ma_en_l1_o  : (next_ma_en_l1  && !id_load_use_stall_o));
+      ex_l0_valid_o  <= !flush_i && (stall_i ? ex_l0_valid_o  : issue_s0);
+      ex_l1_valid_o  <= !flush_i && (stall_i ? ex_l1_valid_o  : issue_s1);
+      ex_int_en_l0_o <= !flush_i && (stall_i ? ex_int_en_l0_o : next_int_en_l0);
+      ex_int_en_l1_o <= !flush_i && (stall_i ? ex_int_en_l1_o : next_int_en_l1);
+      ex_ma_en_l0_o  <= !flush_i && (stall_i ? ex_ma_en_l0_o  : next_ma_en_l0);
+      ex_ma_en_l1_o  <= !flush_i && (stall_i ? ex_ma_en_l1_o  : next_ma_en_l1);
 
       if (stall_n_i) begin
         ex_slot1_is_older_o  <= if2_slot1_is_older_i;
@@ -793,6 +801,9 @@ module sukuna_stage_id #(
         ex_fwd_sel_fpr_rs1_o <= sel_fpr_rs1_comb;
         ex_fwd_sel_fpr_rs2_o <= sel_fpr_rs2_comb;
         ex_fwd_sel_fpr_rs3_o <= sel_fpr_rs3_comb;
+        ex_fpr_rs1_o         <= fpr_rs1_idx;
+        ex_fpr_rs2_o         <= fpr_rs2_idx;
+        ex_fpr_rs3_o         <= fpr_rs3_idx;
         ex_l0_seq_o          <= (issue_s0 && issue_s1 && if2_slot1_is_older_i) ? seq_p1 : issue_seq_q;
         ex_l1_seq_o          <= (issue_s0 && issue_s1 && !if2_slot1_is_older_i) ? seq_p1 : issue_seq_q;
       end
@@ -867,17 +878,17 @@ module sukuna_stage_id #(
       end
       if (!flush_i && !stall_i) begin
         eq_lu_checks_q <= eq_lu_checks_q + 64'd1;
-        if (id_load_use_stall_o !== ref_14_stall) begin
-          $fatal(1, "stage_id: shared GPR/FPR load-use stall mismatch");
+        if ((|wait_entry) && !ref_14_stall) begin
+          $fatal(1, "stage_id: wait_entry asserted where ref_14_stall was 0");
         end
-        if (orig_lu_stall && !id_load_use_stall_o) begin
-          $display("ERROR [stage_id]: missed load-use stall (orig=1 new=0)");
-          $fatal(1, "stage_id load-use stall equivalence failed");
+        if (orig_lu_stall && !(|wait_entry)) begin
+          $display("ERROR [stage_id]: missed load-use wait_entry (orig=1 wait_entry=0)");
+          $fatal(1, "stage_id load-use wait_entry equivalence failed");
         end
-        if (id_load_use_stall_o && !old_ugpr_stall) begin
-          $fatal(1, "stage_id: new stall asserted where old ugpr stall was 0");
+        if ((|wait_entry) && !old_ugpr_stall) begin
+          $fatal(1, "stage_id: wait_entry asserted where old ugpr stall was 0");
         end
-        if (id_load_use_stall_o && !orig_lu_stall) begin
+        if ((|wait_entry) && !orig_lu_stall) begin
           eq_lu_extra_q <= eq_lu_extra_q + 64'd1;
         end
       end
