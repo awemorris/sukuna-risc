@@ -102,7 +102,7 @@ module sukuna_stage_if2 #(
   wire eff_v1 = reg_valid1_q && !reg_s1_miss_q;
 
   // Pure FF-driven Cyc 1 S-hold: even pair in R cannot pair -> s0 <- C, s1 holds B, S holds [C,D]
-  wire eff_can_pair_even = reg_can_pair_even_q && !reg_fault0_q && !reg_acc_fault0_q && !reg_fault1_q && !reg_acc_fault1_q;
+  wire eff_can_pair_even = reg_can_pair_even_q;
   (* max_fanout = 16 *) wire hold_s_cyc1 = !slot1_is_older_q && eff_v0 && eff_v1 && !eff_can_pair_even;
   wire cyc2_state = slot1_is_older_q && eff_v0 && eff_v1;
 
@@ -228,7 +228,7 @@ module sukuna_stage_if2 #(
           reg_inst1_q <= l1i_inst_i[63:32];
           reg_pc1_q   <= {if1_pc_i[XLEN-1:3], 3'b100};
         end
-        reg_can_pair_even_q <= hold_s_cyc1 ? 1'b0 : l1i_meta_i[0];
+        reg_can_pair_even_q <= hold_s_cyc1 ? 1'b0 : (in_no_flt && l1i_meta_i[0]);
         s_taken_lo_q        <= hold_s_cyc1 && resp_available && !l1i_is_miss_i;
         slot1_is_older_q    <= hold_s_cyc1 ? 1'b1 :
                                cyc2_state  ? id_can_pair_inv_i :
@@ -243,18 +243,22 @@ module sukuna_stage_if2 #(
 `ifndef SYNTHESIS
   reg [8:0] sh_s0_flg_q;
   reg [8:0] sh_s1_flg_q;
+  reg       sh_can_pair_even_q;
   wire [8:0] cur_s0_flg = {reg_valid0_q, reg_fault0_q, reg_acc_fault0_q, reg_s0_miss_q,
                            reg_s0_is_fma_q, reg_s0_ugpr1_q, reg_s0_ugpr2_q, reg_s0_ufpr1_q, reg_s0_ufpr2_q};
   wire [8:0] cur_s1_flg = {reg_valid1_q, reg_fault1_q, reg_acc_fault1_q, reg_s1_miss_q,
                            reg_s1_is_fma_q, reg_s1_ugpr1_q, reg_s1_ugpr2_q, reg_s1_ufpr1_q, reg_s1_ufpr2_q};
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      sh_s0_flg_q <= 9'd0;
-      sh_s1_flg_q <= 9'd0;
+      sh_s0_flg_q        <= 9'd0;
+      sh_s1_flg_q        <= 9'd0;
+      sh_can_pair_even_q <= 1'b0;
     end else if (flush_i) begin
-      sh_s0_flg_q <= 9'd0;
-      sh_s1_flg_q <= 9'd0;
+      sh_s0_flg_q        <= 9'd0;
+      sh_s1_flg_q        <= 9'd0;
+      sh_can_pair_even_q <= 1'b0;
     end else if (stall_n_i) begin
+      sh_can_pair_even_q <= hold_s_cyc1 ? 1'b0 : l1i_meta_i[0];
       if (wen_s0) begin
         sh_s0_flg_q <= {resp_available && !if1_odd_i, if1_fault_i, in_acc_fault,
                         resp_available && l1i_is_miss_i, in_s0_is_fma,
@@ -310,6 +314,9 @@ module sukuna_stage_if2 #(
       end
       if (cur_s1_flg !== sh_s1_flg_q) begin
         $fatal(1, "stage_if2: slot1 flag CE shadow mismatch");
+      end
+      if (eff_can_pair_even !== (sh_can_pair_even_q && !reg_fault0_q && !reg_acc_fault0_q && !reg_fault1_q && !reg_acc_fault1_q)) begin
+        $fatal(1, "stage_if2: eff_can_pair_even shadow mismatch");
       end
     end
     if (rst_ni && !flush_i && !stall_i) begin
