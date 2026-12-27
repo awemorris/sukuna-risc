@@ -37,6 +37,7 @@ _start:
     csrw    fcsr, zero
 
     /* Install trap handler */
+    li      s5, 0
     lla     t0, trap_handler
     csrw    mtvec, t0
 
@@ -214,6 +215,9 @@ t2c_resume:
     li      t0, 0x80081000
     li      t1, (0x80082000 >> 12) << 10 | 0x01
     sd      t1, 0(t0)
+    /* L1[7] = 2MiB megapage 0x80E00000..0x80FFFFFF (covers DECERR window 0x80F00000) */
+    li      t1, (0x80E00 << 10) | 0xDF
+    sd      t1, 56(t0)
     /* L0[0..255]: 4 KiB pages for 0x80000000..0x800FFFFF; L0[256..511] left invalid (page fault!) */
     li      t0, 0x80082000
     li      t1, 0
@@ -459,6 +463,245 @@ t6_resume:
     li      t0, 5
     sd      t0, 0(s11)
 
+    /* =====================================================================
+     * TEST 7: Pipelined MA Fault, WAW, Post-Fault Store Kill, & Dependent Load Scenarios (a)-(d)
+     * ===================================================================== */
+    li      s7, 0x80F00000      /* cached DECERR region (FAULT_BASE) */
+    /* Prepare 3 cached guard words at 0(s9), 8(s9), 16(s9) */
+    li      t1, 0xDEADBEEF12345678
+    sd      t1, 0(s9)
+    sd      t1, 8(s9)
+    sd      t1, 16(s9)
+    fence   rw, rw
+    li      t5, 0xBAD0BAD0BAD0BAD0
+
+    /* (a) 4 in-flight S0..S2B followed by ALU + oldest gets DECERR */
+    li      s0, 0
+    li      a4, 0
+    li      t1, 0x1111
+    li      t2, 0x2222
+    li      t3, 0x3333
+    li      t4, 0x4444
+    lla     s2, t7a_resume
+    ld      t1, 0(s7)           /* oldest: DECERR (cause 5) */
+    ld      t2, 0x00(s10)       /* 2nd in-flight */
+    ld      t3, 0x08(s10)       /* 3rd in-flight */
+    ld      t4, 0x10(s10)       /* 4th in-flight */
+    addi    a4, a4, 1           /* ALU after 4 in-flight MAs -> must NOT commit! */
+t7a_resume:
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 5
+    bne     s1, t0, fail_test
+    bnez    a4, fail_test
+    li      t0, 0x2222
+    bne     t2, t0, fail_test
+    li      t0, 0x3333
+    bne     t3, t0, fail_test
+    li      t0, 0x4444
+    bne     t4, t0, fail_test
+
+    /* (a2) 4 in-flight with 3 younger stores after oldest DECERR + ALU */
+    li      s0, 0
+    li      a4, 0
+    lla     s2, t7a2_resume
+    ld      t1, 0(s7)           /* oldest: DECERR (cause 5) */
+    sd      t5, 0(s9)           /* 2nd: must NOT reach L1D/sbuf */
+    sd      t5, 8(s9)           /* 3rd: must NOT reach L1D/sbuf */
+    sd      t5, 16(s9)          /* 4th: must NOT reach L1D/sbuf */
+    addi    a4, a4, 1
+t7a2_resume:
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 5
+    bne     s1, t0, fail_test
+    bnez    a4, fail_test
+    li      t1, 0xDEADBEEF12345678
+    ld      t0, 0(s9)
+    bne     t0, t1, fail_test
+    ld      t0, 8(s9)
+    bne     t0, t1, fail_test
+    ld      t0, 16(s9)
+    bne     t0, t1, fail_test
+
+    /* (b) ld1 a0; add a0; ld2 fault (both DECERR and S1 misaligned fault) */
+    evict_line s10, 0x2C0
+    li      s0, 0
+    li      a0, 0
+    li      a4, 0
+    lla     s2, t7b1_resume
+    ld      a0, 0x2C0(s10)      /* ld1 a0 (L1D miss) */
+    addi    a0, zero, 0x555     /* WAW ALU to a0 (older than ld2!) */
+    ld      a1, 0(s7)           /* ld2 DECERR fault (cause 5) */
+    addi    a4, a4, 1
+t7b1_resume:
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 5
+    bne     s1, t0, fail_test
+    li      t0, 0x555
+    bne     a0, t0, fail_test   /* older addi a0 MUST have committed! */
+    bnez    a4, fail_test
+
+    evict_line s10, 0x2C0
+    li      s0, 0
+    li      a0, 0
+    li      a4, 0
+    lla     s2, t7b2_resume
+    ld      a0, 0x2C0(s10)      /* ld1 a0 (L1D miss) */
+    addi    a0, zero, 0x666     /* WAW ALU to a0 (older than ld2!) */
+    ld      a1, 1(s10)          /* ld2 S1 misaligned fault (cause 4) */
+    addi    a4, a4, 1
+t7b2_resume:
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 4
+    bne     s1, t0, fail_test
+    li      t0, 0x666
+    bne     a0, t0, fail_test   /* older addi a0 MUST have committed! */
+    bnez    a4, fail_test
+
+    /* (c) 1..3 stores immediately after S1 fault (misaligned & Sv39 page fault) */
+    li      s0, 0
+    lla     s2, t7c1_resume
+    ld      a0, 1(s10)          /* S1 misaligned fault (cause 4) */
+    sd      t5, 0(s9)           /* store +1: must NOT enter L1D/sbuf */
+    sd      t5, 8(s9)           /* store +2: must NOT enter L1D/sbuf */
+    sd      t5, 16(s9)          /* store +3: must NOT enter L1D/sbuf */
+t7c1_resume:
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 4
+    bne     s1, t0, fail_test
+    li      t1, 0xDEADBEEF12345678
+    ld      t0, 0(s9)
+    bne     t0, t1, fail_test
+    ld      t0, 8(s9)
+    bne     t0, t1, fail_test
+    ld      t0, 16(s9)
+    bne     t0, t1, fail_test
+
+    /* (c2) S1 Sv39 page fault immediately followed by 3 cached stores */
+    li      t0, (1 << 17) | (1 << 11)
+    csrs    mstatus, t0         /* re-enable MPRV=1, MPP=S (satp still configured) */
+    li      t6, 0x80100000      /* unmapped page -> Load Page Fault (13) */
+    li      s0, 0
+    lla     s2, t7c2_resume
+    ld      a0, 0(t6)           /* S1 DTLB page fault */
+    sd      t5, 0(s9)           /* store +1 */
+    sd      t5, 8(s9)           /* store +2 */
+    sd      t5, 16(s9)          /* store +3 */
+t7c2_resume:
+    li      t0, (1 << 17)
+    csrc    mstatus, t0         /* disable MPRV */
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 13
+    bne     s1, t0, fail_test
+    li      t1, 0xDEADBEEF12345678
+    ld      t0, 0(s9)
+    bne     t0, t1, fail_test
+    ld      t0, 8(s9)
+    bne     t0, t1, fail_test
+    ld      t0, 16(s9)
+    bne     t0, t1, fail_test
+
+    /* (d) ld using address produced by missing ld (both hit & miss on 2nd ld) */
+    addi    t0, s4, 0x40
+    sd      t0, 0(s4)
+    li      t2, 0x13579BDF2468ACE0
+    sd      t2, 0x40(s4)
+    fence   rw, rw
+    /* Case d1: 1st ld misses, 2nd ld hits */
+    evict_line s4, 0x000
+    ld      a0, 0(s4)           /* miss -> produces address s4+0x40 */
+    ld      a1, 0(a0)           /* uses a0 immediately! */
+    bne     a1, t2, fail_test
+    /* Case d2: 1st ld misses, 2nd ld also misses */
+    evict_line s4, 0x000
+    evict_line s4, 0x040
+    ld      a0, 0(s4)           /* miss -> produces address s4+0x40 */
+    ld      a1, 0(a0)           /* miss using a0 immediately! */
+    bne     a1, t2, fail_test
+
+    li      t0, 7
+    sd      t0, 0(s11)
+
+    /* =====================================================================
+     * TEST 8: Oldest DECERR + younger DTLB miss (valid page & unmapped page);
+     *         trap handler touches same/valid page while killed walk completes
+     * ===================================================================== */
+    li      t3, 0x80065000      /* valid mapped 4 KiB page */
+    li      t4, 0x55AA12349876CAFE
+    sd      t4, 0(t3)
+    fence   rw, rw
+
+    /* Enable Sv39 SUM=1, MPRV=1, MPP=S (L0 pages have U=1) */
+    li      t0, (1 << 18) | (1 << 17) | (1 << 11)
+    csrs    mstatus, t0
+
+    /* 8a: Oldest ld DECERR (0x80F00000, DTLB hit via 2MiB megapage),
+     *     younger ld DTLB miss to valid page 0x80065000;
+     *     trap handler touches 0x80065000 immediately before mret. */
+    sfence.vma zero, zero
+    li      t0, 0x80E00000
+    ld      t0, 0(t0)           /* warm 2MiB megapage covering 0x80F00000 */
+    li      s0, 0
+    li      s5, 0x80065000      /* tell trap_handler to load 0(s5) -> s6 */
+    li      s6, 0
+    li      a1, 0x7777
+    lla     s2, t8a_resume
+    ld      a0, 0(s7)           /* oldest: DECERR (cause 5) */
+    ld      a1, 0(t3)           /* younger: DTLB miss (valid page), killed by DECERR */
+t8a_resume:
+    li      s5, 0
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 5
+    bne     s1, t0, fail_test
+    li      t0, 0x7777
+    bne     a1, t0, fail_test   /* younger ld must NOT commit */
+    bne     s6, t4, fail_test   /* handler's load from same page must return valid data */
+
+    /* 8b: Oldest ld DECERR (0x80F00000), younger ld DTLB miss to unmapped page 0x80102000;
+     *     trap handler touches valid page 0x80065000 (must not see killed walk's fault),
+     *     then resume touches 0x80102000 (must cleanly take Load Page Fault cause 13). */
+    sfence.vma zero, zero
+    li      t0, 0x80E00000
+    ld      t0, 0(t0)           /* warm 2MiB megapage covering 0x80F00000 */
+    li      t6, 0x80102000      /* unmapped page */
+    li      s0, 0
+    li      s5, 0x80065000      /* handler loads valid page 0x80065000 -> s6 */
+    li      s6, 0
+    li      a1, 0x8888
+    lla     s2, t8b_resume
+    ld      a0, 0(s7)           /* oldest: DECERR (cause 5) */
+    ld      a1, 0(t6)           /* younger: DTLB miss (unmapped), killed by DECERR */
+t8b_resume:
+    li      s5, 0
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 5
+    bne     s1, t0, fail_test
+    li      t0, 0x8888
+    bne     a1, t0, fail_test
+    bne     s6, t4, fail_test   /* valid page load in handler must succeed */
+
+    /* Now touch the unmapped page 0x80102000 legitimately -> must take cause 13 */
+    li      s0, 0
+    lla     s2, t8b2_resume
+    ld      a1, 0(t6)
+t8b2_resume:
+    li      t0, (1 << 17)
+    csrc    mstatus, t0         /* disable MPRV */
+    li      t0, 1
+    bne     s0, t0, fail_test
+    li      t0, 13
+    bne     s1, t0, fail_test
+
+    li      t0, 8
+    sd      t0, 0(s11)
+
     /* All tests passed! */
     li      t0, 0
     sd      t0, 8(s11)
@@ -483,6 +726,9 @@ trap_handler:
     csrw    mepc, t0
     mret
 1:
+    beqz    s5, 2f
+    ld      s6, 0(s5)
+2:
     csrw    mepc, s2
     mret
 
@@ -493,6 +739,8 @@ trap_is_irq:
     mret
 
 fail_test:
+    li      t0, (1 << 17)
+    csrc    mstatus, t0
     li      t0, 1
     sd      t0, 8(s11)
     j       done_loop

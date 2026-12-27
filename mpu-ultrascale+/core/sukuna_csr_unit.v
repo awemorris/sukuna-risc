@@ -227,47 +227,71 @@ module sukuna_csr_unit #(
                                              fp_csr_off || tvm_satp_ill || ucnt_ill);
 
   // --------------------------------------------------------------------------
-  // Balanced CSR Read Mux (registered in EX Cycle-1 -> huge 400 MHz margin!)
+  // Balanced 2-Level Hierarchical CSR Read Mux (4 parallel banks by raddr[11:8])
+  // Cuts flat 37-way 12-bit case chain from 10 LUT levels to 4 LUT levels!
   // --------------------------------------------------------------------------
+  reg [XLEN-1:0] csr_rd_bank0; // 12'h0xx (FP CSRs)
+  reg [XLEN-1:0] csr_rd_bank1; // 12'h1xx (S-mode CSRs)
+  reg [XLEN-1:0] csr_rd_bank3; // 12'h3xx (M-mode CSRs)
+  reg [XLEN-1:0] csr_rd_bankc; // 12'hBxx / 12'hCxx / 12'hFxx (Counters & IDs)
+
   always @(*) begin
+    case (csr_raddr_i[7:0])
+      8'h01:   csr_rd_bank0 = {{(XLEN-5){1'b0}}, fcsr_q[4:0]};
+      8'h02:   csr_rd_bank0 = {{(XLEN-3){1'b0}}, fcsr_q[7:5]};
+      8'h03:   csr_rd_bank0 = {{(XLEN-8){1'b0}}, fcsr_q[7:0]};
+      default: csr_rd_bank0 = 64'd0;
+    endcase
+
+    case (csr_raddr_i[7:0])
+      8'h00:   csr_rd_bank1 = sstatus_wire;
+      8'h04:   csr_rd_bank1 = sie_wire;
+      8'h05:   csr_rd_bank1 = stvec_q;
+      8'h06:   csr_rd_bank1 = {32'd0, scounteren_q};
+      8'h0A:   csr_rd_bank1 = {{(XLEN-7){1'b0}}, senvcfg_q, 4'b0000};
+      8'h40:   csr_rd_bank1 = sscratch_q;
+      8'h41:   csr_rd_bank1 = sepc_q;
+      8'h42:   csr_rd_bank1 = scause_q;
+      8'h43:   csr_rd_bank1 = stval_q;
+      8'h44:   csr_rd_bank1 = sip_wire;
+      8'h80:   csr_rd_bank1 = satp_o;
+      default: csr_rd_bank1 = 64'd0;
+    endcase
+
+    case (csr_raddr_i[7:0])
+      8'h00:   csr_rd_bank3 = mstatus_view;
+      8'h01:   csr_rd_bank3 = 64'h80000000_00141129; // RV64IMAFDSU
+      8'h02:   csr_rd_bank3 = {{(XLEN-16){1'b0}}, medeleg_q};
+      8'h03:   csr_rd_bank3 = {{(XLEN-16){1'b0}}, mideleg_q};
+      8'h04:   csr_rd_bank3 = mie_wire;
+      8'h05:   csr_rd_bank3 = mtvec_q;
+      8'h06:   csr_rd_bank3 = {32'd0, mcounteren_q};
+      8'h0A:   csr_rd_bank3 = {{(XLEN-7){1'b0}}, menvcfg_q, 4'b0000};
+      8'h40:   csr_rd_bank3 = mscratch_q;
+      8'h41:   csr_rd_bank3 = mepc_q;
+      8'h42:   csr_rd_bank3 = mcause_q;
+      8'h43:   csr_rd_bank3 = mtval_q;
+      8'h44:   csr_rd_bank3 = mip_wire;
+      default: csr_rd_bank3 = 64'd0;
+    endcase
+
     case (csr_raddr_i)
-      12'h001: csr_rdata_o = {{(XLEN-5){1'b0}}, fcsr_q[4:0]};
-      12'h002: csr_rdata_o = {{(XLEN-3){1'b0}}, fcsr_q[7:5]};
-      12'h003: csr_rdata_o = {{(XLEN-8){1'b0}}, fcsr_q[7:0]};
-      12'h100: csr_rdata_o = sstatus_wire;
-      12'h104: csr_rdata_o = sie_wire;
-      12'h105: csr_rdata_o = stvec_q;
-      12'h106: csr_rdata_o = {32'd0, scounteren_q};
-      12'h10A: csr_rdata_o = {{(XLEN-7){1'b0}}, senvcfg_q, 4'b0000};
-      12'h140: csr_rdata_o = sscratch_q;
-      12'h141: csr_rdata_o = sepc_q;
-      12'h142: csr_rdata_o = scause_q;
-      12'h143: csr_rdata_o = stval_q;
-      12'h144: csr_rdata_o = sip_wire;
-      12'h180: csr_rdata_o = satp_o;
-      12'h300: csr_rdata_o = mstatus_view;
-      12'h301: csr_rdata_o = 64'h80000000_00141129; // RV64IMAFDSU
-      12'h302: csr_rdata_o = {{(XLEN-16){1'b0}}, medeleg_q};
-      12'h303: csr_rdata_o = {{(XLEN-16){1'b0}}, mideleg_q};
-      12'h304: csr_rdata_o = mie_wire;
-      12'h305: csr_rdata_o = mtvec_q;
-      12'h306: csr_rdata_o = {32'd0, mcounteren_q};
-      12'h30A: csr_rdata_o = {{(XLEN-7){1'b0}}, menvcfg_q, 4'b0000};
-      12'h320: csr_rdata_o = 64'd0; // mcountinhibit
-      12'h340: csr_rdata_o = mscratch_q;
-      12'h341: csr_rdata_o = mepc_q;
-      12'h342: csr_rdata_o = mcause_q;
-      12'h343: csr_rdata_o = mtval_q;
-      12'h344: csr_rdata_o = mip_wire;
-      12'hB00: csr_rdata_o = mcycle_q;
-      12'hB02: csr_rdata_o = minstret_q;
-      12'hC00: csr_rdata_o = mcycle_q;
-      12'hC01: csr_rdata_o = mtime_i;
-      12'hC02: csr_rdata_o = minstret_q;
-      12'hF11: csr_rdata_o = 64'd0; // mvendorid
-      12'hF12: csr_rdata_o = 64'd0; // marchid
-      12'hF13: csr_rdata_o = 64'd0; // mimpid
-      12'hF14: csr_rdata_o = {{(XLEN-2){1'b0}}, HART_ID[1:0]}; // mhartid
+      12'hB00,
+      12'hC00: csr_rd_bankc = mcycle_q;
+      12'hC01: csr_rd_bankc = mtime_i;
+      12'hB02,
+      12'hC02: csr_rd_bankc = minstret_q;
+      12'hF14: csr_rd_bankc = {{(XLEN-2){1'b0}}, HART_ID[1:0]}; // mhartid
+      default: csr_rd_bankc = 64'd0;
+    endcase
+
+    case (csr_raddr_i[11:8])
+      4'h0:    csr_rdata_o = csr_rd_bank0;
+      4'h1:    csr_rdata_o = csr_rd_bank1;
+      4'h3:    csr_rdata_o = csr_rd_bank3;
+      4'hB,
+      4'hC,
+      4'hF:    csr_rdata_o = csr_rd_bankc;
       default: csr_rdata_o = 64'd0;
     endcase
   end

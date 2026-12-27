@@ -72,6 +72,9 @@ module sukuna_thread_pipe #(
   output wire [7:0]                 l1d_req_byte_en_o,
   output wire [PADDR_WIDTH-1:2]     l1d_paddr_w_o,
   output wire [XLEN-1:0]            l1d_wdata_o,
+  output wire                       agu_kill_younger_o,
+  output wire                       l1d_cancel_req_o,
+  output wire                       l1d_cancel_rep_o,
   input  wire                       l1d_req_ready_i,
   input  wire                       l1d_resp_valid_i,
   input  wire [XLEN-1:0]            l1d_rdata_i,
@@ -128,6 +131,7 @@ module sukuna_thread_pipe #(
   wire stall_l1i, stall_if1, stall_if2, stall_id, stall_ex;
   wire flush_if1, flush_if2, flush_id, flush_ex;
   wire ex_stall;
+  wire id_load_use_stall;
   wire [1:0] fetch_step;
 
   // Trap and redirection wires
@@ -222,12 +226,18 @@ module sukuna_thread_pipe #(
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
 
-  // Forwarding Selects (ID -> EX) & MA1/MA2 Status (EX -> ID)
+  // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
   wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
   wire [1:0]      fwd_sel_l1_rs1, fwd_sel_l1_rs2;
   wire [1:0]      fwd_sel_fpr_rs1, fwd_sel_fpr_rs2, fwd_sel_fpr_rs3;
-  wire            ma_s1_valid, ma_s2_valid;
-  wire [4:0]      ma_s1_rd, ma_s2_rd;
+  wire            ma_s0_valid, ma_s0_is_fp, ma_s0_has_gpr_rd;
+  wire [4:0]      ma_s0_rd;
+  wire            ma_s1_valid, ma_s1_is_fp, ma_s1_has_gpr_rd;
+  wire [4:0]      ma_s1_rd;
+  wire            ma_s2a_valid, ma_s2a_is_fp, ma_s2a_has_gpr_rd;
+  wire [4:0]      ma_s2a_rd;
+  wire            ma_s2b_valid, ma_s2b_is_fp, ma_s2b_has_gpr_rd, ma_s2b_resp_ok;
+  wire [4:0]      ma_s2b_rd;
 
   // EX <-> CSR Unit
   wire            csr_req_valid;
@@ -253,7 +263,7 @@ module sukuna_thread_pipe #(
   assign dtlb_priv_o = ((priv_mode == 2'b11) && mstatus_mprv) ? mstatus_mpp : priv_mode;
 
   // EX -> WB
-  wire            ex_wb_l0_valid, ex_wb_l1_valid;
+  wire            ex_wb_l0_valid, ex_wb_l0_hold, ex_wb_l1_valid;
   wire [XLEN-1:0] ex_wb_l0_pc, ex_wb_l0_pc_plus4, ex_wb_l1_pc;
   wire [4:0]      ex_wb_l0_rd, ex_wb_l1_rd;
   wire [XLEN-1:0] ex_wb_l0_data, ex_wb_l1_data;
@@ -411,6 +421,7 @@ module sukuna_thread_pipe #(
     .stall_i              (stall_id),
     .flush_i              (flush_id),
     .consume_step_o       (fetch_step),
+    .id_load_use_stall_o  (id_load_use_stall),
     .if2_valid0_i         (if2_valid0),
     .if2_pc0_i            (if2_pc0),
     .if2_inst0_i          (if2_inst0),
@@ -431,20 +442,33 @@ module sukuna_thread_pipe #(
     .fpr_rdata_l0_rs1_i   (fpr_rdata_rs1),
     .fpr_rdata_l0_rs2_i   (fpr_rdata_rs2),
     .fpr_rdata_l0_rs3_i   (fpr_rdata_rs3),
-    .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
+    .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && !ex_wb_l0_hold && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
     .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd),
     .fwd_ex_fpr_data_i    (ex_wb_l1_writes_fpr ? ex_wb_l1_data : ex_wb_l0_data),
-    .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_writes_fpr),
+    .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_hold && !ex_wb_l0_writes_fpr),
     .fwd_wb_l0_rd_i       (ex_wb_l0_rd),
     .fwd_wb_l0_data_i     (ex_wb_l0_data),
     .fwd_wb_l1_val_i      (ex_wb_l1_valid && !ex_wb_l1_writes_fpr),
     .fwd_wb_l1_rd_i       (ex_wb_l1_rd),
     .fwd_wb_l1_data_i     (ex_wb_l1_data),
     .ex_wb_slot1_older_i  (ex_wb_slot1_older),
+    .ma_s0_valid_i        (ma_s0_valid),
+    .ma_s0_rd_i           (ma_s0_rd),
+    .ma_s0_is_fp_i        (ma_s0_is_fp),
+    .ma_s0_has_gpr_rd_i   (ma_s0_has_gpr_rd),
     .ma_s1_valid_i        (ma_s1_valid),
     .ma_s1_rd_i           (ma_s1_rd),
-    .ma_s2_valid_i        (ma_s2_valid),
-    .ma_s2_rd_i           (ma_s2_rd),
+    .ma_s1_is_fp_i        (ma_s1_is_fp),
+    .ma_s1_has_gpr_rd_i   (ma_s1_has_gpr_rd),
+    .ma_s2a_valid_i       (ma_s2a_valid),
+    .ma_s2a_rd_i          (ma_s2a_rd),
+    .ma_s2a_is_fp_i       (ma_s2a_is_fp),
+    .ma_s2a_has_gpr_rd_i  (ma_s2a_has_gpr_rd),
+    .ma_s2b_valid_i       (ma_s2b_valid),
+    .ma_s2b_rd_i          (ma_s2b_rd),
+    .ma_s2b_is_fp_i       (ma_s2b_is_fp),
+    .ma_s2b_has_gpr_rd_i  (ma_s2b_has_gpr_rd),
+    .ma_s2b_resp_ok_i     (ma_s2b_resp_ok),
     .ex_l0_valid_o        (ex_l0_valid),
     .ex_l0_pc_o           (ex_l0_pc),
     .ex_l0_inst_o         (ex_l0_inst),
@@ -511,6 +535,7 @@ module sukuna_thread_pipe #(
     .stall_i               (stall_ex),
     .flush_i               (flush_ex),
     .flush_pipe_i          (flush_id),
+    .trap_flush_i          (trap_flush),
     .l0_valid_i            (ex_l0_valid),
     .l0_pc_i               (ex_l0_pc),
     .l0_inst_i             (ex_l0_inst),
@@ -607,6 +632,9 @@ module sukuna_thread_pipe #(
     .l1d_req_byte_en_o     (l1d_req_byte_en_o),
     .l1d_paddr_w_o         (l1d_paddr_w_o),
     .l1d_wdata_o           (l1d_wdata_o),
+    .agu_kill_younger_o    (agu_kill_younger_o),
+    .l1d_cancel_req_o      (l1d_cancel_req_o),
+    .l1d_cancel_rep_o      (l1d_cancel_rep_o),
     .l1d_req_ready_i       (l1d_req_ready_i),
     .l1d_resp_valid_i      (l1d_resp_valid_i),
     .l1d_rdata_i           (l1d_rdata_i),
@@ -631,6 +659,7 @@ module sukuna_thread_pipe #(
     .cbo_req_ready_i       (cbo_req_ready_i),
     .cbo_resp_valid_i      (cbo_resp_valid_i),
     .ex_wb_l0_valid_o      (ex_wb_l0_valid),
+    .ex_wb_l0_hold_o       (ex_wb_l0_hold),
     .ex_wb_l0_pc_o         (ex_wb_l0_pc),
     .ex_wb_l0_pc_plus4_o   (ex_wb_l0_pc_plus4),
     .ex_wb_l0_rd_o         (ex_wb_l0_rd),
@@ -670,10 +699,23 @@ module sukuna_thread_pipe #(
     .fwd_sel_fpr_rs1_i     (fwd_sel_fpr_rs1),
     .fwd_sel_fpr_rs2_i     (fwd_sel_fpr_rs2),
     .fwd_sel_fpr_rs3_i     (fwd_sel_fpr_rs3),
+    .ma_s0_valid_o         (ma_s0_valid),
+    .ma_s0_rd_o            (ma_s0_rd),
+    .ma_s0_is_fp_o         (ma_s0_is_fp),
+    .ma_s0_has_gpr_rd_o    (ma_s0_has_gpr_rd),
     .ma_s1_valid_o         (ma_s1_valid),
     .ma_s1_rd_o            (ma_s1_rd),
-    .ma_s2_valid_o         (ma_s2_valid),
-    .ma_s2_rd_o            (ma_s2_rd)
+    .ma_s1_is_fp_o         (ma_s1_is_fp),
+    .ma_s1_has_gpr_rd_o    (ma_s1_has_gpr_rd),
+    .ma_s2a_valid_o        (ma_s2a_valid),
+    .ma_s2a_rd_o           (ma_s2a_rd),
+    .ma_s2a_is_fp_o        (ma_s2a_is_fp),
+    .ma_s2a_has_gpr_rd_o   (ma_s2a_has_gpr_rd),
+    .ma_s2b_valid_o        (ma_s2b_valid),
+    .ma_s2b_rd_o           (ma_s2b_rd),
+    .ma_s2b_is_fp_o        (ma_s2b_is_fp),
+    .ma_s2b_has_gpr_rd_o   (ma_s2b_has_gpr_rd),
+    .ma_s2b_resp_ok_o      (ma_s2b_resp_ok)
   );
 
   // --------------------------------------------------------------------------
@@ -685,6 +727,7 @@ module sukuna_thread_pipe #(
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
     .l0_valid_i         (ex_wb_l0_valid),
+    .l0_hold_i          (ex_wb_l0_hold),
     .l0_pc_i            (ex_wb_l0_pc),
     .l0_rd_i            (ex_wb_l0_rd),
     .l0_data_i          (ex_wb_l0_data),
@@ -757,6 +800,7 @@ module sukuna_thread_pipe #(
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
     .ex_stall_i         (ex_stall),
+    .id_load_use_stall_i(id_load_use_stall),
     .l1i_miss_i         (l1i_miss_i),
     .if2_stall_req_i    (if2_stall_req),
     .branch_mispredict_i(branch_mispredict),

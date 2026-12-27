@@ -10,6 +10,7 @@ module sukuna_hazard_unit (
 
   // Memory & EX Stalls
   input  wire ex_stall_i,
+  input  wire id_load_use_stall_i,
   input  wire l1i_miss_i,
   input  wire if2_stall_req_i,
 
@@ -33,7 +34,7 @@ module sukuna_hazard_unit (
 
   assign stall_l1i_o = 1'b0;
   assign stall_if1_o = l1i_miss_i || if2_stall_req_i;
-  assign stall_if2_o = ex_stall_i;
+  assign stall_if2_o = ex_stall_i || id_load_use_stall_i;
   assign stall_id_o  = ex_stall_i;
   assign stall_ex_o  = ex_stall_i;
 

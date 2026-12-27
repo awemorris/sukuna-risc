@@ -98,14 +98,19 @@ module sukuna_top #(
     .q    (sync_rst_n)
   );
 
-  // Replicable reset root FF; ASYNC_REG on am_sync prevents Vivado from
-  // duplicating u_rst_sync/s2 directly.
+  // 2-level replicable reset pipeline tree: ASYNC_REG on am_sync prevents Vivado
+  // from duplicating u_rst_sync/s2 directly; core_rst_l1_q distributes s2 to
+  // regional clusters of core_rst_pipe_q leaf replicas for 400 MHz closure.
+  (* max_fanout = 64 *) reg core_rst_l1_q;
   (* max_fanout = 64 *) reg core_rst_pipe_q;
   always @(posedge clk_i or negedge core_rst_raw_n) begin
-    if (!core_rst_raw_n)
+    if (!core_rst_raw_n) begin
+      core_rst_l1_q   <= 1'b0;
       core_rst_pipe_q <= 1'b0;
-    else
-      core_rst_pipe_q <= sync_rst_n;
+    end else begin
+      core_rst_l1_q   <= sync_rst_n;
+      core_rst_pipe_q <= core_rst_l1_q;
+    end
   end
 
   wire core_rst_n = core_rst_pipe_q;

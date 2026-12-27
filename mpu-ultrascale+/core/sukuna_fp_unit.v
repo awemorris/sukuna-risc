@@ -38,6 +38,8 @@ module sukuna_fp_unit #(
   input  wire [XLEN-1:0] fpr_src2_i,
   input  wire [XLEN-1:0] fpr_src3_i,
   input  wire [XLEN-1:0] gpr_src1_i,
+  input  wire            a_sp_boxed_i,
+  input  wire            b_sp_boxed_i,
 
   output wire            busy_o,
   output reg             valid_o,      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -249,14 +251,23 @@ module sukuna_fp_unit #(
 
   // ==========================================================================
   // 1. 1-Cycle Operations: FMV, FSGNJ, FCLASS
+  //    Pre-registered NaN-box flags from arbiter cut 4 LUT6 levels off 1-cycle path!
   // ==========================================================================
-  wire is_inf_s  = (&exp_a_s) && (box_a_sp[22:0] == 23'd0);
-  wire is_qnan_s = a_nan_sp && box_a_sp[22];
-  wire is_subn_s = (exp_a_s == 8'd0) && (box_a_sp[22:0] != 23'd0);
-  wire is_norm_s = (!(&exp_a_s)) && (exp_a_s != 8'd0);
-  wire [9:0] fclass_sp = {is_qnan_s, a_snan_sp, !box_a_sp[31] && is_inf_s, !box_a_sp[31] && is_norm_s,
-                          !box_a_sp[31] && is_subn_s, !box_a_sp[31] && a_sp_zero, box_a_sp[31] && a_sp_zero,
-                          box_a_sp[31] && is_subn_s, box_a_sp[31] && is_norm_s, box_a_sp[31] && is_inf_s};
+  wire a_sp_boxed_1c = a_sp_boxed_i;
+  wire b_sp_boxed_1c = b_sp_boxed_i;
+  wire [31:0] box_a_1c   = a_sp_boxed_1c ? fpr_src1_i[31:0] : 32'h7FC0_0000;
+  wire [31:0] box_b_1c   = b_sp_boxed_1c ? fpr_src2_i[31:0] : 32'h7FC0_0000;
+  wire [7:0]  exp_a_1c   = box_a_1c[30:23];
+  wire        a_zero_1c  = (box_a_1c[30:0] == 31'd0);
+  wire        a_nan_1c   = (&exp_a_1c) && (|box_a_1c[22:0]);
+  wire        a_snan_1c  = a_nan_1c && !box_a_1c[22];
+  wire        is_inf_s   = (&exp_a_1c) && (box_a_1c[22:0] == 23'd0);
+  wire        is_qnan_s  = a_nan_1c && box_a_1c[22];
+  wire        is_subn_s  = (exp_a_1c == 8'd0) && (box_a_1c[22:0] != 23'd0);
+  wire        is_norm_s  = (!(&exp_a_1c)) && (exp_a_1c != 8'd0);
+  wire [9:0] fclass_sp = {is_qnan_s, a_snan_1c, !box_a_1c[31] && is_inf_s, !box_a_1c[31] && is_norm_s,
+                          !box_a_1c[31] && is_subn_s, !box_a_1c[31] && a_zero_1c, box_a_1c[31] && a_zero_1c,
+                          box_a_1c[31] && is_subn_s, box_a_1c[31] && is_norm_s, box_a_1c[31] && is_inf_s};
 
   wire frac_d_zero = (op_a_dp[51:32] == 20'd0) && a_lo_zero;
   wire is_inf_d    = (&exp_a_d) && frac_d_zero;
@@ -275,7 +286,7 @@ module sukuna_fp_unit #(
         if (funct3_i == 3'b001) begin
           res_1cyc = is_sp ? {54'd0, fclass_sp} : {54'd0, fclass_dp};
         end else if (is_sp) begin
-          // FMV.X.W transfers raw lower 32 bits sign-extended (no NaN-boxing check per RV64F §11.7)
+          // FMV.X.W transfers raw lower 32 bits sign-extended (no NaN-boxing check per RV64F)
           res_1cyc = {{32{raw_a_sp[31]}}, raw_a_sp};
         end else begin
           res_1cyc = op_a_dp;
@@ -286,10 +297,10 @@ module sukuna_fp_unit #(
       end
       default: begin // 5'b00100: FSGNJ, FSGNJN, FSGNJX (uses NaN-boxed .S operands)
         case (funct3_i)
-          3'b000:  res_1cyc = is_sp ? {32'hFFFFFFFF, box_b_sp[31], box_a_sp[30:0]} : {op_b_dp[63], op_a_dp[62:0]};
-          3'b001:  res_1cyc = is_sp ? {32'hFFFFFFFF, ~box_b_sp[31], box_a_sp[30:0]} : {~op_b_dp[63], op_a_dp[62:0]};
-          3'b010:  res_1cyc = is_sp ? {32'hFFFFFFFF, box_a_sp[31] ^ box_b_sp[31], box_a_sp[30:0]} : {op_a_dp[63] ^ op_b_dp[63], op_a_dp[62:0]};
-          default: res_1cyc = is_sp ? {32'hFFFFFFFF, box_a_sp} : op_a_dp;
+          3'b000:  res_1cyc = is_sp ? {32'hFFFFFFFF, box_b_1c[31], box_a_1c[30:0]} : {op_b_dp[63], op_a_dp[62:0]};
+          3'b001:  res_1cyc = is_sp ? {32'hFFFFFFFF, ~box_b_1c[31], box_a_1c[30:0]} : {~op_b_dp[63], op_a_dp[62:0]};
+          3'b010:  res_1cyc = is_sp ? {32'hFFFFFFFF, box_a_1c[31] ^ box_b_1c[31], box_a_1c[30:0]} : {op_a_dp[63] ^ op_b_dp[63], op_a_dp[62:0]};
+          default: res_1cyc = is_sp ? {32'hFFFFFFFF, box_a_1c} : op_a_dp;
         endcase
       end
     endcase

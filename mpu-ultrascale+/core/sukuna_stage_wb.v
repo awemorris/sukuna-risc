@@ -15,6 +15,7 @@ module sukuna_stage_wb #(
 
   // Lane 0 Result from EX (older)
   input  wire             l0_valid_i,
+  input  wire             l0_hold_i,
   input  wire [XLEN-1:0]  l0_pc_i,
   input  wire [4:0]       l0_rd_i,
   input  wire [XLEN-1:0]  l0_data_i,
@@ -104,22 +105,18 @@ module sukuna_stage_wb #(
   wire lane1_has_trap = l1_exc_i;
   wire older_has_trap = older_is_l1 ? lane1_has_trap : lane0_has_trap;
 
-  // Separate !ma_busy_i from irq_cond0 so ma_busy_i combines late in l0_can_commit.
-  // Because irq_cond0 includes !l1_valid_i, l1_can_commit does not depend on ma_busy_i.
-  wire irq_cond0 = l0_valid_i && !l1_valid_i && !lane0_has_trap && !lane1_has_trap &&
-                   !l0_mret_i && !l0_sret_i && !l0_sfence_i && !l0_fence_i_i;
-  wire irq_ready = irq_cond0 && !ma_busy_i;
-  wire irq_taken = l0_force_irq_i || (interrupt_pending_i && irq_ready);
+  // Async IRQ acceptance is registered in EX (l0_force_irq_i) after draining MA & WB CSR writes.
+  // Eliminates ma_busy_i -> irq_ready -> irq_taken -> trap_flush -> flush_ex critical path.
+  wire irq_taken = l0_force_irq_i;
   wire [XLEN-1:0] inst_pc = l0_pc_i;
 
-  wire l0_commit_pre = l0_valid_i && !l0_exc_i && !l0_force_irq_i && (!older_is_l1 || !lane1_has_trap);
-  wire l0_irq_block  = interrupt_pending_i && irq_cond0;
-  wire l0_can_commit = l0_commit_pre && (!l0_irq_block || ma_busy_i);
+  wire l0_can_commit = l0_valid_i && !l0_hold_i && !l0_exc_i && !l0_force_irq_i && (!older_is_l1 || !lane1_has_trap);
   wire l1_can_commit = l1_valid_i && !l1_exc_i && !l0_force_irq_i && (older_is_l1 || !lane0_has_trap);
 
-  wire eq_l0_commit_ref = l0_valid_i && !l0_exc_i && !irq_taken && (!older_is_l1 || !lane1_has_trap);
+  wire eq_l0_commit_ref = l0_valid_i && !l0_hold_i && !l0_exc_i && !irq_taken && (!older_is_l1 || !lane1_has_trap);
   wire eq_l1_commit_ref = l1_valid_i && !l1_exc_i && !irq_taken && (older_is_l1  || !lane0_has_trap);
-  wire eq_wb_commit_ok  = (l0_can_commit == eq_l0_commit_ref) && (l1_can_commit == eq_l1_commit_ref);
+  wire eq_wb_commit_ok  = (l0_can_commit == eq_l0_commit_ref) && (l1_can_commit == eq_l1_commit_ref) && !(l0_hold_i && !ma_busy_i);
+  wire _unused_wb_irq   = &{1'b0, interrupt_pending_i, ma_busy_i, 1'b0};
 
   assign retired_cnt_o = {1'b0, l0_can_commit} + {1'b0, l1_can_commit};
 
@@ -137,8 +134,10 @@ module sukuna_stage_wb #(
   assign fp_fflags_wen_o = l0_can_commit && l0_fp_fflags_wen_i;
   assign fp_fflags_o     = l0_fp_fflags_i;
 
-  // Port 1: Lane 1 Commit (suppressed if instruction wrote to FPR)
-  assign rf_wen_p1_o   = l1_can_commit && !l1_writes_fpr_i && (l1_rd_i != 5'd0);
+  // Port 1: Lane 1 Commit (suppressed if instruction wrote to FPR, OR same-rd WAW when Lane 1 is older — Condition 5)
+  wire same_rd_l1_older = l0_can_commit && l1_can_commit && older_is_l1 &&
+                          !l0_writes_fpr_i && !l1_writes_fpr_i && (l0_rd_i == l1_rd_i);
+  assign rf_wen_p1_o   = l1_can_commit && !l1_writes_fpr_i && (l1_rd_i != 5'd0) && !same_rd_l1_older;
   assign rf_waddr_p1_o = l1_rd_i;
   assign rf_wdata_p1_o = l1_data_i;
 
@@ -154,9 +153,8 @@ module sukuna_stage_wb #(
   assign sfence_valid_o  = !l0_exc_i && !irq_taken && l0_sfence_i;
   assign fence_i_valid_o = !l0_exc_i && !irq_taken && l0_fence_i_i;
 
-  // Trap / Flush PC generation (decouple exc_code from irq_taken so medeleg_q 16:1 MUX runs in parallel!)
-  wire [5:0] exc_cause_only = older_has_trap ? (older_is_l1 ? l1_cause_i : l0_cause_i) :
-                                               (older_is_l1 ? l0_cause_i : l1_cause_i);
+  // Trap / Flush PC generation (l1_exc_i always implies older_is_l1=1 -> decouples br_misal_q from medeleg_q!)
+  wire [5:0] exc_cause_only = l1_exc_i ? l1_cause_i : l0_cause_i;
   assign trap_valid_o     = lane0_has_trap || lane1_has_trap || irq_taken;
   assign trap_is_irq_o    = irq_taken;
   assign trap_irq_deleg_o = l0_force_irq_i ? l0_force_irq_deleg_i : interrupt_deleg_i;
@@ -188,6 +186,16 @@ module sukuna_stage_wb #(
         $display("ERROR [stage_wb] commit mismatch: l0=%b/%b l1=%b/%b",
                  l0_can_commit, eq_l0_commit_ref, l1_can_commit, eq_l1_commit_ref);
         $fatal(1, "stage_wb commit equivalence monitor failed");
+      end
+      if (l0_hold_i && !ma_busy_i) begin
+        eq_wb_mismatches_q <= eq_wb_mismatches_q + 64'd1;
+        $display("ERROR [stage_wb] invariant violated: l0_hold_i=1 with ma_busy_i=0");
+        $fatal(1, "stage_wb l0_hold_i without ma_busy_i failed");
+      end
+      if (l1_exc_i && !older_is_l1) begin
+        eq_wb_mismatches_q <= eq_wb_mismatches_q + 64'd1;
+        $display("ERROR [stage_wb] invariant violated: l1_exc_i=1 with older_is_l1=0");
+        $fatal(1, "stage_wb l1_exc_i without older_is_l1 failed");
       end
     end
   end

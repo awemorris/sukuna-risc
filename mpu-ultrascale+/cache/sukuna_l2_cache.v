@@ -276,8 +276,15 @@ module sukuna_l2_cache #(
     end
   end
 
-  wire [WAY_BITS-1:0]        sel_way_act       = hit ? hit_way_idx_q : victim_ptr_q;
-  wire [CACHE_LINE_BITS-1:0] selected_line_mux = data_rdata[sel_way_act];
+  wire [WAY_BITS-1:0]        sel_way_act = hit ? hit_way_idx_q : victim_ptr_q;
+  wire [CACHE_LINE_BITS-1:0] selected_line_mux;
+  genvar sb;
+  generate
+    for (sb = 0; sb < 4; sb = sb + 1) begin : gen_sel_bank
+      (* keep = "true", max_fanout = 16 *) wire [WAY_BITS-1:0] sel_way_bank = sel_way_act;
+      assign selected_line_mux[sb*128 +: 128] = data_rdata[sel_way_bank][sb*128 +: 128];
+    end
+  endgenerate
   wire [PADDR_WIDTH-1:2]     vic_paddr_w       = {victim_tag_q, req_idx_q, 4'b0000};
   wire [PADDR_WIDTH-1:2]     ref_paddr_w       = {req_tag_q, req_idx_q, 4'b0000};
 
