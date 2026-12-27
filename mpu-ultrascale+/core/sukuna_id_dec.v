@@ -267,9 +267,11 @@ module sukuna_id_dec #(
   assign uses_gpr_rs2_o   = !is_fp_op && !is_fma && !is_fp_store;
 
   assign no_rs1_o = is_lui || is_auipc || is_jal || (is_fence && (funct3 != 3'b010)) || is_fma ||
+                    (is_fp_op && (fp5 != 5'b11010) && (fp5 != 5'b11110)) ||
                     (is_sys && (funct3 == 3'b000 || funct3[2]));
   assign no_rs2_o = is_lui || is_auipc || is_jal || is_jalr || is_load ||
                     is_op_imm || is_opi32 || is_sys || is_fence || is_fma ||
+                    is_fp_op || is_fp_store ||
                     (is_amo && funct7[6:2] == 5'b00010);
   assign eff_rs1_o = no_rs1_o ? 5'd0 : inst_i[19:15];
   assign eff_rs2_o = no_rs2_o ? 5'd0 : inst_i[24:20];
