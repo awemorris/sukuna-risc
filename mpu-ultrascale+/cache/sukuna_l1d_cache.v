@@ -643,6 +643,18 @@ module sukuna_l1d_cache #(
   wire [31:0] _unused_hid = HART_ID;
   wire _unused_l1d = &{1'b0, _unused_hid, snoop_paddr_w_i[5:2], mem_paddr_w_i[2], 1'b0};
 
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  always @(posedge clk_i) begin
+    if (rst_ni && accept_req && (mem_req_op_i == `AMO_SC) && (!is_sc_pipe_q || !sbuf_empty || !amo_lock_grant_q)) begin
+      $display("ERROR [l1d_cache hart %0d] accepted AMO_SC without lock/sbuf_empty (is_sc_pipe=%0b sbuf_empty=%0b grant=%0b)",
+               HART_ID, is_sc_pipe_q, sbuf_empty, amo_lock_grant_q);
+      $fatal(1, "l1d_cache accepted AMO_SC without amo_lock_grant_q");
+    end
+  end
+`endif
+`endif
+
 endmodule
 
 `default_nettype wire

@@ -259,6 +259,7 @@ module sukuna_agu_eu #(
   reg                     s2b_snoop_hit_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     sc_failed_q;       /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     sc_success_q;      /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg                     sc_wait_q;         /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
   // Zicbom active CBO transaction tracking
   reg                     cbo_active_q;
@@ -425,7 +426,7 @@ module sukuna_agu_eu #(
   assign l1d_wdata_o       = is_amo_or_sc_req   ? amo_wdata_q :
                              is_tlb_reissue_req ? s2b_wdata_q : s1_wdata_q;
 
-  wire l1d_non_s1_req  = (agu_state_q == S_AGU_SC)    ? sc_match :
+  wire l1d_non_s1_req  = (agu_state_q == S_AGU_SC)    ? (sc_match && !sc_wait_q) :
                          (agu_state_q == S_AGU_STORE) ? !amo_req_sent_q :
                          is_tlb_reissue_req;
   wire s1_l1d_can_fire = s1_can_exit_base && !s2_has_noncached && !(s2b_valid_q && s2b_is_serial_q) &&
@@ -889,6 +890,7 @@ module sukuna_agu_eu #(
       s2b_snoop_hit_q  <= 1'b0;
       sc_failed_q      <= 1'b0;
       sc_success_q     <= 1'b0;
+      sc_wait_q        <= 1'b0;
       cbo_active_q     <= 1'b0;
       cbo_check_q      <= 1'b0;
       cbo_req_sent_q   <= 1'b0;
@@ -979,7 +981,7 @@ module sukuna_agu_eu #(
           res_valid_q <= s2b_fin_now ? res_on_s2_fin : res_keep;
         end
         S_AGU_SC: begin
-          res_valid_q <= (sc_match && !l1d_req_ready_i) ? res_keep : 1'b0;
+          res_valid_q <= (sc_match && (sc_wait_q || !l1d_req_ready_i)) ? res_keep : 1'b0;
         end
         S_AGU_STORE: begin
           res_valid_q <= l1d_resp_valid_i ? 1'b0 : res_keep;
@@ -1249,6 +1251,7 @@ module sukuna_agu_eu #(
             agu_state_q <= S_AGU_ALU;
           end else if (s2b_sc_start) begin
             agu_state_q <= S_AGU_SC;
+            sc_wait_q   <= 1'b1;
           end else if (s2b_tlb_miss_go) begin
             agu_state_q <= S_AGU_TLB_REPLAY;
           end
@@ -1257,7 +1260,10 @@ module sukuna_agu_eu #(
         S_AGU_SC: begin
           if (!sc_match) begin
             sc_failed_q <= 1'b1;
+            sc_wait_q   <= 1'b0;
             agu_state_q <= S_AGU_IDLE;
+          end else if (sc_wait_q) begin
+            sc_wait_q <= 1'b0;
           end else if (l1d_req_ready_i) begin
             sc_success_q   <= 1'b1;
             amo_req_sent_q <= 1'b1;
