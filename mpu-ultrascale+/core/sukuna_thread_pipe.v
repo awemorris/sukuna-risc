@@ -52,6 +52,7 @@ module sukuna_thread_pipe #(
   input  wire [63:0]                l1i_inst_i,
   input  wire                       l1i_err_i,
   input  wire                       l1i_miss_i,
+  input  wire                       l1i_is_miss_i,
   output wire                       fence_i_flush_o,
 
   // L1-DTLB Interface
@@ -192,6 +193,7 @@ module sukuna_thread_pipe #(
   wire [31:0]     if2_inst0, if2_inst1;
   wire            if2_fault0;
   wire            if2_acc_fault0;
+  wire            if2_miss;
 
   // ID -> RegFiles
   wire [4:0]      rf_raddr_l0_rs1, rf_raddr_l0_rs2, fpr_raddr_l0_rs3;
@@ -359,12 +361,14 @@ module sukuna_thread_pipe #(
     .l1i_inst_i       (l1i_inst_i),
     .l1i_err_i        (l1i_err_i),
     .l1i_miss_i       (l1i_miss_i),
+    .l1i_is_miss_i    (l1i_is_miss_i),
     .if2_stall_req_o  (if2_stall_req),
     .if2_valid0_o     (if2_valid0),
     .if2_pc0_o        (if2_pc0),
     .if2_inst0_o      (if2_inst0),
     .if2_fault0_o     (if2_fault0),
     .if2_acc_fault0_o (if2_acc_fault0),
+    .if2_miss_o       (if2_miss),
     .if2_valid1_o     (if2_valid1),
     .if2_pc1_o        (if2_pc1),
     .if2_inst1_o      (if2_inst1)
@@ -427,6 +431,7 @@ module sukuna_thread_pipe #(
     .if2_inst0_i          (if2_inst0),
     .if2_fault0_i         (if2_fault0),
     .if2_acc_fault0_i     (if2_acc_fault0),
+    .if2_miss_i           (if2_miss),
     .if2_valid1_i         (if2_valid1),
     .if2_pc1_i            (if2_pc1),
     .if2_inst1_i          (if2_inst1),

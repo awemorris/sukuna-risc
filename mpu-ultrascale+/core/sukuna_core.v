@@ -86,6 +86,7 @@ module sukuna_core #(
   wire [NUM_HARTS*64-1:0]              l1i_inst;
   wire [NUM_HARTS-1:0]                 l1i_err;
   wire [NUM_HARTS-1:0]                 l1i_miss;
+  wire [NUM_HARTS-1:0]                 l1i_is_miss;
 
   // L1-DTLB lines (word-aligned)
   wire [NUM_HARTS-1:0]                 dtlb_lookup_valid;
@@ -325,6 +326,7 @@ module sukuna_core #(
         .l1i_inst_i            (l1i_inst[h*64 +: 64]),
         .l1i_err_i             (l1i_err[h]),
         .l1i_miss_i            (l1i_miss[h]),
+        .l1i_is_miss_i         (l1i_is_miss[h]),
         .fence_i_flush_o       (fence_i_flush[h]),
 
         .dtlb_lookup_valid_o   (dtlb_lookup_valid[h]),
@@ -453,6 +455,7 @@ module sukuna_core #(
     .fetch_inst_o         (l1i_inst),
     .fetch_err_o          (l1i_err),
     .fetch_miss_o         (l1i_miss),
+    .fetch_is_miss_o      (l1i_is_miss),
     .mem_req_valid_i      (l1d_req_valid),
     .mem_req_write_i      (l1d_req_write),
     .mem_req_op_i         (l1d_req_op),

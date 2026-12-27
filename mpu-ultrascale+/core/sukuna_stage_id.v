@@ -24,6 +24,7 @@ module sukuna_stage_id #(
   input  wire [31:0]      if2_inst0_i,
   input  wire             if2_fault0_i,
   input  wire             if2_acc_fault0_i,
+  input  wire             if2_miss_i,
 
   input  wire             if2_valid1_i,
   input  wire [XLEN-1:0]  if2_pc1_i,
@@ -398,12 +399,15 @@ module sukuna_stage_id #(
   wire waw_hazard = is_load1 && (if2_inst0_i[11:7] != 5'd0) &&
                     (if2_inst0_i[11:7] == if2_inst1_i[11:7]);
 
-  wire can_dual = if2_valid0_i && if2_valid1_i &&
+  wire eff_valid0 = if2_valid0_i && !if2_miss_i;
+  wire eff_valid1 = if2_valid1_i && !if2_miss_i;
+
+  wire can_dual = eff_valid0 && eff_valid1 &&
                   l0_dual_elig && l1_is_ma &&
                   !raw_hazard && !waw_hazard;
 
-  (* max_fanout = 16 *) wire will_hold_slot1 = if2_valid0_i && if2_valid1_i && !can_dual;
-  assign consume_step_o = (!if2_valid0_i && !if2_valid1_i) ? 2'd0 :
+  (* max_fanout = 16 *) wire will_hold_slot1 = eff_valid0 && eff_valid1 && !can_dual;
+  assign consume_step_o = (!eff_valid0 && !eff_valid1) ? 2'd0 :
                           will_hold_slot1 ? 2'd1 : 2'd2;
 
   // Effective GPR source register indices (zeroed when instruction doesn't use them)
@@ -597,7 +601,7 @@ module sukuna_stage_id #(
   wire lu_stall_s2b   = l0_rs1_hit_s2b || l0_rs2_hit_s2b ||
                         (uses_fpr1_0 && fpr1_hit_s2b) || (uses_fpr2_0 && fpr2_hit_s2b) || (uses_fpr3_0 && fpr3_hit_s2b) ||
                         (can_dual && (l1_rs1_hit_s2b || l1_rs2_hit_s2b));
-  assign id_load_use_stall_o = if2_valid0_i && (lu_stall_nos2b || (lu_stall_s2b && !ma_s2b_resp_ok_i));
+  assign id_load_use_stall_o = eff_valid0 && (lu_stall_nos2b || (lu_stall_s2b && !ma_s2b_resp_ok_i));
 
   wire _unused_id_ma = &{1'b0, ma_s0_valid_i, ma_s1_valid_i, ma_s2a_valid_i, ma_s2b_valid_i, ma_s2b_wait_gpr, ma_s2b_ok_gpr, 1'b0};
 
@@ -612,8 +616,8 @@ module sukuna_stage_id #(
 
   // EX unit enables & pre-decoded hazard flags (removes decode from EX stall critical path)
   (* max_fanout = 16 *) wire l0_src2_is_imm = is_op_imm0 || is_opi32_0 || is_lui0 || is_auipc0;
-  wire next_int_en_l0     = if2_valid0_i && !l0_has_id_exc && (l0_is_int || is_branch0 || is_jal0 || is_jalr0);
-  wire next_ma_en_l0      = if2_valid0_i && l0_is_ma;
+  wire next_int_en_l0     = eff_valid0 && !l0_has_id_exc && (l0_is_int || is_branch0 || is_jal0 || is_jalr0);
+  wire next_ma_en_l0      = eff_valid0 && l0_is_ma;
   wire next_ma_en_l1      = can_dual;
   wire l0_fp_writes_gpr_d = is_fp_op0 && ((funct7_0[6:2] == 5'b11100) || (funct7_0[6:2] == 5'b10100) || (funct7_0[6:2] == 5'b11000));
   wire next_l0_uses_rs2   = !is_fp_op0 && !is_fma0 && !is_fp_store0;
@@ -679,7 +683,7 @@ module sukuna_stage_id #(
       ex_fwd_sel_fpr_rs2_o <= FWD_NONE;
       ex_fwd_sel_fpr_rs3_o <= FWD_NONE;
     end else begin
-      ex_l0_valid_o  <= !flush_i && (stall_i ? ex_l0_valid_o  : (if2_valid0_i && !id_load_use_stall_o));
+      ex_l0_valid_o  <= !flush_i && (stall_i ? ex_l0_valid_o  : (eff_valid0 && !id_load_use_stall_o));
       ex_l1_valid_o  <= !flush_i && (stall_i ? ex_l1_valid_o  : (can_dual && !id_load_use_stall_o));
       ex_int_en_l0_o <= !flush_i && (stall_i ? ex_int_en_l0_o : (next_int_en_l0 && !id_load_use_stall_o));
       ex_ma_en_l0_o  <= !flush_i && (stall_i ? ex_ma_en_l0_o  : (next_ma_en_l0 && !id_load_use_stall_o));

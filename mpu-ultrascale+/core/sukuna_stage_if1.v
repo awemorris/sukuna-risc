@@ -55,19 +55,15 @@ module sukuna_stage_if1 #(
   reg            itlb_miss_q;
   reg [XLEN-1:0] miss_pc_q;
   reg            miss_odd_q;
+  reg [XLEN-1:0] prev_if1_pc_q;
+  reg            prev_if1_odd_q;
+  reg            miss_saved_q;
 
-  // Stage-A PC tracking (lockstep mirror of L1I Stage-2 tag/BRAM lookup)
-  reg            s1_valid_q;
-  reg [XLEN-1:0] s1_pc_q;
-  reg            s1_odd_q;
-  reg            s1_fault_q;
-  reg            s1_acc_fault_q;
-
-  // 400 MHz VIPT Zero-MUX fetch address: ITLB & L1I always read directly from pc_q FF!
-  // On ITLB miss, decouple itlb_hit_i from pc_q CE (fo=64) via 1-cycle rollback from miss_pc_q.
-  // Stage-A (s1_*) -> Stage-B (if1_*_o) aligns PC with L1I's 2-cycle registered hit output.
+  // VIPT Zero-MUX fetch address: ITLB & L1I always read directly from pc_q FF.
+  // Single IF1->IF2 register stage (if1_*_o) aligns PC with L1I Stage-2 lookup.
+  // L1I miss is deferred to FF (l1i_miss_i = miss_busy_q); rollback uses prev_if1_pc_q.
   wire [XLEN-1:0] pc_plus8   = pc_q + 64'd8;
-  wire            req_active = rst_ni && !flush_i && !if2_stall_req_i && !wfi_sleep_i && !itlb_miss_q;
+  wire            req_active = rst_ni && !flush_i && !if2_stall_req_i && !l1i_miss_i && !wfi_sleep_i && !itlb_miss_q;
 
   // ITLB translation request (direct from pc_q FF, 0 mux)
   assign itlb_req_valid_o = req_active;
@@ -79,43 +75,50 @@ module sukuna_stage_if1 #(
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      pc_q        <= {RESET_PC[XLEN-1:3], 3'b000};
-      pend_odd_q  <= RESET_PC[2];
-      itlb_miss_q <= 1'b0;
-      miss_pc_q   <= {RESET_PC[XLEN-1:3], 3'b000};
-      miss_odd_q  <= RESET_PC[2];
-      s1_valid_q  <= 1'b0;
-      s1_pc_q     <= {RESET_PC[XLEN-1:3], 3'b000};
-      s1_odd_q        <= RESET_PC[2];
-      s1_fault_q      <= 1'b0;
-      s1_acc_fault_q  <= 1'b0;
+      pc_q            <= {RESET_PC[XLEN-1:3], 3'b000};
+      pend_odd_q      <= RESET_PC[2];
+      itlb_miss_q     <= 1'b0;
+      miss_pc_q       <= {RESET_PC[XLEN-1:3], 3'b000};
+      miss_odd_q      <= RESET_PC[2];
+      prev_if1_pc_q   <= {RESET_PC[XLEN-1:3], 3'b000};
+      prev_if1_odd_q  <= RESET_PC[2];
+      miss_saved_q    <= 1'b0;
       if1_valid_o     <= 1'b0;
       if1_pc_o        <= {RESET_PC[XLEN-1:3], 3'b000};
       if1_odd_o       <= RESET_PC[2];
       if1_fault_o     <= 1'b0;
       if1_acc_fault_o <= 1'b0;
     end else begin
-      // Stage-B output registers (lockstep with L1I Stage-3 resp_valid_q / resp_inst_q)
-      if1_valid_o     <= !flush_i && s1_valid_q;
-      if1_pc_o        <= s1_pc_q;
-      if1_odd_o       <= s1_odd_q;
-      if1_fault_o     <= !flush_i && s1_fault_q;
-      if1_acc_fault_o <= !flush_i && s1_acc_fault_q;
-
-      // Stage-A request tracking (lockstep with L1I Stage-2 req_valid_q / miss_busy_q)
-      if (flush_i) begin
-        s1_valid_q     <= 1'b0;
-        s1_fault_q     <= 1'b0;
-        s1_acc_fault_q <= 1'b0;
-      end else if (!l1i_miss_i) begin
-        s1_valid_q     <= itlb_hit_i && req_active;
-        s1_pc_q        <= pc_q;
-        s1_odd_q       <= pend_odd_q;
-        s1_fault_q     <= itlb_hit_i && itlb_fault_i && req_active;
-        s1_acc_fault_q <= itlb_hit_i && itlb_acc_fault_i && req_active;
+      if (!l1i_miss_i) begin
+        prev_if1_pc_q  <= if1_pc_o;
+        prev_if1_odd_q <= if1_odd_o;
+        miss_saved_q   <= 1'b0;
       end
 
-      // Decouple 65-bit miss_pc_q CE from stall_i (removes L1I->miss_pc_q/CE critical path!)
+      // IF1 output registers (lockstep with L1I Stage-2 req_valid_q / miss_busy_q)
+      if (flush_i) begin
+        if1_valid_o     <= 1'b0;
+        if1_fault_o     <= 1'b0;
+        if1_acc_fault_o <= 1'b0;
+        miss_saved_q    <= l1i_miss_i;
+      end else if (l1i_miss_i) begin
+        if (!miss_saved_q) begin
+          miss_saved_q    <= 1'b1;
+          if1_valid_o     <= 1'b1;
+          if1_pc_o        <= prev_if1_pc_q;
+          if1_odd_o       <= prev_if1_odd_q;
+          if1_fault_o     <= 1'b0;
+          if1_acc_fault_o <= 1'b0;
+        end
+      end else begin
+        if1_valid_o     <= itlb_hit_i && req_active;
+        if1_pc_o        <= pc_q;
+        if1_odd_o       <= pend_odd_q;
+        if1_fault_o     <= itlb_hit_i && itlb_fault_i && req_active;
+        if1_acc_fault_o <= itlb_hit_i && itlb_acc_fault_i && req_active;
+      end
+
+      // Decouple 65-bit miss_pc_q CE from stall_i
       if (!itlb_miss_q) begin
         miss_pc_q  <= pc_q;
         miss_odd_q <= pend_odd_q;
@@ -126,6 +129,12 @@ module sukuna_stage_if1 #(
         pc_q        <= {redirect_pc_i[XLEN-1:3], 3'b000};
         pend_odd_q  <= redirect_pc_i[2];
         itlb_miss_q <= 1'b0;
+      end else if (l1i_miss_i) begin
+        if (!miss_saved_q) begin
+          pc_q        <= prev_if1_pc_q + 64'd8;
+          pend_odd_q  <= 1'b0;
+          itlb_miss_q <= 1'b0;
+        end
       end else if (itlb_miss_q) begin
         pc_q        <= miss_pc_q;
         pend_odd_q  <= miss_odd_q;

@@ -33,6 +33,7 @@ module sukuna_l1i_cache #(
   output wire [63:0]                fetch_inst_o,
   output wire                       fetch_err_o,
   output wire                       fetch_miss_o,
+  output wire                       fetch_is_miss_o,
 
   // Invalidation (FENCE.I)
   input  wire                       fence_i_flush_i,
@@ -176,12 +177,7 @@ module sukuna_l1i_cache #(
 
   wire any_hit = |way_hit;
 
-  // Stage 3 Registered Response Outputs (breaks L1I tag/way-mux -> IF2 route @ 400 MHz)
-  reg                     resp_valid_q;
-  reg  [63:0]             resp_inst_q;
-  reg                     resp_err_q;
-
-  // Single-LUT5 3:1 output mux for 2-way VIPT (refill vs way1 vs way0, registered at output)
+  // Single-LUT5 3:1 output mux for 2-way VIPT (refill vs way1 vs way0, straight to IF2)
   wire [63:0] resp_inst_comb;
   generate
     if (WAYS == 2) begin : gen_out_2w
@@ -202,12 +198,13 @@ module sukuna_l1i_cache #(
     end
   endgenerate
 
-  wire resp_valid_comb         = refill_done_q || (!miss_busy_q && any_hit);
-  assign fetch_resp_valid_o    = resp_valid_q;
-  assign fetch_inst_o          = resp_inst_q;
-  assign fetch_err_o           = resp_err_q;
-  assign fetch_miss_o          = (miss_busy_q && !refill_done_q) ||
-                                 (req_valid_q && !miss_busy_q && !any_hit);
+  wire is_miss_now             = req_valid_q && !miss_busy_q && !flush_i && !fence_i_flush_q && !any_hit;
+  wire resp_valid_comb         = !(flush_i || fence_i_flush_q) && (refill_done_q || (req_valid_q && !miss_busy_q));
+  assign fetch_resp_valid_o    = resp_valid_comb;
+  assign fetch_inst_o          = resp_inst_comb;
+  assign fetch_err_o           = !(flush_i || fence_i_flush_q) && refill_done_q && refill_err_q;
+  assign fetch_miss_o          = miss_busy_q;
+  assign fetch_is_miss_o       = is_miss_now;
   assign refill_req_valid_o    = refill_req_valid_q;
   assign refill_line_paddr_w_o = {miss_paddr_w_q[PADDR_WIDTH-1:6], 4'b0000};
 
@@ -216,8 +213,6 @@ module sukuna_l1i_cache #(
   // --------------------------------------------------------------------------
   wire [WAY_BITS-1:0] victim_ptr_next =
     (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);
-
-  wire is_miss_now = req_valid_q && !miss_busy_q && !flush_i && !any_hit;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -235,21 +230,11 @@ module sukuna_l1i_cache #(
       s2_paddr_w_q        <= {(PADDR_WIDTH-2){1'b0}};
       miss_paddr_w_q      <= {(PADDR_WIDTH-2){1'b0}};
       refill_inst64_q     <= 64'd0;
-      resp_valid_q        <= 1'b0;
-      resp_inst_q         <= 64'd0;
-      resp_err_q          <= 1'b0;
     end else begin
       fence_i_flush_q <= fence_i_flush_i;
       s2_paddr_w_q    <= fetch_paddr_w_i;
       refill_done_q   <= refill_fin;
       refill_err_q    <= 1'b0;
-
-      // Stage-3 registered response outputs (pure FF boundary to u_if2)
-      resp_valid_q    <= !(flush_i || fence_i_flush_q) && resp_valid_comb;
-      resp_err_q      <= !(flush_i || fence_i_flush_q) && refill_done_q && refill_err_q;
-      if (req_valid_q || refill_done_q) begin
-        resp_inst_q   <= resp_inst_comb;
-      end
 
       // Decouple 448-bit shift register CE from flush_i / fence_i_flush_q!
       if (ref_wr_busy_q) begin
@@ -319,7 +304,7 @@ module sukuna_l1i_cache #(
             // Discarded refill (flush arrived during wait); IF1 holds redirected pc_q and retries next cycle
             miss_busy_q <= 1'b0;
           end
-        end else if (flush_i) begin
+        end else if (flush_i || fence_i_flush_q) begin
           discard_refill_q <= 1'b1;
         end
       end

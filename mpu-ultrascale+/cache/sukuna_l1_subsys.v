@@ -27,6 +27,7 @@ module sukuna_l1_subsys #(
   output wire [NUM_HARTS*64-1:0]                fetch_inst_o,
   output wire [NUM_HARTS-1:0]                   fetch_err_o,
   output wire [NUM_HARTS-1:0]                   fetch_miss_o,
+  output wire [NUM_HARTS-1:0]                   fetch_is_miss_o,
 
   // AGU/MA Interfaces from 3 Harts (Word-aligned address & byte enable)
   input  wire [NUM_HARTS-1:0]                   mem_req_valid_i,
@@ -131,6 +132,7 @@ module sukuna_l1_subsys #(
         .fetch_inst_o         (fetch_inst_o[h*64 +: 64]),
         .fetch_err_o          (fetch_err_o[h]),
         .fetch_miss_o         (fetch_miss_o[h]),
+        .fetch_is_miss_o      (fetch_is_miss_o[h]),
         .refill_req_valid_o   (l1i_refill_req_valid[h]),
         .refill_line_paddr_w_o(l1i_refill_line_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .refill_req_ready_i   (l1i_refill_req_ready[h]),
