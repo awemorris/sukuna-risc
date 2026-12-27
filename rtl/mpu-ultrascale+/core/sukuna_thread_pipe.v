@@ -235,6 +235,7 @@ module sukuna_thread_pipe #(
   wire [XLEN-1:0] ex_l0_fpr_src1, ex_l0_fpr_src2, ex_l0_fpr_src3;
   wire            ex_l0_fp_uses_rm, ex_l1_fp_uses_rm;
   wire            ex_slot1_is_older;
+  wire [XLEN-1:0] ex_m_pc4;
   wire            ex_s1_older_s1_lo, ex_s1_older_s1_hi, ex_s1_older_s2_lo, ex_s1_older_s2_hi;
   wire            ex_int_en_l0, ex_int_en_l1, ex_ma_en_l0, ex_ma_en_l1;
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
@@ -242,6 +243,8 @@ module sukuna_thread_pipe #(
   wire [4:0]      ex_fpr_rs1, ex_fpr_rs2, ex_fpr_rs3;
   wire [4:0]      ex_l0_seq, ex_l1_seq;
   wire            ex_valid, ex_has_ma, ex_is_serial_ma, ex_is_csr, ex_sys_or_id_exc, ex_waits_ma, ex_br_or_jal_imm1, ex_is_jalr;
+  wire            ex_is_jump, ex_is_jump_lo, ex_is_jump_hi, ex_ext_wb_stat;
+  wire            ex_addsub_lo_stat, ex_addsub_hi_stat, ex_addw_hi_stat;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
   wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
@@ -272,6 +275,7 @@ module sukuna_thread_pipe #(
   wire            menvcfg_cbcfe;
   wire [1:0]      senvcfg_cbie;
   wire            senvcfg_cbcfe;
+  wire            cbo_inval_ill, cbo_cf_ill, fp_off, frm_bad;
 
   // Effective privilege modes for ITLB (always priv_mode) and DTLB (MPRV ? MPP : priv_mode in M-mode)
   assign itlb_priv_o = priv_mode;
@@ -281,6 +285,7 @@ module sukuna_thread_pipe #(
   wire            ex_wb_l0_valid, ex_wb_l0_hold, ex_wb_l1_valid;
   wire [XLEN-1:0] ex_wb_l0_pc, ex_wb_l0_pc_plus4, ex_wb_l1_pc;
   wire [4:0]      ex_wb_l0_rd, ex_wb_l1_rd;
+  wire [4:0]      ex_wb_l0_rd_id;
   wire            ex_wb_l0_hold_cap;
   wire [4:0]      ex_wb_l0_rd_hold, ex_wb_l0_rd_nonhold;
   wire [XLEN-1:0] ex_wb_l0_data, ex_wb_l1_data;
@@ -505,10 +510,10 @@ module sukuna_thread_pipe #(
     .fpr_rdata_s1_rs1_i   (fpr_rdata_s1_rs1),
     .fpr_rdata_s1_rs2_i   (fpr_rdata_s1_rs2),
     .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && !ex_wb_l0_hold && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
-    .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd),
+    .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd_id),
     .fwd_ex_fpr_data_i    (ex_wb_l1_writes_fpr ? ex_wb_l1_data : ex_wb_l0_data),
     .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_hold && !ex_wb_l0_writes_fpr),
-    .fwd_wb_l0_rd_i       (ex_wb_l0_rd),
+    .fwd_wb_l0_rd_i       (ex_wb_l0_rd_id),
     .fwd_wb_l0_data_i     (ex_wb_l0_data),
     .fwd_wb_l1_val_i      (ex_wb_l1_valid && !ex_wb_l1_writes_fpr),
     .fwd_wb_l1_rd_i       (ex_wb_l1_rd),
@@ -574,6 +579,7 @@ module sukuna_thread_pipe #(
     .ex_l1_is_word_o      (ex_l1_is_word),
     .ex_l1_fp_uses_rm_o   (ex_l1_fp_uses_rm),
     .ex_slot1_is_older_o  (ex_slot1_is_older),
+    .ex_m_pc4_o           (ex_m_pc4),
     .ex_s1_older_s1_lo_o  (ex_s1_older_s1_lo),
     .ex_s1_older_s1_hi_o  (ex_s1_older_s1_hi),
     .ex_s1_older_s2_lo_o  (ex_s1_older_s2_lo),
@@ -611,7 +617,14 @@ module sukuna_thread_pipe #(
     .ex_sys_or_id_exc_o   (ex_sys_or_id_exc),
     .ex_waits_ma_o        (ex_waits_ma),
     .ex_br_or_jal_imm1_o  (ex_br_or_jal_imm1),
-    .ex_is_jalr_o         (ex_is_jalr)
+    .ex_is_jalr_o         (ex_is_jalr),
+    .ex_is_jump_o         (ex_is_jump),
+    .ex_is_jump_lo_o      (ex_is_jump_lo),
+    .ex_is_jump_hi_o      (ex_is_jump_hi),
+    .ex_ext_wb_stat_o     (ex_ext_wb_stat),
+    .ex_addsub_lo_stat_o  (ex_addsub_lo_stat),
+    .ex_addsub_hi_stat_o  (ex_addsub_hi_stat),
+    .ex_addw_hi_stat_o    (ex_addw_hi_stat)
   );
 
   // --------------------------------------------------------------------------
@@ -680,6 +693,8 @@ module sukuna_thread_pipe #(
     .fpr_rs3_i             (ex_fpr_rs3),
     .id_wait_entry_i       (id_wait_entry),
     .slot1_is_older_i      (ex_slot1_is_older),
+    .ex_m_pc4_i            (ex_m_pc4),
+    .redirect_pc_i         (redirect_pc_q),
     .s1_older_s1_lo_i      (ex_s1_older_s1_lo),
     .s1_older_s1_hi_i      (ex_s1_older_s1_hi),
     .s1_older_s2_lo_i      (ex_s1_older_s2_lo),
@@ -704,6 +719,13 @@ module sukuna_thread_pipe #(
     .ex_waits_ma_i         (ex_waits_ma),
     .ex_br_or_jal_imm1_i   (ex_br_or_jal_imm1),
     .ex_is_jalr_i          (ex_is_jalr),
+    .ex_is_jump_i          (ex_is_jump),
+    .ex_is_jump_lo_i       (ex_is_jump_lo),
+    .ex_is_jump_hi_i       (ex_is_jump_hi),
+    .ex_ext_wb_stat_i      (ex_ext_wb_stat),
+    .ex_addsub_lo_stat_i   (ex_addsub_lo_stat),
+    .ex_addsub_hi_stat_i   (ex_addsub_hi_stat),
+    .ex_addw_hi_stat_i     (ex_addw_hi_stat),
     .fpr_src1_i            (ex_l0_fpr_src1),
     .fpr_src2_i            (ex_l0_fpr_src2),
     .fpr_src3_i            (ex_l0_fpr_src3),
@@ -739,6 +761,10 @@ module sukuna_thread_pipe #(
     .menvcfg_cbcfe_i       (menvcfg_cbcfe),
     .senvcfg_cbie_i        (senvcfg_cbie),
     .senvcfg_cbcfe_i       (senvcfg_cbcfe),
+    .cbo_inval_ill_i       (cbo_inval_ill),
+    .cbo_cf_ill_i          (cbo_cf_ill),
+    .fp_off_i              (fp_off),
+    .frm_bad_i             (frm_bad),
     .interrupt_pending_i   (interrupt_pending),
     .interrupt_cause_i     (interrupt_cause),
     .interrupt_deleg_i     (interrupt_deleg),
@@ -791,6 +817,7 @@ module sukuna_thread_pipe #(
     .ex_wb_l0_pc_o         (ex_wb_l0_pc),
     .ex_wb_l0_pc_plus4_o   (ex_wb_l0_pc_plus4),
     .ex_wb_l0_rd_o         (ex_wb_l0_rd),
+    .ex_wb_l0_rd_id_o      (ex_wb_l0_rd_id),
     .ex_wb_l0_hold_cap_o   (ex_wb_l0_hold_cap),
     .ex_wb_l0_rd_hold_o    (ex_wb_l0_rd_hold),
     .ex_wb_l0_rd_nonhold_o (ex_wb_l0_rd_nonhold),
@@ -1007,6 +1034,10 @@ module sukuna_thread_pipe #(
     .menvcfg_cbcfe_o    (menvcfg_cbcfe),
     .senvcfg_cbie_o     (senvcfg_cbie),
     .senvcfg_cbcfe_o    (senvcfg_cbcfe),
+    .cbo_inval_ill_o    (cbo_inval_ill),
+    .cbo_cf_ill_o       (cbo_cf_ill),
+    .fp_off_o           (fp_off),
+    .frm_bad_o          (frm_bad),
     .sfence_flush_o     (sfence_flush_o),
     .wfi_sleep_o        (wfi_sleep),
     .interrupt_pending_o(interrupt_pending),

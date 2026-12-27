@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run fp-check agu-lr-snoop retire-test retire-directed retire-rnd lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
+.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all
 
 all: run fp-check
 
@@ -61,6 +61,17 @@ $(WORK)/lr_fault_reservation.bin: sw/lr_fault_reservation.S sw/link.ld
 	$(GCC) -march=rv64g -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
 	  -Wl,-Tsw/link.ld -o $(WORK)/lr_fault_reservation.elf sw/lr_fault_reservation.S
 	$(OBJC) -O binary $(WORK)/lr_fault_reservation.elf $(WORK)/lr_fault_reservation.bin
+
+# L1 TLB refill against satp changes and SFENCE.VMA.
+$(WORK)/obj_l1_tlb_refill/Vtb_l1_tlb_refill: tb_l1_tlb_refill.v $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --binary --timing -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING --assert \
+	  -I$(MPU)/include -y $(MPU)/mmu -y $(MPU)/core $(LIBY) \
+	  --top-module tb_l1_tlb_refill --Mdir $(WORK)/obj_l1_tlb_refill \
+	  tb_l1_tlb_refill.v
+
+l1-tlb-refill: $(WORK)/obj_l1_tlb_refill/Vtb_l1_tlb_refill
+	$(WORK)/obj_l1_tlb_refill/Vtb_l1_tlb_refill
 
 run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_scrub/Vtb_l2_reset_scrub $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
 	@echo "=== [1/8] audit_suite (normal AXI4) ==="
@@ -136,8 +147,20 @@ $(WORK)/lockstep_mmu_$(BASE_SHA): tb_lockstep_mmu.cpp $(WORK)/obj_mmu_gold_$(BAS
 	  /usr/share/verilator/include/verilated.cpp /usr/share/verilator/include/verilated_threads.cpp \
 	  -lpthread -o $@
 
+# sukuna_mmu against reference page tables, with satp, privilege, SUM and MXR
+# changing under walks and SFENCE.VMA
+$(WORK)/mmu_oracle: tb_mmu_oracle.cpp $(WORK)/obj_mmu_dut/Vmmu_dut__ALL.a
+	g++ -O2 -std=c++17 -I/usr/share/verilator/include -I/usr/share/verilator/include/vltstd \
+	  -I$(WORK)/obj_mmu_dut tb_mmu_oracle.cpp $(WORK)/obj_mmu_dut/Vmmu_dut__ALL.a \
+	  /usr/share/verilator/include/verilated.cpp /usr/share/verilator/include/verilated_threads.cpp \
+	  -lpthread -o $@
+
+mmu-oracle: $(WORK)/mmu_oracle
+	$(WORK)/mmu_oracle
+
+# The directed phases map one page both as global and per ASID (+tlb_alias)
 lockstep-mmu: $(WORK)/lockstep_mmu_$(BASE_SHA)
-	$(WORK)/lockstep_mmu_$(BASE_SHA) +seed=1001 +cycles=250000
+	$(WORK)/lockstep_mmu_$(BASE_SHA) +seed=1001 +cycles=250000 +tlb_alias
 
 $(WORK)/obj_top_gold_$(BASE_SHA)/Vtop_gold__ALL.a: $(BASE_DIR)/.extracted
 	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \

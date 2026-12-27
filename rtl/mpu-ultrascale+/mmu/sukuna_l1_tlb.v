@@ -69,9 +69,14 @@ module sukuna_l1_tlb #(
   localparam CAM_ENTRY_WIDTH = 27 + (PADDR_WIDTH-12) + 16 + 7;
   wire [CAM_ENTRY_WIDTH-1:0] cam_entry_rdata [0:NUM_ENTRIES-1];
   wire [NUM_ENTRIES-1:0]     cam_entry_wen;
-  wire                       refill_resp_satp_ok = (refill_resp_satp_mode_i != 4'd0) &&
-                                                   (refill_resp_satp_mode_i == satp_mode_i) &&
-                                                   (refill_resp_asid_i      == satp_asid_i);
+  wire                       refill_resp_mode_ok = (refill_resp_satp_mode_i != 4'd0) &&
+                                                   (refill_resp_satp_mode_i == satp_mode_i);
+  // A translation is installed even if satp.ASID has changed since the walk:
+  // the entry keeps the walk's ASID and only its ASID match flag is clear. This
+  // keeps the 16-bit ASID compare out of the entry write enables. A fault is
+  // only held for the ASID that walked
+  wire                       refill_resp_asid_cur = (refill_resp_asid_i == satp_asid_i);
+  wire                       refill_resp_satp_ok = refill_resp_mode_ok && refill_resp_asid_cur;
   wire [CAM_ENTRY_WIDTH-1:0] cam_entry_wdata = {pending_vaddr_w_q[38:12], refill_paddr_w_i[PADDR_WIDTH-1:12],
                                                 refill_resp_asid_i, refill_perm_i};
 
@@ -98,8 +103,8 @@ module sukuna_l1_tlb #(
   genvar ge;
   generate
     for (ge = 0; ge < NUM_ENTRIES; ge = ge + 1) begin : gen_cam_entries
-      // Only install NON-FAULTING Sv39 translations matching the active request ID & grant-captured (MODE, ASID)
-      assign cam_entry_wen[ge] = refill_resp_valid_i && refill_busy_q && refill_id_ok && !refill_fault_i && refill_resp_satp_ok &&
+      // Only install NON-FAULTING Sv39 translations matching the active request ID & grant-captured MODE
+      assign cam_entry_wen[ge] = refill_resp_valid_i && refill_busy_q && refill_id_ok && !refill_fault_i && refill_resp_mode_ok &&
                                  (repl_ptr_q == ge[PTR_BITS-1:0]);
       am_reg_wide #(
         .W       (CAM_ENTRY_WIDTH),
@@ -264,10 +269,10 @@ module sukuna_l1_tlb #(
       refill_fault_mode_q     <= 4'd0;
       refill_fault_asid_q     <= 16'd0;
     end else begin
-      // Update pre-registered per-entry ASID/Global match (1 cycle after satp_asid_i changes; 1 immediately on install)
+      // Update pre-registered per-entry ASID/Global match (1 cycle after satp_asid_i changes)
       for (ei = 0; ei < NUM_ENTRIES; ei = ei + 1) begin
         if (cam_entry_wen[ei]) begin
-          entry_asid_match_q[ei] <= 1'b1;
+          entry_asid_match_q[ei] <= refill_perm_i[4] || refill_resp_asid_cur;
           entry_is_ddr_q[ei]     <= refill_is_ddr;
         end else begin
           entry_asid_match_q[ei] <= entry_perm_q[ei][4] || (entry_asid_q[ei] == satp_asid_i);
@@ -302,20 +307,21 @@ module sukuna_l1_tlb #(
           refill_fault_hold_q <= 1'b0;
         end
 
-        // Refill Response Arrival (must match current outstanding request ID & grant-captured satp MODE+ASID)
+        // Refill Response Arrival (must match current outstanding request ID & grant-captured satp MODE;
+        // a fault also the ASID)
         if (refill_resp_valid_i && refill_busy_q && refill_id_ok) begin
           refill_busy_q <= 1'b0;
-          if (refill_resp_satp_ok) begin
-            if (refill_fault_i) begin
+          if (refill_fault_i) begin
+            if (refill_resp_satp_ok) begin
               // NEVER cache faulting walk in CAM; hold transiently until consumed!
               refill_fault_hold_q     <= 1'b1;
               refill_acc_fault_hold_q <= refill_acc_fault_i;
               refill_fault_mode_q     <= refill_resp_satp_mode_i;
               refill_fault_asid_q     <= refill_resp_asid_i;
-            end else begin
-              entry_valid_q[repl_ptr_q] <= 1'b1;
-              repl_ptr_q                <= repl_ptr_q + 1'b1;
             end
+          end else if (refill_resp_mode_ok) begin
+            entry_valid_q[repl_ptr_q] <= 1'b1;
+            repl_ptr_q                <= repl_ptr_q + 1'b1;
           end
         end
       end
@@ -325,6 +331,26 @@ module sukuna_l1_tlb #(
   wire _unused_tlb = &{1'b0, mstatus_sum_i, mstatus_mxr_i, is_store_i, 1'b0};
 
 `ifndef SYNTHESIS
+  // Software that follows the SFENCE.VMA rules never leaves two entries that
+  // translate one page differently. A test that breaks the rules on purpose
+  // turns this off with +tlb_alias
+  integer ma, mb;
+  always @(posedge clk_i) begin
+    if (rst_ni && lookup_valid_nostall_i && !is_bare && !$test$plusargs("tlb_alias")) begin
+      for (ma = 0; ma < NUM_ENTRIES; ma = ma + 1) begin
+        for (mb = ma + 1; mb < NUM_ENTRIES; mb = mb + 1) begin
+          if (match_vec[ma] && match_vec[mb] &&
+              ((entry_ppn_q[ma] !== entry_ppn_q[mb]) || (entry_perm_q[ma] !== entry_perm_q[mb]))) begin
+            $display("ERROR [l1_tlb IS_ITLB=%0d] entries %0d and %0d match vaddr %h: ppn %h/%h perm %b/%b",
+                     IS_ITLB, ma, mb, vaddr_full, entry_ppn_q[ma], entry_ppn_q[mb],
+                     entry_perm_q[ma], entry_perm_q[mb]);
+            $fatal(1, "l1_tlb: entries of one page disagree");
+          end
+        end
+      end
+    end
+  end
+
 `ifndef DISABLE_EQ_MON
   wire eq_cached_ok_ref = is_bare ? bare_is_ddr
                                   : (canonical_ok && !fault_hold_match && cam_is_ddr && !(|match_fault_vec));

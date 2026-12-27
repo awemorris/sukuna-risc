@@ -147,6 +147,7 @@ module sukuna_stage_id #(
 
   // Control Enable Bits & Slot Order to EX
   (* max_fanout = 16 *) output reg ex_slot1_is_older_o,
+  output reg  [XLEN-1:0]  ex_m_pc4_o,      // PC + 4 of the main-pipe (older) instruction
   (* keep = "true", max_fanout = 8 *) output reg ex_s1_older_s1_lo_o,
   (* keep = "true", max_fanout = 8 *) output reg ex_s1_older_s1_hi_o,
   (* keep = "true", max_fanout = 8 *) output reg ex_s1_older_s2_lo_o,
@@ -188,7 +189,14 @@ module sukuna_stage_id #(
   output reg              ex_sys_or_id_exc_o,
   output reg              ex_waits_ma_o,
   output reg              ex_br_or_jal_imm1_o,
-  output reg              ex_is_jalr_o
+  output reg              ex_is_jalr_o,
+  (* dont_touch = "true" *) output reg ex_is_jump_o,
+  (* dont_touch = "true" *) output reg ex_is_jump_lo_o,
+  (* dont_touch = "true" *) output reg ex_is_jump_hi_o,
+  output reg              ex_ext_wb_stat_o,
+  output reg              ex_addsub_lo_stat_o,
+  output reg              ex_addsub_hi_stat_o,
+  output reg              ex_addw_hi_stat_o
 );
 
   // GPR Read Addresses (straight from IF2 FFs)
@@ -305,9 +313,20 @@ module sukuna_stage_id #(
   wire [4:0] raw_rs1_1 = if2_inst1_i[19:15];
   wire [4:0] raw_rs2_1 = if2_inst1_i[24:20];
 
+  // The destinations are compared with the raw register numbers, and whether
+  // the instruction reads the register comes from the flags decoded when the
+  // L1I line was filled. A destination that matters is never x0. Only an
+  // instruction with a fetch fault, which never uses its operands, can select
+  // differently from a compare with the decoded numbers
+  wire lu_l0_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_0);
+  wire lu_l0_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_0);
+  wire lu_l1_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_1);
+  wire lu_l1_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_1);
+  wire al_gpr_rd_nz      = ma_al_has_gpr_rd_i && (ma_al_rd_i != 5'd0);
+
   // Slot 0 RS1
-  wire l0_rs1_hit_int   = ex_int_is_gpr && (ex_m_rd == d0_eff_rs1);
-  wire l0_rs1_hit_al    = (d0_eff_rs1 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d0_eff_rs1);
+  wire l0_rs1_hit_int   = lu_l0_rs1_hit_int && if2_s0_ugpr1_i;
+  wire l0_rs1_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs1_0) && if2_s0_ugpr1_i;
   (* max_fanout = 16 *) wire l0_rs1_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs1_0);
   (* max_fanout = 16 *) wire l0_rs1_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs1_0);
   wire [6:0] wait_entry;
@@ -320,8 +339,8 @@ module sukuna_stage_id #(
                                       rf_rdata_l0_rs1_i;
 
   // Slot 0 RS2
-  wire l0_rs2_hit_int   = ex_int_is_gpr && (ex_m_rd == d0_eff_rs2);
-  wire l0_rs2_hit_al    = (d0_eff_rs2 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d0_eff_rs2);
+  wire l0_rs2_hit_int   = lu_l0_rs2_hit_int && if2_s0_ugpr2_i;
+  wire l0_rs2_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs2_0) && if2_s0_ugpr2_i;
   (* max_fanout = 16 *) wire l0_rs2_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs2_0);
   (* max_fanout = 16 *) wire l0_rs2_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs2_0);
   wire [1:0] sel_l0_rs2_comb = l0_rs2_hit_int ? FWD_INT_WB : (wait_entry[1] || l0_rs2_hit_al) ? FWD_MA_WB : FWD_NONE;
@@ -333,8 +352,8 @@ module sukuna_stage_id #(
                                       rf_rdata_l0_rs2_i;
 
   // Slot 1 RS1
-  wire l1_rs1_hit_int   = ex_int_is_gpr && (ex_m_rd == d1_eff_rs1);
-  wire l1_rs1_hit_al    = (d1_eff_rs1 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d1_eff_rs1);
+  wire l1_rs1_hit_int   = lu_l1_rs1_hit_int && if2_s1_ugpr1_i;
+  wire l1_rs1_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs1_1) && if2_s1_ugpr1_i;
   (* max_fanout = 16 *) wire l1_rs1_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs1_1);
   (* max_fanout = 16 *) wire l1_rs1_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs1_1);
   wire [1:0] sel_l1_rs1_comb = l1_rs1_hit_int ? FWD_INT_WB : (wait_entry[2] || l1_rs1_hit_al) ? FWD_MA_WB : FWD_NONE;
@@ -346,8 +365,8 @@ module sukuna_stage_id #(
                                       rf_rdata_l1_rs1_i;
 
   // Slot 1 RS2
-  wire l1_rs2_hit_int   = ex_int_is_gpr && (ex_m_rd == d1_eff_rs2);
-  wire l1_rs2_hit_al    = (d1_eff_rs2 != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == d1_eff_rs2);
+  wire l1_rs2_hit_int   = lu_l1_rs2_hit_int && if2_s1_ugpr2_i;
+  wire l1_rs2_hit_al    = al_gpr_rd_nz && (ma_al_rd_i == raw_rs2_1) && if2_s1_ugpr2_i;
   (* max_fanout = 16 *) wire l1_rs2_wb_l0 = fwd_wb_l0_val_i && (fwd_wb_l0_rd_i != 5'd0) && (fwd_wb_l0_rd_i == raw_rs2_1);
   (* max_fanout = 16 *) wire l1_rs2_wb_l1 = fwd_wb_l1_val_i && (fwd_wb_l1_rd_i != 5'd0) && (fwd_wb_l1_rd_i == raw_rs2_1);
   wire [1:0] sel_l1_rs2_comb = l1_rs2_hit_int ? FWD_INT_WB : (wait_entry[3] || l1_rs2_hit_al) ? FWD_MA_WB : FWD_NONE;
@@ -451,11 +470,6 @@ module sukuna_stage_id #(
                       (ma_s1_is_fp_i  && (ma_s1_rd_i == raw_rs3_1)) ||
                       (ma_s2_is_fp_i  && (ma_s2_rd_i == raw_rs3_1)));
 
-  wire lu_l0_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_0);
-  wire lu_l0_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_0);
-  wire lu_l1_rs1_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs1_1);
-  wire lu_l1_rs2_hit_int = ex_int_is_gpr && (ex_m_rd == raw_rs2_1);
-
   assign wait_entry[0] = lu_s0_r1_en && lu_s0_r1_raw && !lu_l0_rs1_hit_int;
   assign wait_entry[1] = lu_s0_r2_en && lu_s0_r2_raw && !lu_l0_rs2_hit_int;
   assign wait_entry[2] = lu_s1_r1_en && lu_s1_r1_raw && !lu_l1_rs1_hit_int;
@@ -497,6 +511,8 @@ module sukuna_stage_id #(
   wire       d1_br_or_jal_imm1 = !d1_has_exc && ((d1_br_type != `BR_NONE) || (d1_jump_type == `JUMP_JAL)) && d1_imm[1];
   wire       d0_is_jalr        = !d0_has_exc && (d0_jump_type == `JUMP_JALR);
   wire       d1_is_jalr        = !d1_has_exc && (d1_jump_type == `JUMP_JALR);
+  wire       d0_is_jump        = (d0_jump_type != `JUMP_NONE);
+  wire       d1_is_jump        = (d1_jump_type != `JUMP_NONE);
   wire       d0_ma_only   = issue_s0 && d0_is_ma && !issue_s1 && !d0_is_sys && !d0_is_fp;
   wire       d1_ma_only   = issue_s1 && d1_is_ma && !issue_s0 && !d1_is_sys && !d1_is_fp;
   wire       d0_ovl_stat  = issue_s0 && d0_int_en && !d0_is_fp && !d0_is_sys && !d0_has_exc && !d0_slow_int;
@@ -510,6 +526,19 @@ module sukuna_stage_id #(
   wire next_ex_waits_ma        = next_ex_valid && (if2_slot1_is_older_i ? (!d1_ma_only && !d1_ovl_stat) : (!d0_ma_only && !d0_ovl_stat));
   wire next_ex_br_or_jal_imm1  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jal_imm1 : d0_br_or_jal_imm1);
   wire next_ex_is_jalr         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jalr : d0_is_jalr);
+  wire next_ex_is_jump         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jump : d0_is_jump);
+  wire next_ex_ext_wb          = next_ex_is_csr || next_ex_is_jump;
+
+  // Main-pipe ALU result-mux select bits decoded before the EX boundary
+  wire [4:0] next_m_alu_op     = if2_slot1_is_older_i ? d1_alu_op  : d0_alu_op;
+  wire       next_m_is_word    = if2_slot1_is_older_i ? d1_is_word : d0_is_word;
+  wire       next_m_is_addsub  = !((next_m_alu_op == `ALU_XOR) || (next_m_alu_op == `ALU_OR) ||
+                                   (next_m_alu_op == `ALU_AND) || (next_m_alu_op == `ALU_SLT) ||
+                                   (next_m_alu_op == `ALU_SLTU));
+  wire       next_m_addsub_hi  = next_m_is_addsub && !next_m_is_word;
+  wire       next_m_addw_hi    = next_m_is_addsub &&  next_m_is_word;
+  reg        ex_m_is_addsub_q;
+  reg        ex_m_is_word_q;
 
   reg [4:0] issue_seq_q;
   wire [4:0] seq_p1 = issue_seq_q + 5'd1;
@@ -569,6 +598,7 @@ module sukuna_stage_id #(
       ex_l1_fp_uses_rm_o   <= 1'b0;
 
       ex_slot1_is_older_o  <= 1'b0;
+      ex_m_pc4_o           <= 64'd4;
       ex_s1_older_s1_lo_o  <= 1'b0;
       ex_s1_older_s1_hi_o  <= 1'b0;
       ex_s1_older_s2_lo_o  <= 1'b0;
@@ -613,6 +643,15 @@ module sukuna_stage_id #(
       ex_waits_ma_o        <= 1'b0;
       ex_br_or_jal_imm1_o  <= 1'b0;
       ex_is_jalr_o         <= 1'b0;
+      ex_is_jump_o         <= 1'b0;
+      ex_is_jump_lo_o      <= 1'b0;
+      ex_is_jump_hi_o      <= 1'b0;
+      ex_ext_wb_stat_o     <= 1'b0;
+      ex_m_is_addsub_q     <= 1'b1;
+      ex_m_is_word_q       <= 1'b0;
+      ex_addsub_lo_stat_o  <= 1'b1;
+      ex_addsub_hi_stat_o  <= 1'b1;
+      ex_addw_hi_stat_o    <= 1'b0;
     end else begin
       ex_l0_lu_gpr_q      <= !flush_i && (stall_i ? ex_l0_lu_gpr_q      : next_l0_lu_gpr);
       ex_l1_lu_gpr_q      <= !flush_i && (stall_i ? ex_l1_lu_gpr_q      : next_l1_lu_gpr);
@@ -626,6 +665,16 @@ module sukuna_stage_id #(
       ex_waits_ma_o       <= !flush_i && (stall_i ? ex_waits_ma_o       : next_ex_waits_ma);
       ex_br_or_jal_imm1_o <= !flush_i && (stall_i ? ex_br_or_jal_imm1_o : next_ex_br_or_jal_imm1);
       ex_is_jalr_o        <= !flush_i && (stall_i ? ex_is_jalr_o        : next_ex_is_jalr);
+      ex_is_jump_o        <= !flush_i && (stall_i ? ex_is_jump_o        : next_ex_is_jump);
+      ex_is_jump_lo_o     <= !flush_i && (stall_i ? ex_is_jump_lo_o     : next_ex_is_jump);
+      ex_is_jump_hi_o     <= !flush_i && (stall_i ? ex_is_jump_hi_o     : next_ex_is_jump);
+      ex_ext_wb_stat_o    <= !flush_i && (stall_i ? ex_ext_wb_stat_o    : next_ex_ext_wb);
+      ex_addsub_lo_stat_o <= stall_i ? (flush_i ? ex_m_is_addsub_q                      : ex_addsub_lo_stat_o)
+                                     : ((flush_i || !next_ex_ext_wb) && next_m_is_addsub);
+      ex_addsub_hi_stat_o <= stall_i ? (flush_i ? (ex_m_is_addsub_q && !ex_m_is_word_q) : ex_addsub_hi_stat_o)
+                                     : ((flush_i || !next_ex_ext_wb) && next_m_addsub_hi);
+      ex_addw_hi_stat_o   <= stall_i ? (flush_i ? (ex_m_is_addsub_q &&  ex_m_is_word_q) : ex_addw_hi_stat_o)
+                                     : ((flush_i || !next_ex_ext_wb) && next_m_addw_hi);
       if (fire_s0 && fire_s1) begin
         issue_seq_q <= seq_p2;
       end else if (fire_s0 || fire_s1) begin
@@ -640,6 +689,9 @@ module sukuna_stage_id #(
 
       if (stall_n_i) begin
         ex_slot1_is_older_o  <= if2_slot1_is_older_i;
+        ex_m_is_addsub_q     <= next_m_is_addsub;
+        ex_m_is_word_q       <= next_m_is_word;
+        ex_m_pc4_o           <= (if2_slot1_is_older_i ? if2_pc1_i : if2_pc0_i) + 64'd4;
         ex_s1_older_s1_lo_o  <= if2_slot1_is_older_i;
         ex_s1_older_s1_hi_o  <= if2_slot1_is_older_i;
         ex_s1_older_s2_lo_o  <= if2_slot1_is_older_i;
@@ -789,6 +841,30 @@ module sukuna_stage_id #(
                           sel_l1_rs1_comb  == FWD_MA_WB, sel_l0_rs2_comb  == FWD_MA_WB,
                           sel_l0_rs1_comb  == FWD_MA_WB};
 
+  // The EX bypass matches against compares of the decoded source numbers. A
+  // slot whose instruction has a fetch fault never uses its operands and has
+  // no source flags, so it must select no bypass
+  wire [3:0] src_int = {l1_rs2_hit_int, l1_rs1_hit_int, l0_rs2_hit_int, l0_rs1_hit_int};
+  wire [3:0] src_al  = {l1_rs2_hit_al,  l1_rs1_hit_al,  l0_rs2_hit_al,  l0_rs1_hit_al};
+  wire [4:0] chk_rs [0:3];
+  assign chk_rs[0] = d0_eff_rs1;
+  assign chk_rs[1] = d0_eff_rs2;
+  assign chk_rs[2] = d1_eff_rs1;
+  assign chk_rs[3] = d1_eff_rs2;
+  wire [3:0] chk_int, chk_al;
+  genvar cs;
+  generate
+    for (cs = 0; cs < 4; cs = cs + 1) begin : gen_chk_src
+      assign chk_int[cs] = ex_int_is_gpr && (ex_m_rd == chk_rs[cs]);
+      assign chk_al[cs]  = (chk_rs[cs] != 5'd0) && ma_al_has_gpr_rd_i && (ma_al_rd_i == chk_rs[cs]);
+    end
+  endgenerate
+  wire [3:0] chk_flt  = {{2{(if2_fault1_i || if2_acc_fault1_i) && eff_s1_valid}},
+                        {2{(if2_fault0_i || if2_acc_fault0_i) && eff_s0_valid}}};
+  wire [3:0] chk_skip = {{2{!eff_s1_valid}}, {2{!eff_s0_valid}}} | chk_flt;
+  wire [3:0] src_sel  = {sel_l1_rs2_comb != FWD_NONE, sel_l1_rs1_comb != FWD_NONE,
+                         sel_l0_rs2_comb != FWD_NONE, sel_l0_rs1_comb != FWD_NONE};
+
   reg [63:0] eq_lu_checks_q;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -801,6 +877,15 @@ module sukuna_stage_id #(
       if ((ex_l0_lu_gpr_q && ex_l0_lu_fpr_q) || (ex_l1_lu_gpr_q && ex_l1_lu_fpr_q) ||
           (ma_s1_has_gpr_rd_i && ma_s1_is_fp_i) || (ma_s2_has_gpr_rd_i && ma_s2_is_fp_i)) begin
         $fatal(1, "stage_id: producer gpr and fpr load both asserted");
+      end
+      if ((((src_int ^ chk_int) | (src_al ^ chk_al)) & ~chk_skip) != 4'd0) begin
+        $display("ERROR [stage_id]: bypass match int=%b exp=%b al=%b exp=%b valid=%b%b miss=%b%b",
+                 src_int, chk_int, src_al, chk_al, if2_valid1_i, if2_valid0_i, if2_s1_miss_i, if2_s0_miss_i);
+        $fatal(1, "stage_id bypass match equivalence failed");
+      end
+      if ((src_sel & chk_flt) != 4'd0) begin
+        $display("ERROR [stage_id]: bypass selected for a fetch fault slot sel=%b flt=%b", src_sel, chk_flt);
+        $fatal(1, "stage_id bypass selected for a faulted instruction");
       end
       if (!flush_i && !stall_i) begin
         eq_lu_checks_q <= eq_lu_checks_q + 64'd1;

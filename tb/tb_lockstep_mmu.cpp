@@ -114,6 +114,9 @@ int main(int argc, char **argv) {
   uint64_t cnt_asid_hi_only      = 0; // fault_hold with ASID differing only in upper 8 bits
   uint64_t cnt_other_asid_flt    = 0; // faulting entry from another ASID at same VPN
   uint64_t cnt_lkp_checks        = 0;
+  uint64_t cnt_rnd_ptw_resp       = 0; // random phase: PTE reads answered
+  uint64_t cnt_rnd_satp_and_refill = 0; // random phase only
+  uint64_t cnt_rnd_sfence_in_refill = 0; // random phase only
 
   // Simple PTW responder with configurable behavior
   bool ptw_pend = false;
@@ -355,8 +358,12 @@ int main(int argc, char **argv) {
 
   uint64_t cur_s0 = (8ull << 60) | (1ull << 44) | 0x80010ull;
   uint64_t cur_s1 = (8ull << 60) | (2ull << 44) | 0x80010ull;
-  ptw_pend = false;
+  // The read port answers as sukuna_l2_arbiter does: ready is high for one
+  // cycle, one cycle after valid was seen. A walk left over from the directed
+  // phases keeps its pending response
+  bool ptw_gnt = false;
   ptw_delay = 0;
+  const uint64_t rnd_start = cyc;
 
   while (cyc < total_cycles) {
     uint64_t r0 = xrand();
@@ -408,7 +415,7 @@ int main(int argc, char **argv) {
     }
 
     // PTW memory responder
-    uint8_t ptw_rdy = ((r2 & 3u) != 0) ? 1 : 0;
+    uint8_t ptw_rdy = ptw_gnt ? 1 : 0;
     uint8_t ptw_rv = 0;
     uint64_t ptw_rd = 0;
     uint8_t ptw_err = 0;
@@ -435,14 +442,17 @@ int main(int argc, char **argv) {
         }
       }
     }
-    if (g->ptw_mem_req_valid_o && ptw_rdy && !ptw_pend) {
+    bool gnt_next = !ptw_gnt && !ptw_pend && g->ptw_mem_req_valid_o && ((r2 & 3u) != 0);
+    if (ptw_gnt) {
       ptw_pend = true;
       ptw_delay = (int)((r2 >> 16) & 3u);
     }
+    ptw_gnt = gnt_next;
 
     // Scenario tracking
-    if (ptw_rv && cur_s0 != prev_s0) cnt_satp_and_refill++;
-    if (sfence && (ptw_pend || g->ptw_mem_req_valid_o)) cnt_sfence_in_refill++;
+    if (ptw_rv) cnt_rnd_ptw_resp++;
+    if (ptw_rv && cur_s0 != prev_s0) { cnt_satp_and_refill++; cnt_rnd_satp_and_refill++; }
+    if (sfence && (ptw_pend || g->ptw_mem_req_valid_o)) { cnt_sfence_in_refill++; cnt_rnd_sfence_in_refill++; }
     if ((dlkp & 1) && ((cur_s0 >> 60) == 8)) {
       int64_t sgn = (int64_t)(dva0 << 25) >> 25;
       if ((uint64_t)sgn != dva0) cnt_non_canonical++;
@@ -475,9 +485,21 @@ int main(int argc, char **argv) {
   printf("  SCEN page_boundary     = %lu\n", (unsigned long)cnt_page_boundary);
   printf("  SCEN asid_hi_only      = %lu\n", (unsigned long)cnt_asid_hi_only);
   printf("  SCEN other_asid_flt    = %lu\n", (unsigned long)cnt_other_asid_flt);
+  const uint64_t rnd_cycles = cyc - rnd_start;
+  printf("  RND  cycles=%lu ptw_resp=%lu satp_and_refill=%lu sfence_in_refill=%lu\n",
+         (unsigned long)rnd_cycles, (unsigned long)cnt_rnd_ptw_resp,
+         (unsigned long)cnt_rnd_satp_and_refill, (unsigned long)cnt_rnd_sfence_in_refill);
   if (cnt_asid_hi_only == 0 || cnt_other_asid_flt == 0) {
     fprintf(stderr, "LOCKSTEP MMU ACTIVITY FAIL: asid_hi_only=%lu other_asid_flt=%lu\n",
             (unsigned long)cnt_asid_hi_only, (unsigned long)cnt_other_asid_flt);
+    return 1;
+  }
+  // The random phase must keep walking: about half of the usual counts
+  if (cnt_rnd_ptw_resp < rnd_cycles / 28 || cnt_rnd_satp_and_refill < rnd_cycles / 500 ||
+      cnt_rnd_sfence_in_refill < rnd_cycles / 500) {
+    fprintf(stderr, "LOCKSTEP MMU ACTIVITY FAIL: ptw_resp=%lu satp_and_refill=%lu sfence_in_refill=%lu\n",
+            (unsigned long)cnt_rnd_ptw_resp, (unsigned long)cnt_rnd_satp_and_refill,
+            (unsigned long)cnt_rnd_sfence_in_refill);
     return 1;
   }
   return 0;

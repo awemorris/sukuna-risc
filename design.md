@@ -668,7 +668,8 @@ Sukuna-RISC（UltraScale+ 版）における精密割り込み、キャッシュ
   - `sys_ma_stall` に `sys_csr_wen_q` を追加し、連続 CSR 書込→読出しで WB コミット後の最新値を保証。
   - `satp` の非対応 MODE（`0`/`8` 以外）書込を WARL により全体無視、`mstatus.MPP=2` 無視、`medeleg`/`mideleg`/`mie`/`mtvec`/`stvec` の予約ビットを WARL マスク、`mepc`/`sepc` 下位 2 ビットを 0 固定（IALIGN=32）。
   - 分岐/JALR の非整列ターゲット（`target[1]==1`）で Instruction Address Misaligned（cause 0）送出、U-mode `sfence.vma`・S-mode `TSR=1 sret`・予約 `SYSTEM`/`FP funct3` エンコーディングで Illegal Instruction（cause 2）送出、M-mode `TSR=1 sret` 正常実行、非委譲 S 割り込みの M トラップ cause 正確化、Vectored `mtvec`/`stvec` フル幅加算。
-  - L1-TLB リフィル開始時 ASID ラッチおよび要求 ID 照合・`sfence.vma` 同時調停抑止によるクロス ASID / フラッシュ境界汚染防止、MMU 調停キャプチャ時 `satp` フルラッチ（`MODE`/`ASID`/`PPN` 一貫伝播）、PTW の `PADDR_WIDTH` 超過 PPN フォルト検出。
+  - MMU 調停キャプチャ時の `satp` フルラッチ（`MODE`/`ASID`/`PPN` を一貫してウォークと応答に伝播）、L1-TLB の要求 ID 照合と `sfence.vma` 同時調停抑止によるクロス ASID / フラッシュ境界汚染防止、PTW の `PADDR_WIDTH` 超過 PPN フォルト検出。
+  - L1-TLB は、応答の `MODE` が現在の `satp.MODE` と一致する変換を、ウォーク後に `satp.ASID` が変わっていても登録します。エントリはウォーク時の `ASID` を持ち、グローバルか現在の `ASID` と一致する場合だけ一致フラグを立てます。フォルトは `MODE` と `ASID` の両方が一致する場合だけ保持します。
   - **Bare モード（M-mode または `satp.MODE == 0`）の上位アドレスビット仕様**: 物理アドレス幅は `PADDR_WIDTH = 40` bit であり、アドレス変換無効時（Bare モード）は仮想アドレスの下位 40 bit（`VA[39:0]`）をそのまま物理アドレスとして使用し、上位ビット `VA[63:40]` は無視されます（Access Fault は発生しません）。Sv39 有効時は `VA[63:38]` の符号拡張（正規アドレス検証）を厳密に検査し、非正規アドレスに対して Page Fault を送出します。
 
 

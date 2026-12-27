@@ -113,6 +113,7 @@ module sukuna_agu_eu #(
   output wire                   resp_valid_o,
   output wire [XLEN-1:0]        resp_pc_o,
   output wire [4:0]             resp_seq_o,
+  output wire [4:0]             resp_seq_next_o,   // resp_seq_o of the next cycle
   output wire [4:0]             resp_rd_o,
   output wire [XLEN-1:0]        resp_rdata_o,
   output wire                   resp_writes_fpr_o,
@@ -409,14 +410,34 @@ module sukuna_agu_eu #(
   wire kill_next    = s2_exc || l1d_err_next_i || unc_err_now;
   wire al_go        = al_valid_q && !hold_q;  // the alignment cycle
 
+  // The next value of hold_q for both values of the late l1d_done_i, which only
+  // selects between them
+  wire hold_fin_other = unc_fin || sc_fail || cbo_done;
+  (* keep = "true" *) wire hold_next_done = s2_hold_ff ||
+                      (hold_q && hd_is_alu_amo_q && agu_idle_q && !hold_fin_other);
+  (* keep = "true" *) wire hold_next_wait = s2_hold_ff || s2_l1d_wait || (hold_q && !hold_fin_other);
+  wire hold_next = !kill_next && (l1d_done_i ? hold_next_done : hold_next_wait);
+
   wire wq_push = s2_valid_q && (s2_void || s2_replay);
 
   // --------------------------------------------------------------------------
   // EX acceptance (flip-flops only)
   // --------------------------------------------------------------------------
-  wire accept_rdy = !hold_q && !(|wq_valid_q) && !(s2_valid_q && s2_void_q) && !agu_kill_hold_q &&
-                    !(s1_valid_q && s1_is_serial_q) && !(s2_valid_q && s2_is_serial_q);
+  (* dont_touch = "true" *) reg s1_serial_blk_q;  // S1 holds a serial access
+  (* dont_touch = "true" *) reg s2_blk_q;         // S2 holds a discarded or serial access
+  wire accept_rdy = !hold_q && !(|wq_valid_q) && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
   wire ex_accept_now = req_valid_i && accept_rdy && !kill_next;
+
+  wire rp_is_serial = rp_pl[PL_W-4];   // the serial flag of the replayed access
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      s1_serial_blk_q <= 1'b0;
+      s2_blk_q        <= 1'b0;
+    end else begin
+      s1_serial_blk_q <= !kill_next && (rp_go ? rp_is_serial : (ex_accept_now && req_is_serial));
+      s2_blk_q        <= !kill_next && s1_valid_q && (s1_void || s1_is_serial_q);
+    end
+  end
   assign ma_accept_rdy_o = accept_rdy;
   assign ma_hold_o       = hold_q || (|wq_valid_q);
   // An access still aligning has not advanced ma_safe_seq yet; BUF is seen
@@ -617,6 +638,7 @@ module sukuna_agu_eu #(
   assign resp_writes_fpr_o = buf_writes_fpr_q;
   assign resp_pc_o         = buf_pc_q;
   assign resp_seq_o        = buf_seq_q;
+  assign resp_seq_next_o   = al_seq_q;
   assign resp_rd_o         = buf_rd_q;
   assign resp_rdata_o      = buf_raw_data_q;
   assign resp_exc_o        = buf_exc_q;
@@ -835,7 +857,7 @@ module sukuna_agu_eu #(
       wq_rptr_q <= kill_next ? 1'b0 : (wq_rptr_q ^ rp_go);
 
       // Waiting stage
-      hold_q <= !kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) || (hold_q && !hold_fin));
+      hold_q <= hold_next;
 
       // MA2/ALN information
       if (!hold_q) begin
@@ -1050,6 +1072,11 @@ module sukuna_agu_eu #(
     end else begin
       eq_agu_checks_q <= eq_agu_checks_q + 64'd1;
 
+      if (accept_rdy !== (!hold_q && !(|wq_valid_q) && !(s2_valid_q && s2_void_q) && !agu_kill_hold_q &&
+                          !(s1_valid_q && s1_is_serial_q) && !(s2_valid_q && s2_is_serial_q)))
+        $fatal(1, "agu_eu: accept_rdy mismatch");
+      if (hold_next !== (!kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) || (hold_q && !hold_fin))))
+        $fatal(1, "agu_eu: hold_next mismatch");
       if (agu_idle_q !== (agu_state_q == S_AGU_IDLE))
         $fatal(1, "agu_eu: agu_idle_q mismatch with agu_state_q == S_AGU_IDLE");
       if (s2_tlb_exc_q !== (s2_tlb_hit_q && (s2_tlb_fault_q || (s2_tlb_unc_q && s2_is_amo_any_q))))
