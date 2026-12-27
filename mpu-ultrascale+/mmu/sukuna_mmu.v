@@ -17,6 +17,7 @@ module sukuna_mmu #(
 
   // L1-ITLB Lookup interfaces (word-aligned: bits [1:0] omitted)
   input  wire [NUM_HARTS-1:0]                 itlb_lookup_valid_i,
+  input  wire [NUM_HARTS-1:0]                 itlb_lookup_valid_nostall_i,
   input  wire [NUM_HARTS*(VADDR_WIDTH-2)-1:0] itlb_vaddr_w_i,
   output wire [NUM_HARTS-1:0]                 itlb_hit_o,
   output wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] itlb_paddr_w_o,
@@ -115,6 +116,7 @@ module sukuna_mmu #(
         .mstatus_sum_i      (1'b0),
         .mstatus_mxr_i      (1'b0),
         .lookup_valid_i     (itlb_lookup_valid_i[h]),
+        .lookup_valid_nostall_i(itlb_lookup_valid_nostall_i[h]),
         .is_store_i         (1'b0),
         .vaddr_w_i          (itlb_vaddr_w_i[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .hit_o              (itlb_hit_o[h]),
@@ -151,6 +153,7 @@ module sukuna_mmu #(
         .mstatus_sum_i      (mstatus_sum_i[h]),
         .mstatus_mxr_i      (mstatus_mxr_i[h]),
         .lookup_valid_i     (dtlb_lookup_valid_i[h]),
+        .lookup_valid_nostall_i(dtlb_lookup_valid_i[h]),
         .is_store_i         (dtlb_is_store_i[h]),
         .vaddr_w_i          (dtlb_vaddr_w_i[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .hit_o              (dtlb_hit_o[h]),

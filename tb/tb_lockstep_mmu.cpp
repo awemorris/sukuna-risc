@@ -134,6 +134,7 @@ int main(int argc, char **argv) {
                           uint8_t ptw_rdy, uint8_t ptw_rv, uint64_t ptw_rd, uint8_t ptw_err) {
     g->rst_ni = d->rst_ni = rst_n;
     g->itlb_lookup_valid_i = d->itlb_lookup_valid_i = ilkp;
+    d->itlb_lookup_valid_nostall_i = ilkp;
     g->dtlb_lookup_valid_i = d->dtlb_lookup_valid_i = dlkp;
     g->dtlb_is_store_i = d->dtlb_is_store_i = dstore;
     set_vaddr_pair(g->itlb_vaddr_w_i, iva0, iva1);

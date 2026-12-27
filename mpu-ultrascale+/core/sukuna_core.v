@@ -71,6 +71,7 @@ module sukuna_core #(
 
   // L1-ITLB lines (word-aligned)
   wire [NUM_HARTS-1:0]                 itlb_req_valid;
+  wire [NUM_HARTS-1:0]                 itlb_req_valid_nostall;
   wire [NUM_HARTS*(VADDR_WIDTH-2)-1:0] itlb_vaddr_w;
   wire [NUM_HARTS-1:0]                 itlb_hit;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] itlb_paddr_w;
@@ -313,6 +314,7 @@ module sukuna_core #(
         .sfence_flush_o        (sfence_flush[h]),
 
         .itlb_req_valid_o      (itlb_req_valid[h]),
+        .itlb_req_valid_nostall_o(itlb_req_valid_nostall[h]),
         .itlb_vaddr_w_o        (itlb_vaddr_w[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .itlb_hit_i            (itlb_hit[h]),
         .itlb_paddr_w_i        (itlb_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
@@ -408,6 +410,7 @@ module sukuna_core #(
     .clk_i                (clk_i),
     .rst_ni               (rst_ni),
     .itlb_lookup_valid_i  (itlb_req_valid),
+    .itlb_lookup_valid_nostall_i(itlb_req_valid_nostall),
     .itlb_vaddr_w_i       (itlb_vaddr_w),
     .itlb_hit_o           (itlb_hit),
     .itlb_paddr_w_o       (itlb_paddr_w),

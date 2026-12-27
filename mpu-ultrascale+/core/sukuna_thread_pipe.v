@@ -37,6 +37,7 @@ module sukuna_thread_pipe #(
 
   // L1-ITLB Interface
   output wire                       itlb_req_valid_o,
+  output wire                       itlb_req_valid_nostall_o,
   output wire [VADDR_WIDTH-1:2]     itlb_vaddr_w_o,
   input  wire                       itlb_hit_i,
   input  wire [PADDR_WIDTH-1:2]     itlb_paddr_w_i,
@@ -341,6 +342,7 @@ module sukuna_thread_pipe #(
     .redirect_pc_i    (if1_redirect_pc),
     .wfi_sleep_i      (wfi_sleep),
     .itlb_req_valid_o (itlb_req_valid_o),
+    .itlb_req_valid_nostall_o(itlb_req_valid_nostall_o),
     .itlb_vaddr_w_o   (itlb_vaddr_w_o),
     .itlb_hit_i       (itlb_hit_i),
     .itlb_paddr_w_i   (itlb_paddr_w_i),
