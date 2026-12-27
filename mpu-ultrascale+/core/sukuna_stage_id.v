@@ -462,56 +462,54 @@ module sukuna_stage_id #(
   wire lu_s1_f2_en =  if2_slot1_is_older_i && eff_s1_valid && if2_s1_ufpr2_i;
   wire lu_s1_f3_en =  if2_slot1_is_older_i && eff_s1_valid && if2_s1_is_fma_i && !if2_fault1_i && !if2_acc_fault1_i;
 
-  wire lu_s0_r1_ns = (((ex_l0_lu_gpr_q      && lu_s0_r1_en) || (ex_l0_lu_fpr_q && lu_s0_f1_en)) && (ex_l0_rd_o  == raw_rs1_0)) ||
-                     (((ex_l1_lu_gpr_q      && lu_s0_r1_en) || (ex_l1_lu_fpr_q && lu_s0_f1_en)) && (ex_l1_rd_o  == raw_rs1_0)) ||
-                     (((ma_s0_has_gpr_rd_i  && lu_s0_r1_en) || (ma_s0_is_fp_i  && lu_s0_f1_en)) && (ma_s0_rd_i  == raw_rs1_0)) ||
-                     (((ma_s1_has_gpr_rd_i  && lu_s0_r1_en) || (ma_s1_is_fp_i  && lu_s0_f1_en)) && (ma_s1_rd_i  == raw_rs1_0)) ||
-                     (((ma_s2a_has_gpr_rd_i && lu_s0_r1_en) || (ma_s2a_is_fp_i && lu_s0_f1_en)) && (ma_s2a_rd_i == raw_rs1_0));
-  wire lu_s0_r1_2b = ((ma_s2b_has_gpr_rd_i  && lu_s0_r1_en) || (ma_s2b_is_fp_i && lu_s0_f1_en)) && (ma_s2b_rd_i == raw_rs1_0);
+  // Shared 5-bit register comparators (20 non-S2B + 4 S2B shared across GPR/FPR)
+  wire eq_s0r1_e0 = (ex_l0_rd_o  == raw_rs1_0), eq_s0r1_e1 = (ex_l1_rd_o  == raw_rs1_0), eq_s0r1_m0 = (ma_s0_rd_i  == raw_rs1_0), eq_s0r1_m1 = (ma_s1_rd_i  == raw_rs1_0), eq_s0r1_ma = (ma_s2a_rd_i == raw_rs1_0), eq_s0r1_mb = (ma_s2b_rd_i == raw_rs1_0);
+  wire eq_s0r2_e0 = (ex_l0_rd_o  == raw_rs2_0), eq_s0r2_e1 = (ex_l1_rd_o  == raw_rs2_0), eq_s0r2_m0 = (ma_s0_rd_i  == raw_rs2_0), eq_s0r2_m1 = (ma_s1_rd_i  == raw_rs2_0), eq_s0r2_ma = (ma_s2a_rd_i == raw_rs2_0), eq_s0r2_mb = (ma_s2b_rd_i == raw_rs2_0);
+  wire eq_s1r1_e0 = (ex_l0_rd_o  == raw_rs1_1), eq_s1r1_e1 = (ex_l1_rd_o  == raw_rs1_1), eq_s1r1_m0 = (ma_s0_rd_i  == raw_rs1_1), eq_s1r1_m1 = (ma_s1_rd_i  == raw_rs1_1), eq_s1r1_ma = (ma_s2a_rd_i == raw_rs1_1), eq_s1r1_mb = (ma_s2b_rd_i == raw_rs1_1);
+  wire eq_s1r2_e0 = (ex_l0_rd_o  == raw_rs2_1), eq_s1r2_e1 = (ex_l1_rd_o  == raw_rs2_1), eq_s1r2_m0 = (ma_s0_rd_i  == raw_rs2_1), eq_s1r2_m1 = (ma_s1_rd_i  == raw_rs2_1), eq_s1r2_ma = (ma_s2a_rd_i == raw_rs2_1), eq_s1r2_mb = (ma_s2b_rd_i == raw_rs2_1);
 
-  wire lu_s0_r2_ns = (((ex_l0_lu_gpr_q      && lu_s0_r2_en) || (ex_l0_lu_fpr_q && lu_s0_f2_en)) && (ex_l0_rd_o  == raw_rs2_0)) ||
-                     (((ex_l1_lu_gpr_q      && lu_s0_r2_en) || (ex_l1_lu_fpr_q && lu_s0_f2_en)) && (ex_l1_rd_o  == raw_rs2_0)) ||
-                     (((ma_s0_has_gpr_rd_i  && lu_s0_r2_en) || (ma_s0_is_fp_i  && lu_s0_f2_en)) && (ma_s0_rd_i  == raw_rs2_0)) ||
-                     (((ma_s1_has_gpr_rd_i  && lu_s0_r2_en) || (ma_s1_is_fp_i  && lu_s0_f2_en)) && (ma_s1_rd_i  == raw_rs2_0)) ||
-                     (((ma_s2a_has_gpr_rd_i && lu_s0_r2_en) || (ma_s2a_is_fp_i && lu_s0_f2_en)) && (ma_s2a_rd_i == raw_rs2_0));
-  wire lu_s0_r2_2b = ((ma_s2b_has_gpr_rd_i  && lu_s0_r2_en) || (ma_s2b_is_fp_i && lu_s0_f2_en)) && (ma_s2b_rd_i == raw_rs2_0);
+  (* keep = "true" *) wire lu_s0_r1_gpr_hit = (ex_l0_lu_gpr_q && eq_s0r1_e0) || (ex_l1_lu_gpr_q && eq_s0r1_e1) || (ma_s0_has_gpr_rd_i && eq_s0r1_m0) || (ma_s1_has_gpr_rd_i && eq_s0r1_m1) || (ma_s2a_has_gpr_rd_i && eq_s0r1_ma);
+  (* keep = "true" *) wire lu_s0_r1_fpr_hit = (ex_l0_lu_fpr_q && eq_s0r1_e0) || (ex_l1_lu_fpr_q && eq_s0r1_e1) || (ma_s0_is_fp_i      && eq_s0r1_m0) || (ma_s1_is_fp_i      && eq_s0r1_m1) || (ma_s2a_is_fp_i      && eq_s0r1_ma);
+  (* keep = "true" *) wire lu_s0_r1_ns      = (lu_s0_r1_en && lu_s0_r1_gpr_hit) || (lu_s0_f1_en && lu_s0_r1_fpr_hit);
+  (* keep = "true" *) wire lu_s0_r1_2b      = ((ma_s2b_has_gpr_rd_i && lu_s0_r1_en) || (ma_s2b_is_fp_i && lu_s0_f1_en)) && eq_s0r1_mb;
 
-  wire lu_s1_r1_ns = (((ex_l0_lu_gpr_q      && lu_s1_r1_en) || (ex_l0_lu_fpr_q && lu_s1_f1_en)) && (ex_l0_rd_o  == raw_rs1_1)) ||
-                     (((ex_l1_lu_gpr_q      && lu_s1_r1_en) || (ex_l1_lu_fpr_q && lu_s1_f1_en)) && (ex_l1_rd_o  == raw_rs1_1)) ||
-                     (((ma_s0_has_gpr_rd_i  && lu_s1_r1_en) || (ma_s0_is_fp_i  && lu_s1_f1_en)) && (ma_s0_rd_i  == raw_rs1_1)) ||
-                     (((ma_s1_has_gpr_rd_i  && lu_s1_r1_en) || (ma_s1_is_fp_i  && lu_s1_f1_en)) && (ma_s1_rd_i  == raw_rs1_1)) ||
-                     (((ma_s2a_has_gpr_rd_i && lu_s1_r1_en) || (ma_s2a_is_fp_i && lu_s1_f1_en)) && (ma_s2a_rd_i == raw_rs1_1));
-  wire lu_s1_r1_2b = ((ma_s2b_has_gpr_rd_i  && lu_s1_r1_en) || (ma_s2b_is_fp_i && lu_s1_f1_en)) && (ma_s2b_rd_i == raw_rs1_1);
+  (* keep = "true" *) wire lu_s0_r2_gpr_hit = (ex_l0_lu_gpr_q && eq_s0r2_e0) || (ex_l1_lu_gpr_q && eq_s0r2_e1) || (ma_s0_has_gpr_rd_i && eq_s0r2_m0) || (ma_s1_has_gpr_rd_i && eq_s0r2_m1) || (ma_s2a_has_gpr_rd_i && eq_s0r2_ma);
+  (* keep = "true" *) wire lu_s0_r2_fpr_hit = (ex_l0_lu_fpr_q && eq_s0r2_e0) || (ex_l1_lu_fpr_q && eq_s0r2_e1) || (ma_s0_is_fp_i      && eq_s0r2_m0) || (ma_s1_is_fp_i      && eq_s0r2_m1) || (ma_s2a_is_fp_i      && eq_s0r2_ma);
+  (* keep = "true" *) wire lu_s0_r2_ns      = (lu_s0_r2_en && lu_s0_r2_gpr_hit) || (lu_s0_f2_en && lu_s0_r2_fpr_hit);
+  (* keep = "true" *) wire lu_s0_r2_2b      = ((ma_s2b_has_gpr_rd_i && lu_s0_r2_en) || (ma_s2b_is_fp_i && lu_s0_f2_en)) && eq_s0r2_mb;
 
-  wire lu_s1_r2_ns = (((ex_l0_lu_gpr_q      && lu_s1_r2_en) || (ex_l0_lu_fpr_q && lu_s1_f2_en)) && (ex_l0_rd_o  == raw_rs2_1)) ||
-                     (((ex_l1_lu_gpr_q      && lu_s1_r2_en) || (ex_l1_lu_fpr_q && lu_s1_f2_en)) && (ex_l1_rd_o  == raw_rs2_1)) ||
-                     (((ma_s0_has_gpr_rd_i  && lu_s1_r2_en) || (ma_s0_is_fp_i  && lu_s1_f2_en)) && (ma_s0_rd_i  == raw_rs2_1)) ||
-                     (((ma_s1_has_gpr_rd_i  && lu_s1_r2_en) || (ma_s1_is_fp_i  && lu_s1_f2_en)) && (ma_s1_rd_i  == raw_rs2_1)) ||
-                     (((ma_s2a_has_gpr_rd_i && lu_s1_r2_en) || (ma_s2a_is_fp_i && lu_s1_f2_en)) && (ma_s2a_rd_i == raw_rs2_1));
-  wire lu_s1_r2_2b = ((ma_s2b_has_gpr_rd_i  && lu_s1_r2_en) || (ma_s2b_is_fp_i && lu_s1_f2_en)) && (ma_s2b_rd_i == raw_rs2_1);
+  (* keep = "true" *) wire lu_s1_r1_gpr_hit = (ex_l0_lu_gpr_q && eq_s1r1_e0) || (ex_l1_lu_gpr_q && eq_s1r1_e1) || (ma_s0_has_gpr_rd_i && eq_s1r1_m0) || (ma_s1_has_gpr_rd_i && eq_s1r1_m1) || (ma_s2a_has_gpr_rd_i && eq_s1r1_ma);
+  (* keep = "true" *) wire lu_s1_r1_fpr_hit = (ex_l0_lu_fpr_q && eq_s1r1_e0) || (ex_l1_lu_fpr_q && eq_s1r1_e1) || (ma_s0_is_fp_i      && eq_s1r1_m0) || (ma_s1_is_fp_i      && eq_s1r1_m1) || (ma_s2a_is_fp_i      && eq_s1r1_ma);
+  (* keep = "true" *) wire lu_s1_r1_ns      = (lu_s1_r1_en && lu_s1_r1_gpr_hit) || (lu_s1_f1_en && lu_s1_r1_fpr_hit);
+  (* keep = "true" *) wire lu_s1_r1_2b      = ((ma_s2b_has_gpr_rd_i && lu_s1_r1_en) || (ma_s2b_is_fp_i && lu_s1_f1_en)) && eq_s1r1_mb;
 
-  wire lu_s0_f3_ns = lu_s0_f3_en && (
+  (* keep = "true" *) wire lu_s1_r2_gpr_hit = (ex_l0_lu_gpr_q && eq_s1r2_e0) || (ex_l1_lu_gpr_q && eq_s1r2_e1) || (ma_s0_has_gpr_rd_i && eq_s1r2_m0) || (ma_s1_has_gpr_rd_i && eq_s1r2_m1) || (ma_s2a_has_gpr_rd_i && eq_s1r2_ma);
+  (* keep = "true" *) wire lu_s1_r2_fpr_hit = (ex_l0_lu_fpr_q && eq_s1r2_e0) || (ex_l1_lu_fpr_q && eq_s1r2_e1) || (ma_s0_is_fp_i      && eq_s1r2_m0) || (ma_s1_is_fp_i      && eq_s1r2_m1) || (ma_s2a_is_fp_i      && eq_s1r2_ma);
+  (* keep = "true" *) wire lu_s1_r2_ns      = (lu_s1_r2_en && lu_s1_r2_gpr_hit) || (lu_s1_f2_en && lu_s1_r2_fpr_hit);
+  (* keep = "true" *) wire lu_s1_r2_2b      = ((ma_s2b_has_gpr_rd_i && lu_s1_r2_en) || (ma_s2b_is_fp_i && lu_s1_f2_en)) && eq_s1r2_mb;
+
+  (* keep = "true" *) wire lu_s0_f3_ns = lu_s0_f3_en && (
                      (ex_l0_lu_fpr_q && (ex_l0_rd_o  == raw_rs3_0)) ||
                      (ex_l1_lu_fpr_q && (ex_l1_rd_o  == raw_rs3_0)) ||
                      (ma_s0_is_fp_i  && (ma_s0_rd_i  == raw_rs3_0)) ||
                      (ma_s1_is_fp_i  && (ma_s1_rd_i  == raw_rs3_0)) ||
                      (ma_s2a_is_fp_i && (ma_s2a_rd_i == raw_rs3_0)));
-  wire lu_s0_f3_2b = lu_s0_f3_en && ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_0);
+  (* keep = "true" *) wire lu_s0_f3_2b = lu_s0_f3_en && ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_0);
 
-  wire lu_s1_f3_ns = lu_s1_f3_en && (
+  (* keep = "true" *) wire lu_s1_f3_ns = lu_s1_f3_en && (
                      (ex_l0_lu_fpr_q && (ex_l0_rd_o  == raw_rs3_1)) ||
                      (ex_l1_lu_fpr_q && (ex_l1_rd_o  == raw_rs3_1)) ||
                      (ma_s0_is_fp_i  && (ma_s0_rd_i  == raw_rs3_1)) ||
                      (ma_s1_is_fp_i  && (ma_s1_rd_i  == raw_rs3_1)) ||
                      (ma_s2a_is_fp_i && (ma_s2a_rd_i == raw_rs3_1)));
-  wire lu_s1_f3_2b = lu_s1_f3_en && ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_1);
+  (* keep = "true" *) wire lu_s1_f3_2b = lu_s1_f3_en && ma_s2b_is_fp_i && (ma_s2b_rd_i == raw_rs3_1);
 
   wire older_valid = if2_slot1_is_older_i ? eff_s1_valid : eff_s0_valid;
 
-  wire lu_stall_nos2b = lu_s0_r1_ns || lu_s0_r2_ns || lu_s1_r1_ns || lu_s1_r2_ns ||
-                        lu_s0_f3_ns || lu_s1_f3_ns;
-  wire lu_stall_s2b   = lu_s0_r1_2b || lu_s0_r2_2b || lu_s1_r1_2b || lu_s1_r2_2b ||
-                        lu_s0_f3_2b || lu_s1_f3_2b;
+  (* keep = "true" *) wire lu_stall_nos2b = lu_s0_r1_ns || lu_s0_r2_ns || lu_s1_r1_ns || lu_s1_r2_ns ||
+                                            lu_s0_f3_ns || lu_s1_f3_ns;
+  (* keep = "true" *) wire lu_stall_s2b   = lu_s0_r1_2b || lu_s0_r2_2b || lu_s1_r1_2b || lu_s1_r2_2b ||
+                                            lu_s0_f3_2b || lu_s1_f3_2b;
   (* keep = "true" *) wire id_load_use_stall_int = lu_stall_nos2b || (lu_stall_s2b && !ma_s2b_resp_ok_i);
   assign id_load_use_stall_o = id_load_use_stall_int;
 
