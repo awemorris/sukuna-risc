@@ -457,7 +457,103 @@ after_fault:
     bne     t2, t0, fail
     addi    s6, s6, 1
 
-    li      t0, 19
+    /* 20. Two FPR loads to SAME rd (prior miss, later miss, both miss) -> younger wins */
+    /* 20a: prior miss (2.0d), later hit (3.0d) -> 3.0d + 1.0d = 4.0d (0x4010000000000000) */
+    EVICT_ALL
+    ld      a1, 8(s9)
+    fence   rw, rw
+    fld     f1, 8(s10)
+    fld     f1, 8(s9)
+    fadd.d  f2, f1, f11
+    fmv.x.d t2, f2
+    li      t0, 0x4010000000000000
+    bne     t2, t0, fail
+    /* 20b: prior hit (2.0d), later miss (3.0d) -> 3.0d + 1.0d = 4.0d */
+    EVICT_ALL
+    ld      a1, 8(s10)
+    fence   rw, rw
+    fld     f1, 8(s10)
+    fld     f1, 8(s9)
+    fadd.d  f2, f1, f11
+    fmv.x.d t2, f2
+    li      t0, 0x4010000000000000
+    bne     t2, t0, fail
+    /* 20c: both miss (2.0d then 3.0d) -> 3.0d + 1.0d = 4.0d */
+    EVICT_ALL
+    fld     f1, 8(s10)
+    fld     f1, 8(s9)
+    fadd.d  f2, f1, f11
+    fmv.x.d t2, f2
+    li      t0, 0x4010000000000000
+    bne     t2, t0, fail
+    addi    s6, s6, 1
+
+    /* 21. FDIV executing while another source waits on load */
+    EVICT_ALL
+    fld     f3, 8(s8)               /* miss -> 5.0d */
+    fdiv.d  f5, f10, f11            /* 5.0d / 1.0d = 5.0d (ready operands, starts executing!) */
+    fadd.d  f6, f5, f3              /* waits on fdiv freeze AND f3 load */
+    fmv.x.d t2, f6
+    li      t0, 0x4024000000000000  /* 10.0d */
+    bne     t2, t0, fail
+    /* Also FDIV executing while next op depends only on a pending miss load */
+    EVICT_ALL
+    fld     f3, 8(s8)               /* miss -> 5.0d */
+    fdiv.d  f5, f10, f11            /* 5.0d / 1.0d = 5.0d */
+    fadd.d  f6, f3, f11             /* 5.0d + 1.0d = 6.0d (0x4018000000000000) */
+    fmv.x.d t2, f6
+    li      t0, 0x4018000000000000
+    bne     t2, t0, fail
+    addi    s6, s6, 1
+
+    /* 22. SC waiting on load (both base and data) with Hart 1 contending via AMO/SC */
+    sd      zero, 0xC0(s10)         /* h1 start flag = 0 */
+    sd      zero, 0xC8(s10)         /* h1 done flag = 0 */
+    sd      zero, 0xD0(s10)         /* h1 AMO counter */
+    addi    t0, s10, 0xE0
+    sd      t0, 0xD8(s10)           /* pointer to SC target */
+    sd      t0, 0x40(s9)            /* pointer on distinct line for base-miss SC */
+    li      t0, 42
+    sd      t0, 0xE0(s10)           /* SC target initial value */
+    fence   rw, rw
+    /* Wake Hart 1 to contend with AMO & SC */
+    li      t0, 1
+    sd      t0, 0xC0(s10)
+    fence   rw, rw
+    /* 22a: SC waiting on load for DATA (miss) */
+    EVICT_ALL
+    addi    a2, s10, 0xE0
+221:
+    lr.d    t1, (a2)
+    ld      t2, 0(s9)               /* miss -> 200 */
+    sc.d    t3, t2, (a2)            /* SC waits in EX on data t2 */
+    bnez    t3, 221b
+    ld      t4, 0(a2)
+    li      t0, 200
+    bne     t4, t0, fail
+    /* 22b: SC waiting on load for BASE (miss) */
+    EVICT_ALL
+222:
+    ld      a2, 0xD8(s10)           /* -> &0xE0(s10) */
+    lr.d    t1, (a2)
+    ld      a3, 0x40(s9)            /* miss -> &0xE0(s10) */
+    li      t2, 333
+    sc.d    t3, t2, (a3)            /* SC waits in EX on base a3 */
+    bnez    t3, 222b
+    ld      t4, 0xE0(s10)
+    li      t0, 333
+    bne     t4, t0, fail
+    /* Wait for Hart 1 to finish contending */
+223:
+    ld      t0, 0xC8(s10)
+    beqz    t0, 223b
+    fence   rw, rw
+    ld      t0, 0xD0(s10)
+    li      t1, 32
+    bne     t0, t1, fail
+    addi    s6, s6, 1
+
+    li      t0, 22
     bne     s6, t0, fail
     sd      s6, 0(s11)
     sd      zero, 8(s11)
@@ -488,5 +584,24 @@ fail:
     j       2b
 
 park_hart1:
-    wfi
-    j       park_hart1
+    li      s10, 0x80060000
+1:  ld      t0, 0xC0(s10)
+    beqz    t0, 1b
+    addi    s1, s10, 0xD0
+    addi    s2, s10, 0xE8
+    sd      zero, 0(s2)
+    li      t0, 0
+    li      t1, 32
+2:  li      t2, 1
+    amoadd.d t3, t2, (s1)
+3:  lr.d    t4, (s2)
+    addi    t4, t4, 1
+    sc.d    t5, t4, (s2)
+    bnez    t5, 3b
+    addi    t0, t0, 1
+    blt     t0, t1, 2b
+    fence   rw, rw
+    li      t0, 1
+    sd      t0, 0xC8(s10)
+4:  wfi
+    j       4b
