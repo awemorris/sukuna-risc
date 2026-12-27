@@ -28,6 +28,7 @@ public_flat_rd -module "sukuna_stage_wb" -var "l1_exc_i"
 public_flat_rd -module "sukuna_stage_wb" -var "l1_rd_i"
 public_flat_rd -module "sukuna_stage_wb" -var "l1_data_i"
 public_flat_rd -module "sukuna_stage_wb" -var "l1_writes_fpr_i"
+public_flat_rd -module "sukuna_stage_wb" -var "l0_writes_fpr_i"
 public_flat_rd -module "sukuna_stage_wb" -var "ma_busy_i"
 
 public_flat_rd -module "sukuna_agu_eu" -var "req_valid_i"
