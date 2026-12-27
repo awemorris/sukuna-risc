@@ -159,6 +159,7 @@ int main(int argc, char **argv) {
 
   uint64_t l1d_err_kill_cnt[2] = {0, 0};
   uint64_t l1d_err_kill_younger_cnt[2] = {0, 0};
+  uint64_t l1d_err_kill_req_cnt[2] = {0, 0};
 
   auto observe_hart = [&](int h) {
     /* Extract WB signals */
@@ -218,6 +219,8 @@ int main(int argc, char **argv) {
         l1d_err_kill_cnt[h]++;
         if (ex->u_agu_eu__DOT__s0_valid_q || ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2a_valid_q)
           l1d_err_kill_younger_cnt[h]++;
+        if (ex->u_agu_eu__DOT__l1d_req_valid_o)
+          l1d_err_kill_req_cnt[h]++;
       }
       if ((ex->u_agu_eu__DOT__s2b_l1d_err_kill ? 1 : 0) !=
           ((ex->u_agu_eu__DOT__l1d_resp_valid_i && ex->u_agu_eu__DOT__l1d_resp_err_i) ? 1 : 0)) {
@@ -291,6 +294,8 @@ int main(int argc, char **argv) {
         l1d_err_kill_cnt[h]++;
         if (ex->u_agu_eu__DOT__s0_valid_q || ex->u_agu_eu__DOT__s1_valid_q || ex->u_agu_eu__DOT__s2a_valid_q)
           l1d_err_kill_younger_cnt[h]++;
+        if (ex->u_agu_eu__DOT__l1d_req_valid_o)
+          l1d_err_kill_req_cnt[h]++;
       }
       if ((ex->u_agu_eu__DOT__s2b_l1d_err_kill ? 1 : 0) !=
           ((ex->u_agu_eu__DOT__l1d_resp_valid_i && ex->u_agu_eu__DOT__l1d_resp_err_i) ? 1 : 0)) {
@@ -585,9 +590,11 @@ int main(int argc, char **argv) {
 
   uint64_t l1d_err_tot = l1d_err_kill_cnt[0] + l1d_err_kill_cnt[1];
   uint64_t l1d_err_yng = l1d_err_kill_younger_cnt[0] + l1d_err_kill_younger_cnt[1];
+  uint64_t l1d_err_req = l1d_err_kill_req_cnt[0] + l1d_err_kill_req_cnt[1];
   if (l1d_err_tot > 0) {
-    std::printf("L1D_ERR_KILL_MON: total=%llu with_younger=%llu\n",
-                (unsigned long long)l1d_err_tot, (unsigned long long)l1d_err_yng);
+    std::printf("L1D_ERR_KILL_MON: total=%llu with_younger=%llu with_l1d_req=%llu\n",
+                (unsigned long long)l1d_err_tot, (unsigned long long)l1d_err_yng,
+                (unsigned long long)l1d_err_req);
   }
 
   u->final();

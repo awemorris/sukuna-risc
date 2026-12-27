@@ -27,11 +27,13 @@ _start:
     li      s6, 0               /* pass counter */
     li      s5, 0               /* trap counter */
 
-    /* Case 1: L1D refill error followed by cached load */
+    /* Case 1: L1D refill error followed by 2 back-to-back cached loads */
     lla     s4, ret_case1
     li      t2, 0x12345678
+    li      t4, 0x87654321
     ld      t1, 0x00(s9)        /* cached DECERR refill error */
-    ld      t2, 0x00(s10)       /* younger cached load */
+    ld      t2, 0x00(s10)       /* younger cached load 1 */
+    ld      t4, 0x08(s10)       /* younger cached load 2 */
 ret_case1:
     li      t0, 1
     bne     s5, t0, fail
@@ -39,12 +41,15 @@ ret_case1:
     bne     s7, t0, fail
     li      t0, 0x12345678
     bne     t2, t0, fail
+    li      t0, 0x87654321
+    bne     t4, t0, fail
     addi    s6, s6, 1
 
-    /* Case 2: L1D refill error followed by cached store */
+    /* Case 2: L1D refill error followed by 2 back-to-back cached stores */
     lla     s4, ret_case2
     ld      t1, 0x40(s9)        /* cached DECERR refill error */
-    sd      zero, 0x80(s10)     /* younger cached store */
+    sd      zero, 0x80(s10)     /* younger cached store 1 */
+    sd      zero, 0x88(s10)     /* younger cached store 2 */
 ret_case2:
     li      t0, 2
     bne     s5, t0, fail
@@ -86,8 +91,7 @@ ret_case4:
     li      t0, 4
     bne     s6, t0, fail
     sd      s6, 0(s11)
-    li      t0, 1
-    sd      t0, 8(s11)
+    sd      zero, 8(s11)
 1:  wfi
     j       1b
 
