@@ -254,4 +254,32 @@ module sukuna_l1_subsys #(
     .l2_resp_err_i    (l2_resp_err_i)
   );
 
+`ifndef SYNTHESIS
+  reg [NUM_HARTS-1:0] sc_acc_prev_q;
+  integer sh;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sc_acc_prev_q <= {NUM_HARTS{1'b0}};
+    end else begin
+      for (sh = 0; sh < NUM_HARTS; sh = sh + 1) begin
+        sc_acc_prev_q[sh] <= mem_req_valid_i[sh] && mem_req_ready_o[sh] && (mem_req_op_i[sh*4 +: 4] == `AMO_SC);
+        if (mem_req_valid_i[sh] && mem_req_ready_o[sh] && (mem_req_op_i[sh*4 +: 4] == `AMO_SC)) begin
+          if (!u_l2_arb.lock_valid_q || (u_l2_arb.lock_hart_q != sh[1:0])) begin
+            $display("ERROR [l1_subsys]: SC accepted without arbiter lock hart=%0d lock_valid=%b lock_hart=%0d",
+                     sh, u_l2_arb.lock_valid_q, u_l2_arb.lock_hart_q);
+            $fatal(1, "l1_subsys: SC accepted without arbiter lock ownership");
+          end
+        end
+        if (sc_acc_prev_q[sh]) begin
+          if (!u_l2_arb.lock_valid_q || (u_l2_arb.lock_hart_q != sh[1:0])) begin
+            $display("ERROR [l1_subsys]: SC lost arbiter lock next cycle hart=%0d lock_valid=%b lock_hart=%0d",
+                     sh, u_l2_arb.lock_valid_q, u_l2_arb.lock_hart_q);
+            $fatal(1, "l1_subsys: SC lost arbiter lock ownership on cycle after accept");
+          end
+        end
+      end
+    end
+  end
+`endif
+
 endmodule

@@ -436,7 +436,8 @@ module sukuna_agu_eu #(
   wire is_tlb_reissue_req  = (agu_state_q == S_AGU_TLB_ISSUE) && s2b_tlb_ok && !s2b_is_sc_q && !s2b_is_cbo_q;
   assign l1d_paddr_w_o     = is_amo_or_sc_req   ? store_paddr_w_q :
                              is_tlb_reissue_req ? s2b_paddr_w_q   : dtlb_paddr_w_i;
-  assign l1d_req_op_o      = (is_amo_or_sc_req || is_tlb_reissue_req) ? s2b_op_q[7:4] : s1_op_q[7:4];
+  assign l1d_req_op_o      = (is_amo_or_sc_req || is_tlb_reissue_req) ? s2b_op_q[7:4] :
+                             s1_valid_q                                ? s1_op_q[7:4]  : 4'd0;
   assign l1d_req_byte_en_o = (is_amo_or_sc_req || is_tlb_reissue_req) ? s2b_byte_en_q : s1_byte_en_q;
   assign l1d_wdata_o       = is_amo_or_sc_req   ? amo_wdata_q :
                              is_tlb_reissue_req ? s2b_wdata_q : s1_wdata_q;
