@@ -121,8 +121,9 @@ module sukuna_stage_ex #(
   input  wire [XLEN-1:0]        fpr_src3_i,
   input  wire                   l0_fp_uses_rm_i,
 
-  // Shared FPU Client Interface (FF-to-FF to sukuna_core shared FPU arbiter)
+  // Shared FPU Client Interface (FF to sukuna_fp_pipe in sukuna_core)
   output wire                   fp_req_valid_o,
+  output wire [7:0]             fp_req_len_o,
   output wire [4:0]             fp_req_rd_o,
   output wire [6:0]             fp_req_funct7_o,
   output wire [2:0]             fp_req_funct3_o,
@@ -131,9 +132,8 @@ module sukuna_stage_ex #(
   output wire [XLEN-1:0]        fp_req_fpr2_o,
   output wire [XLEN-1:0]        fp_req_fpr3_o,
   output wire [XLEN-1:0]        fp_req_gpr1_o,
-  input  wire                   fp_grant_i,
+  input  wire                   fp_req_ready_i,
   input  wire                   fp_resp_valid_i,
-  input  wire [4:0]             fp_resp_rd_i,
   input  wire [XLEN-1:0]        fp_resp_data_i,
   input  wire                   fp_resp_wfpr_i,
   input  wire                   fp_resp_wgpr_i,
@@ -395,35 +395,39 @@ module sukuna_stage_ex #(
   wire fp_rm_exc   = m_valid && m_fp_uses_rm && (fcsr_frm_i >= 3'd5);
   wire is_fp_op    = m_valid && m_is_fp && !fp_fs_off && !fp_rm_exc;
 
-  localparam [1:0] FP_IDLE = 2'd0;
-  localparam [1:0] FP_REQ  = 2'd1;
-  localparam [1:0] FP_WAIT = 2'd2;
-  localparam [1:0] FP_HOLD = 2'd3;
+  // One request slot.  An FP instruction stays in EX: it is put into the slot
+  // once, waits until the unit takes it and for the response, and leaves EX
+  // with the response in fp_int_res_q.
+  reg            q0_valid_q;
+  reg [7:0]      q0_len_q;
+  reg [4:0]      q0_rd_q;
+  reg [6:0]      q0_funct7_q;
+  reg [2:0]      q0_funct3_q;
+  reg [4:0]      q0_rs2_q;
+  reg [XLEN-1:0] q0_fpr1_q;
+  reg [XLEN-1:0] q0_fpr2_q;
+  reg [XLEN-1:0] q0_fpr3_q;
+  reg [XLEN-1:0] q0_gpr1_q;
 
-  reg [1:0]      fp_state_q;
-  reg            fp_discard_q;
-  reg [4:0]      fp_req_rd_q;
-  reg [6:0]      fp_req_funct7_q;
-  reg [2:0]      fp_req_funct3_q;
-  reg [4:0]      fp_req_rs2_q;
-  reg [XLEN-1:0] fp_req_fpr1_q;
-  reg [XLEN-1:0] fp_req_fpr2_q;
-  reg [XLEN-1:0] fp_req_fpr3_q;
-  reg [XLEN-1:0] fp_req_gpr1_q;
-
-  reg            fp_out_valid_q;
-  reg [4:0]      fp_out_rd_q;
-  reg [XLEN-1:0] fp_unit_res_q;
+  reg            fp_sent_q;       // the instruction in EX is in the slot or the unit
+  reg            fp_int_done_q;   // its response is in fp_int_res_q
+  reg [XLEN-1:0] fp_int_res_q;
   reg            fp_wfpr_q;
   reg [4:0]      fp_fflags_q;
 
-  wire [XLEN-1:0] fwd_fpr_src1 = (fwd_sel_fpr_rs1_i == FWD_INT_WB) ? fp_unit_res_q :
+  wire [7:0]     fp_len;
+  sukuna_fp_len u_fp_len (
+    .funct7_i(m_csr_addr[11:5]),
+    .len_o   (fp_len)
+  );
+
+  wire [XLEN-1:0] fwd_fpr_src1 = (fwd_sel_fpr_rs1_i == FWD_INT_WB) ? fp_int_res_q :
                                  (fwd_sel_fpr_rs1_i == FWD_MA_WB)  ? eff_ma_wb[4]   :
                                  fpr_src1_i;
-  wire [XLEN-1:0] fwd_fpr_src2 = (fwd_sel_fpr_rs2_i == FWD_INT_WB) ? fp_unit_res_q :
+  wire [XLEN-1:0] fwd_fpr_src2 = (fwd_sel_fpr_rs2_i == FWD_INT_WB) ? fp_int_res_q :
                                  (fwd_sel_fpr_rs2_i == FWD_MA_WB)  ? eff_ma_wb[5]   :
                                  fpr_src2_i;
-  wire [XLEN-1:0] fwd_fpr_src3 = (fwd_sel_fpr_rs3_i == FWD_INT_WB) ? fp_unit_res_q :
+  wire [XLEN-1:0] fwd_fpr_src3 = (fwd_sel_fpr_rs3_i == FWD_INT_WB) ? fp_int_res_q :
                                  (fwd_sel_fpr_rs3_i == FWD_MA_WB)  ? eff_ma_wb[6]   :
                                  fpr_src3_i;
 
@@ -433,112 +437,77 @@ module sukuna_stage_ex #(
   wire ex_freeze;
   wire int_freeze;
 
-  wire fp_wait_commit = (fp_state_q == FP_WAIT) && fp_resp_valid_i && !fp_discard_q && !int_busy && !non_eu_stall;
-  wire fp_hold_commit = (fp_state_q == FP_HOLD) && !int_busy && !non_eu_stall;
-  // Decouple fp_commit_now from flush_i (u_int_eu already gates valid_o on !flush_i -> breaks WB->EX->result_o/CE!)
-  wire fp_commit_now  = fp_wait_commit || fp_hold_commit;
-  wire [4:0]      fp_commit_rd   = fp_hold_commit ? fp_out_rd_q   : fp_resp_rd_i;
-  wire [XLEN-1:0] fp_commit_data = fp_hold_commit ? fp_unit_res_q : fp_resp_data_i;
+  wire fp_commit_now = fp_int_done_q && !int_busy && !non_eu_stall;
+  wire fp_busy       = is_fp_op && !fp_int_done_q;
+  wire fp_issue      = is_fp_op && !fp_sent_q && !flush_i && !int_busy && !non_eu_stall;
 
-  wire fp_resp_ready = ((fp_state_q == FP_WAIT) && fp_resp_valid_i && !fp_discard_q) ||
-                       (fp_state_q == FP_HOLD);
-  wire fp_busy = is_fp_op && !fp_resp_ready;
+  // The request does not depend on flush_i: a flush never reaches an
+  // instruction that has been put into the slot.
+  assign fp_req_valid_o  = q0_valid_q;
+  assign fp_req_len_o    = q0_len_q;
+  assign fp_req_rd_o     = q0_rd_q;
+  assign fp_req_funct7_o = q0_funct7_q;
+  assign fp_req_funct3_o = q0_funct3_q;
+  assign fp_req_rs2_o    = q0_rs2_q;
+  assign fp_req_fpr1_o   = q0_fpr1_q;
+  assign fp_req_fpr2_o   = q0_fpr2_q;
+  assign fp_req_fpr3_o   = q0_fpr3_q;
+  assign fp_req_gpr1_o   = q0_gpr1_q;
 
-  // Decouple fp_req_valid_o from flush_i (breaks cross-core trap -> shared FPU arbiter path!)
-  assign fp_req_valid_o  = (fp_state_q == FP_REQ);
-  assign fp_req_rd_o     = fp_req_rd_q;
-  assign fp_req_funct7_o = fp_req_funct7_q;
-  assign fp_req_funct3_o = fp_req_funct3_q;
-  assign fp_req_rs2_o    = fp_req_rs2_q;
-  assign fp_req_fpr1_o   = fp_req_fpr1_q;
-  assign fp_req_fpr2_o   = fp_req_fpr2_q;
-  assign fp_req_fpr3_o   = fp_req_fpr3_q;
-  assign fp_req_gpr1_o   = fp_req_gpr1_q;
+  // Operand capture: enabled only by the empty slot, so that no stall or flush
+  // term reaches the clock enable of the wide registers
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      q0_len_q    <= 8'd0;
+      q0_rd_q     <= 5'd0;
+      q0_funct7_q <= 7'd0;
+      q0_funct3_q <= 3'd0;
+      q0_rs2_q    <= 5'd0;
+      q0_fpr1_q   <= {XLEN{1'b0}};
+      q0_fpr2_q   <= {XLEN{1'b0}};
+      q0_fpr3_q   <= {XLEN{1'b0}};
+      q0_gpr1_q   <= {XLEN{1'b0}};
+    end else if (!q0_valid_q) begin
+      q0_len_q    <= fp_len;
+      q0_rd_q     <= m_rd;
+      q0_funct7_q <= m_csr_addr[11:5];
+      q0_funct3_q <= eff_fp_rm;
+      // The rs2 field of FCVT selects the integer type (W/WU/L/LU).  m_rs2 is a
+      // GPR index and reads as 0 for FP ops, so take the raw instruction field
+      // (0 for FMA, which does not use it).
+      q0_rs2_q    <= m_csr_addr[4:0];
+      q0_fpr1_q   <= fwd_fpr_src1;
+      q0_fpr2_q   <= fwd_fpr_src2;
+      q0_fpr3_q   <= fwd_fpr_src3;
+      q0_gpr1_q   <= m_src1_b;
+    end
+  end
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      fp_state_q      <= FP_IDLE;
-      fp_discard_q    <= 1'b0;
-      fp_req_rd_q     <= 5'd0;
-      fp_req_funct7_q <= 7'd0;
-      fp_req_funct3_q <= 3'd0;
-      fp_req_rs2_q    <= 5'd0;
-      fp_req_fpr1_q   <= {XLEN{1'b0}};
-      fp_req_fpr2_q   <= {XLEN{1'b0}};
-      fp_req_fpr3_q   <= {XLEN{1'b0}};
-      fp_req_gpr1_q   <= {XLEN{1'b0}};
-      fp_out_valid_q  <= 1'b0;
-      fp_out_rd_q     <= 5'd0;
-      fp_unit_res_q   <= {XLEN{1'b0}};
-      fp_wfpr_q       <= 1'b0;
-      fp_fflags_q     <= 5'd0;
+      q0_valid_q    <= 1'b0;
+      fp_sent_q     <= 1'b0;
+      fp_int_done_q <= 1'b0;
+      fp_int_res_q  <= {XLEN{1'b0}};
+      fp_wfpr_q     <= 1'b0;
+      fp_fflags_q   <= 5'd0;
     end else begin
-      // Clear discarded in-flight response if it arrives
-      if (fp_discard_q && fp_resp_valid_i) begin
-        fp_discard_q <= 1'b0;
-      end
-
-      // Decouple 276-bit FPU operand capture CE from flush_i / non_eu_stall / load_hazard_stall!
-      if (fp_state_q == FP_IDLE) begin
-        fp_req_rd_q     <= m_rd;
-        fp_req_funct7_q <= m_csr_addr[11:5];
-        fp_req_funct3_q <= eff_fp_rm;
-        // The rs2 field of FCVT selects the integer type (W/WU/L/LU).  m_rs2 is a
-        // GPR index and reads as 0 for FP ops, so take the raw instruction field
-        // (0 for FMA, which does not use it).
-        fp_req_rs2_q    <= m_csr_addr[4:0];
-        fp_req_fpr1_q   <= fwd_fpr_src1;
-        fp_req_fpr2_q   <= fwd_fpr_src2;
-        fp_req_fpr3_q   <= fwd_fpr_src3;
-        fp_req_gpr1_q   <= m_src1_b;
-      end
-
       if (flush_i) begin
-        fp_out_valid_q <= 1'b0;
-        if ((fp_state_q == FP_WAIT && !fp_resp_valid_i) ||
-            (fp_state_q == FP_REQ  && fp_grant_i)) begin
-          fp_discard_q <= 1'b1;
-        end
-        fp_state_q <= FP_IDLE;
+        q0_valid_q    <= 1'b0;
+        fp_sent_q     <= 1'b0;
+        fp_int_done_q <= 1'b0;
       end else begin
-        // Default: clear 1-cycle commit pulse (holds fp_unit_res_q for forwarding!)
-        fp_out_valid_q <= 1'b0;
-
-        case (fp_state_q)
-          FP_IDLE: begin
-            if (is_fp_op && !int_busy && !non_eu_stall && !fp_discard_q) begin
-              fp_state_q <= FP_REQ;
-            end
-          end
-
-          FP_REQ: begin
-            if (fp_grant_i) begin
-              fp_state_q <= FP_WAIT;
-            end
-          end
-
-          FP_WAIT: begin
-            if (fp_resp_valid_i && !fp_discard_q) begin
-              fp_out_rd_q   <= fp_resp_rd_i;
-              fp_unit_res_q <= fp_resp_data_i;
-              fp_wfpr_q     <= fp_resp_wfpr_i;
-              fp_fflags_q   <= fp_resp_fflags_i;
-              if (!int_busy && !non_eu_stall) begin
-                fp_out_valid_q <= 1'b1;
-                fp_state_q     <= FP_IDLE;
-              end else begin
-                fp_state_q     <= FP_HOLD;
-              end
-            end
-          end
-
-          FP_HOLD: begin
-            if (!int_busy && !non_eu_stall) begin
-              fp_out_valid_q <= 1'b1;
-              fp_state_q     <= FP_IDLE;
-            end
-          end
-        endcase
+        if (fp_issue)                             q0_valid_q <= 1'b1;
+        else if (fp_req_ready_i)                  q0_valid_q <= 1'b0;
+        if (!ex_freeze)                           fp_sent_q <= 1'b0;
+        else if (fp_issue)                        fp_sent_q <= 1'b1;
+        if (!ex_freeze)                           fp_int_done_q <= 1'b0;
+        else if (fp_resp_valid_i)                 fp_int_done_q <= 1'b1;
+      end
+      if (fp_resp_valid_i) begin
+        fp_int_res_q <= fp_resp_data_i;
+        fp_wfpr_q    <= fp_resp_wfpr_i;
+        fp_fflags_q  <= fp_resp_fflags_i;
       end
     end
   end
@@ -702,9 +671,9 @@ module sukuna_stage_ex #(
   wire br_target_bit1;
   wire            ext_wb_valid = (!ex_freeze && ((is_csr_op && !csr_illegal) || (is_jump0 && !br_target_bit1 && !interrupt_pending_i))) || fp_commit_now;
   // Data-mux select decoupled from ex_freeze and fp_resp_valid_i
-  wire            fp_in_ex     = (fp_state_q == FP_WAIT) || (fp_state_q == FP_HOLD);
-  wire [4:0]      ext_wb_rd    = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_out_rd_q   : fp_resp_rd_i)   : m_rd;
-  wire [XLEN-1:0] ext_wb_data  = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_unit_res_q : fp_resp_data_i) :
+  wire            fp_in_ex     = fp_int_done_q;
+  wire [4:0]      ext_wb_rd    = m_rd;
+  wire [XLEN-1:0] ext_wb_data  = fp_in_ex ? fp_int_res_q :
                                  {ex_is_jump_hi_i ? jump_link_pc[XLEN-1:32] : csr_rdata_q[XLEN-1:32],
                                   ex_is_jump_lo_i ? jump_link_pc[31:0]      : csr_rdata_q[31:0]};
 
@@ -1228,22 +1197,19 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_hold_o            = wb_hold;
   assign ex_wb_l0_pc_o              = wb_hold_cap_q ? wb_hold_pc_q : int_pc_q;
   assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
-  // WB lane-0 destination: the choice between the held, system, FP and integer
+  // WB lane-0 destination: the choice between the held, system or FP and integer
   // destinations is made from their next values, so that WB reads a flip-flop.
   // The stall arrives last, so both of its cases are complete before it selects
   // between them. A held result (wb_hold) is a stall, hence a frozen case
   wire       wb_hold_cap_next = !trap_flush_i && wb_hold;
-  wire       fp_out_rd_load   = !flush_i && (fp_state_q == FP_WAIT) && fp_resp_valid_i && !fp_discard_q;
-  wire [4:0] fp_out_rd_next   = fp_out_rd_load ? fp_resp_rd_i : fp_out_rd_q;
   wire       sys_was_l0_new   = is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
   wire       rd_go_sys = !flush_i && (int_busy ? sys_was_l0_q : sys_was_l0_new);
   wire       rd_go_fp  = !flush_i && (int_busy ? is_fp_op_q   : is_fp_op);
   wire [4:0] rd_int_frz = int_busy ? int_out_rd_next : int_out_rd;
-  (* keep = "true" *) wire [4:0] rd_next_go  = rd_go_sys ? m_rd : rd_go_fp ? fp_out_rd_next : int_out_rd_next;
+  (* keep = "true" *) wire [4:0] rd_next_go  = (rd_go_sys || rd_go_fp) ? m_rd : int_out_rd_next;
   (* keep = "true" *) wire [4:0] rd_next_frz = wb_hold_cap_next ? (wb_hold_cap_q ? wb_hold_rd_q : int_out_rd) :
                                                flush_i          ? rd_int_frz     :
-                                               sys_was_l0_q     ? m_rd           :
-                                               is_fp_op_q       ? fp_out_rd_next : rd_int_frz;
+                                               (sys_was_l0_q || is_fp_op_q) ? m_rd : rd_int_frz;
   wire [4:0] wb_rd_next = other_ex_stall ? rd_next_frz : rd_next_go;
 
   // Two copies: one addresses the register files, one feeds the ID compares
@@ -1315,9 +1281,7 @@ module sukuna_stage_ex #(
 
 `ifndef SYNTHESIS
   // The values that the flip-flops above replace, checked every cycle
-  wire [4:0] l0_rd_nonhold = sys_was_l0_q ? sys_rd_q    :
-                             is_fp_op_q   ? fp_out_rd_q :
-                                            int_out_rd;
+  wire [4:0] l0_rd_nonhold = (sys_was_l0_q || is_fp_op_q) ? sys_rd_q : int_out_rd;
   wire [4:0] orig_l0_rd    = wb_hold_cap_q ? wb_hold_rd_q : l0_rd_nonhold;
   wire [4:0] wb_seq_diff_nohold = int_wb_seq_q - ma_out_seq;
   wire       orig_int_newer = (wb_seq_diff_nohold != 5'd0) && !wb_seq_diff_nohold[4];
@@ -1340,7 +1304,7 @@ module sukuna_stage_ex #(
                         (m_sys_op == `SYS_CSRRW || m_sys_op == `SYS_CSRRS || m_sys_op == `SYS_CSRRC);
   wire orig_is_jump0  = m_valid && (m_jump_type != `JUMP_NONE);
   wire orig_ext_wb_stat = orig_is_csr_op || orig_is_jump0;
-  wire [XLEN-1:0] orig_ext_wb_data = fp_in_ex ? ((fp_state_q == FP_HOLD) ? fp_unit_res_q : fp_resp_data_i) :
+  wire [XLEN-1:0] orig_ext_wb_data = fp_in_ex ? fp_int_res_q :
                                      orig_is_jump0 ? jump_link_pc : csr_rdata_q;
 
   always @(posedge clk_i) begin
@@ -1470,6 +1434,22 @@ module sukuna_stage_ex #(
     end
   end
 
+  // An FP instruction that has been put into the slot is never flushed, and a
+  // response arrives only for it
+  always @(posedge clk_i) begin
+    if (rst_ni) begin
+      if (flush_i && fp_sent_q) begin
+        $fatal(1, "stage_ex: flush of a sent FP instruction");
+      end
+      if (fp_resp_valid_i && (!fp_sent_q || fp_int_done_q)) begin
+        $fatal(1, "stage_ex: FP response without a waiting instruction");
+      end
+      if (q0_valid_q && !fp_sent_q) begin
+        $fatal(1, "stage_ex: FP request slot without an instruction");
+      end
+    end
+  end
+
   // Every MA_WB source takes the value of the youngest older load of its
   // register, not of an earlier one. A load is accepted only when EX advances,
   // so the table holds the loads older than the instructions in EX
@@ -1570,9 +1550,9 @@ module sukuna_stage_ex #(
       end
       if (!flush_i && fwd_int_fpr_armed_q && any_fpr_fwd_int && !fp_busy) begin
         eq_fwd_int_chk_q <= eq_fwd_int_chk_q + 64'd1;
-        if (fp_unit_res_q !== fwd_int_fpr_snap_q) begin
+        if (fp_int_res_q !== fwd_int_fpr_snap_q) begin
           $display("ERROR [stage_ex]: FWD_INT_WB FPR data changed during freeze got=%016h exp=%016h",
-                   fp_unit_res_q, fwd_int_fpr_snap_q);
+                   fp_int_res_q, fwd_int_fpr_snap_q);
           $fatal(1, "stage_ex: FWD_INT_WB FPR data changed during freeze");
         end
       end
@@ -1586,7 +1566,7 @@ module sukuna_stage_ex #(
         end
         if (!fwd_int_fpr_armed_q && any_fpr_fwd_int && !fp_busy) begin
           fwd_int_fpr_armed_q <= 1'b1;
-          fwd_int_fpr_snap_q  <= fp_unit_res_q;
+          fwd_int_fpr_snap_q  <= fp_int_res_q;
         end
       end
     end
@@ -1683,8 +1663,8 @@ module sukuna_stage_ex #(
   end
 `endif
 
-  wire _unused = &{1'b0, stall_i, fp_resp_wgpr_i, l0_use_imm_i, l0_use_pc_i, fp_out_valid_q,
-                   cmp_lt, fp_commit_rd, fp_commit_data,
+  wire _unused = &{1'b0, stall_i, fp_resp_wgpr_i, l0_use_imm_i, l0_use_pc_i,
+                   cmp_lt,
                    m_rs2, l1_rs1_i, l1_rs2_i, l0_uses_gpr_rs2_i, l0_writes_gpr_i,
                    1'b0};
 
