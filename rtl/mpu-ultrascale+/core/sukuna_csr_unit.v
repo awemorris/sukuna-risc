@@ -92,6 +92,12 @@ module sukuna_csr_unit #(
   output wire                   menvcfg_cbcfe_o,
   output wire [1:0]             senvcfg_cbie_o,
   output wire                   senvcfg_cbcfe_o,
+  // Legality of CBO and FP instructions under the current privilege and CSRs,
+  // held in flip-flops that change in the same cycle as their sources
+  output reg                    cbo_inval_ill_o,  // cbo.inval is illegal
+  output reg                    cbo_cf_ill_o,     // cbo.clean / cbo.flush are illegal
+  output reg                    fp_off_o,         // mstatus.FS is Off
+  output reg                    frm_bad_o,        // frm holds a reserved rounding mode
   output wire                   sfence_flush_o,
   output reg                    wfi_sleep_o,     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
 
@@ -367,6 +373,68 @@ module sukuna_csr_unit #(
   assign interrupt_pending_o = interrupt_pending_q;
   assign interrupt_cause_o   = interrupt_cause_q;
   assign interrupt_deleg_o   = irq_deleg_q;
+
+  // --------------------------------------------------------------------------
+  // CBO / FP legality from the next values of their sources. These mirror the
+  // update rules of priv_mode_o, menvcfg_q, senvcfg_q, mstatus.FS and frm
+  // below. The FS Dirty update cannot change whether FS is Off
+  // --------------------------------------------------------------------------
+  wire       csr_wr_go  = !exception_valid_i && csr_commit_wen_i;
+  wire       mret_go    = mret_valid_i && (priv_mode_o == 2'b11);
+  wire       sret_go    = sret_valid_i && (priv_mode_o >= 2'b01);
+  wire [1:0] priv_next  = exception_valid_i ? (trap_to_s ? 2'b01 : 2'b11) :
+                          mret_go           ? mstatus_q[12:11] :
+                          sret_go           ? {1'b0, mstatus_q[8]} :
+                                              priv_mode_o;
+  wire [2:0] envcfg_wval  = {csr_commit_wdata_i[6],
+                             (csr_commit_wdata_i[5:4] == 2'b10) ? 2'b00 : csr_commit_wdata_i[5:4]};
+  wire [2:0] menvcfg_next = (csr_wr_go && (csr_commit_addr_i == 12'h30A)) ? envcfg_wval : menvcfg_q;
+  wire [2:0] senvcfg_next = (csr_wr_go && (csr_commit_addr_i == 12'h10A)) ? envcfg_wval : senvcfg_q;
+  wire       fs_write     = csr_wr_go && !mret_go && !sret_go &&
+                            ((csr_commit_addr_i == 12'h300) || (csr_commit_addr_i == 12'h100));
+  wire       fp_off_next  = fs_write ? (csr_commit_wdata_i[14:13] == 2'b00) : (mstatus_q[14:13] == 2'b00);
+  wire [2:0] frm_next     = (csr_wr_go && (csr_commit_addr_i == 12'h002)) ? csr_commit_wdata_i[2:0] :
+                            (csr_wr_go && (csr_commit_addr_i == 12'h003)) ? csr_commit_wdata_i[7:5] :
+                                                                            fcsr_q[7:5];
+  wire cbo_inval_ill_next = (priv_next == 2'b11) ? 1'b0 :
+                            (priv_next == 2'b01) ? (menvcfg_next[1:0] == 2'b00) :
+                            ((menvcfg_next[1:0] == 2'b00) || (senvcfg_next[1:0] == 2'b00));
+  wire cbo_cf_ill_next    = (priv_next == 2'b11) ? 1'b0 :
+                            (priv_next == 2'b01) ? !menvcfg_next[2] :
+                            (!menvcfg_next[2] || !senvcfg_next[2]);
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      cbo_inval_ill_o <= 1'b0;
+      cbo_cf_ill_o    <= 1'b0;
+      fp_off_o        <= 1'b1;
+      frm_bad_o       <= 1'b0;
+    end else begin
+      cbo_inval_ill_o <= cbo_inval_ill_next;
+      cbo_cf_ill_o    <= cbo_cf_ill_next;
+      fp_off_o        <= fp_off_next;
+      frm_bad_o       <= (frm_next >= 3'd5);
+    end
+  end
+
+`ifndef SYNTHESIS
+  // The flip-flops above must equal the same functions of the current values
+  wire chk_inval_ill = (priv_mode_o == 2'b11) ? 1'b0 :
+                       (priv_mode_o == 2'b01) ? (menvcfg_q[1:0] == 2'b00) :
+                       ((menvcfg_q[1:0] == 2'b00) || (senvcfg_q[1:0] == 2'b00));
+  wire chk_cf_ill    = (priv_mode_o == 2'b11) ? 1'b0 :
+                       (priv_mode_o == 2'b01) ? !menvcfg_q[2] :
+                       (!menvcfg_q[2] || !senvcfg_q[2]);
+  always @(posedge clk_i) begin
+    if (rst_ni && ((cbo_inval_ill_o !== chk_inval_ill) || (cbo_cf_ill_o !== chk_cf_ill) ||
+                   (fp_off_o !== (mstatus_q[14:13] == 2'b00)) || (frm_bad_o !== (fcsr_q[7:5] >= 3'd5)))) begin
+      $display("ERROR [csr_unit]: legality bits %b%b%b%b priv=%b menvcfg=%b senvcfg=%b fs=%b frm=%b",
+               cbo_inval_ill_o, cbo_cf_ill_o, fp_off_o, frm_bad_o,
+               priv_mode_o, menvcfg_q, senvcfg_q, mstatus_q[14:13], fcsr_q[7:5]);
+      $fatal(1, "csr_unit CBO/FP legality bits out of date");
+    end
+  end
+`endif
 
   // --------------------------------------------------------------------------
   // State Machine & Register Updates

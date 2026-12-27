@@ -273,6 +273,7 @@ module sukuna_thread_pipe #(
   wire            menvcfg_cbcfe;
   wire [1:0]      senvcfg_cbie;
   wire            senvcfg_cbcfe;
+  wire            cbo_inval_ill, cbo_cf_ill, fp_off, frm_bad;
 
   // Effective privilege modes for ITLB (always priv_mode) and DTLB (MPRV ? MPP : priv_mode in M-mode)
   assign itlb_priv_o = priv_mode;
@@ -744,6 +745,10 @@ module sukuna_thread_pipe #(
     .menvcfg_cbcfe_i       (menvcfg_cbcfe),
     .senvcfg_cbie_i        (senvcfg_cbie),
     .senvcfg_cbcfe_i       (senvcfg_cbcfe),
+    .cbo_inval_ill_i       (cbo_inval_ill),
+    .cbo_cf_ill_i          (cbo_cf_ill),
+    .fp_off_i              (fp_off),
+    .frm_bad_i             (frm_bad),
     .interrupt_pending_i   (interrupt_pending),
     .interrupt_cause_i     (interrupt_cause),
     .interrupt_deleg_i     (interrupt_deleg),
@@ -1013,6 +1018,10 @@ module sukuna_thread_pipe #(
     .menvcfg_cbcfe_o    (menvcfg_cbcfe),
     .senvcfg_cbie_o     (senvcfg_cbie),
     .senvcfg_cbcfe_o    (senvcfg_cbcfe),
+    .cbo_inval_ill_o    (cbo_inval_ill),
+    .cbo_cf_ill_o       (cbo_cf_ill),
+    .fp_off_o           (fp_off),
+    .frm_bad_o          (frm_bad),
     .sfence_flush_o     (sfence_flush_o),
     .wfi_sleep_o        (wfi_sleep),
     .interrupt_pending_o(interrupt_pending),

@@ -148,6 +148,10 @@ module sukuna_stage_ex #(
   input  wire                   menvcfg_cbcfe_i,
   input  wire [1:0]             senvcfg_cbie_i,
   input  wire                   senvcfg_cbcfe_i,
+  input  wire                   cbo_inval_ill_i,   // CBO / FP legality flip-flops of the CSR unit
+  input  wire                   cbo_cf_ill_i,
+  input  wire                   fp_off_i,
+  input  wire                   frm_bad_i,
   input  wire                   interrupt_pending_i,
   input  wire [5:0]             interrupt_cause_i,
   input  wire                   interrupt_deleg_i,
@@ -901,7 +905,12 @@ module sukuna_stage_ex #(
   wire ma_drain_busy     = ma_busy || ma_out_valid || !l1d_sbuf_empty_i;
   wire sys_drain_busy    = ma_drain_busy || (is_fp_op_q && int_out_valid) || sys_csr_wen_q;
   wire br_misal_fast     = ex_br_or_jal_imm1_i || (ex_is_jalr_i && (!jalr_chk_q || jalr_mis_q));
-  wire dyn_exc_fast      = ex_valid_i && (fp_fs_exc || fp_rm_exc || cbo_illegal || illegal_priv || csr_illegal);
+  // Wait for older MA accesses before an FP or CBO instruction that traps.
+  // Privileged and CSR instructions are system instructions, which already wait
+  // through ex_waits_ma_i and ex_sys_or_id_exc_i
+  wire dyn_fp_exc        = m_valid && (((m_is_fp || m_is_fp_mem) && fp_off_i) || (m_fp_uses_rm && frm_bad_i));
+  wire dyn_cbo_exc       = (is_cbo_inval && cbo_inval_ill_i) || ((is_cbo_clean || is_cbo_flush) && cbo_cf_ill_i);
+  wire dyn_exc_fast      = ex_valid_i && (dyn_fp_exc || dyn_cbo_exc);
   wire ma_pipe_stall_f   = ma_hold || (ex_has_ma_i && !ma_accept_rdy);
   wire ma_serial_stall_f = ex_is_serial_ma_i && ma_drain_busy;
   wire csr_stall_f       = ex_is_csr_i && !csr_done_q;
@@ -1288,8 +1297,19 @@ module sukuna_stage_ex #(
     end
   end
 
+  // Stall terms with the illegal-instruction conditions taken from the CSRs
+  wire trapchk_dyn_exc     = ex_valid_i && (fp_fs_exc || fp_rm_exc || cbo_illegal || illegal_priv || csr_illegal);
+  wire trapchk_non_ma_wait = (ex_waits_ma_i || trapchk_dyn_exc || br_misal_fast ||
+                           (ex_valid_i && interrupt_pending_i)) && ma_busy;
+  wire trapchk_sys_ma_wait = (ex_sys_or_id_exc_i || trapchk_dyn_exc || br_misal_fast) && sys_drain_busy;
+
   always @(posedge clk_i) begin
     if (rst_ni) begin
+      if ((non_ma_wait_f !== trapchk_non_ma_wait) || (sys_ma_stall_f !== trapchk_sys_ma_wait)) begin
+        $display("ERROR [stage_ex]: stall terms %b%b exp=%b%b flush=%b pc=%016h",
+                 non_ma_wait_f, sys_ma_stall_f, trapchk_non_ma_wait, trapchk_sys_ma_wait, flush_i, m_pc);
+        $fatal(1, "stage_ex trap wait equivalence failed");
+      end
       if ((s1_older_s1_lo_i !== slot1_is_older_i) || (s1_older_s1_hi_i !== slot1_is_older_i) ||
           (s1_older_s2_lo_i !== slot1_is_older_i) || (s1_older_s2_hi_i !== slot1_is_older_i)) begin
         $fatal(1, "stage_ex: replicated slot1_is_older mismatch");
