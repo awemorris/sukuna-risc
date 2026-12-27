@@ -16,7 +16,6 @@ A = {
  'flush-line':  ' sd t0,8(s2)\n cbo.flush (s2)\n',
  'fence-store': ' sd t0,8(s2)\n fence rw,rw\n',
  'count-line':  ' addi t0,t0,1\n sd t0,8(s2)\n',
- 'irq-pulse':   ' sw t0,0(a4)\n sw zero,0(a4)\n',
  'none':        '',
 }
 V = {
@@ -30,7 +29,6 @@ V = {
  'walk':    ' sfence.vma\n csrs mstatus,a6\n ld t1,0(s9)\n csrc mstatus,a6\n',
  # waits until a new value of the busy hart is seen (only with count-line)
  'see':     ' ld t2,8(s2)\n4: ld t1,8(s2)\n beq t1,t2,4b\n',
- 'irq-pulse': ' ld t1,0(s2)\n sd t0,16(s2)\n ld t1,0(s9)\n csrc mie,a7\n addi t1,t1,1\n csrs mie,a7\n',
  'uncached':' ld t1,0(a5)\n',
 }
 a, gap, v = sys.argv[1], int(sys.argv[2]), sys.argv[3]
@@ -48,9 +46,7 @@ _start:
  li s10,0x80063000
  lla s11,far
  li a5,0x10000100
- li a4,0x02000000
  li a6,0x20000
- li a7,8
  li t0,1
  csrr a0,mhartid
  bnez a0,aggressor
@@ -86,9 +82,6 @@ _start:
  fence
 9: wfi
  j 9b
-irq_handler:
- sw zero,0(a4)
- mret
 aggressor:
  lla t2,go
 7: ld t1,0(t2)
@@ -99,7 +92,6 @@ aggressor:
 go: .dword 0
  .balign 4096
 far: ret
-''' % (' li t1,8<<60|0x80050\n csrw satp,t1\n' if v == 'walk' else
-       ' lla t1,irq_handler\n csrw mtvec,t1\n csrw mie,a7\n csrsi mstatus,8\n' if v == 'irq-pulse' else '',
+''' % (' li t1,8<<60|0x80050\n csrw satp,t1\n' if v == 'walk' else '',
        V[v], A[a],
        '' if gap == 0 else ' li t3,%d\n8: addi t3,t3,-1\n bnez t3,8b\n' % gap))

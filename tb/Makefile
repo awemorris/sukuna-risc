@@ -384,3 +384,4 @@ retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=1 +wdelay=1 +max=1000000 +check_harts=3
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=9 +wdelay=5 +max=1000000 +check_harts=3
 	bash livelock/live.sh $(WORK)/obj_retire/Vretire_top $(WORK)/live $(LIVE_LIMIT)
+	bash livelock/irq.sh $(WORK)/obj_retire/Vretire_top $(WORK)/irq

@@ -10,6 +10,8 @@
  *   +rand_axi=<seed>           Randomize AXI AR/R/AW/W/B latencies (overrides fixed)
  *   +record=<path>             Write ordered retire stream (pc/rd/val/fpr/store/trap)
  *   +check=<path>              Compare ordered retire stream against golden (cycle-independent)
+ *   +irqchk=1                  Check hart 0 interrupt latency and forward progress
+ *   +irq_handler=<addr>        Address of the two-instruction handler (with +irqchk)
  *   +check_harts=<mask>        Bitmask of harts to record/compare (default 1 = hart 0)
  *
  * Bus counters: a read of 0x1000_0400 returns the number of reads of that
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -84,6 +87,110 @@ uint64_t xrand() {
   return x;
 }
 
+// Interrupt latency and forward progress of hart 0, for a program whose
+// handler is one uncached store followed by mret (at +irq_handler=).  "Commit"
+// means a commit outside the handler:
+//   I1  mret commit to the next commit, when no interrupt comes first: <= 7
+//   I2  trap to the first commit, when no interrupt comes first: <= 19 + L,
+//       L = cycles from the handler's uncached request to its response (the
+//       first trap is left out: the handler is not in the instruction cache)
+// The bounds are exact: each must also be reached at least once.
+//   I3  two traps further apart than the I2 bound of the first have at least
+//       one commit between them
+// I1 and I2 fail at the cycle their bound passes with neither a commit nor a
+// trap.
+struct IrqChk {
+  static constexpr uint64_t I1_BOUND = 7;    // mret -> next commit
+  static constexpr uint64_t I2_BOUND = 19;   // trap -> next commit, without L
+  uint64_t traps = 0, i1 = 0, i1_skipped = 0, i2 = 0, i2_skipped = 0, i3 = 0, within = 0, fails = 0;
+  uint64_t i1_at = 0, i2_at = 0;             // cases exactly at the bound
+  uint64_t i1_max = 0;
+  int64_t  i2_slack_min = 1000000;
+  bool mret_pend = false;
+  uint64_t mret_cyc = 0;
+  bool trap_pend = false, first = false, req = false, resp = false;
+  uint64_t trap_cyc = 0, req_cyc = 0, lat = 0;
+  bool have_prev = false, prev_bound_valid = false;
+  uint64_t prev_cyc = 0, prev_bound = 0, commits = 0;
+  std::map<uint64_t, uint64_t> periods;
+
+  void fail(const char *what, uint64_t cyc, uint64_t val) {
+    if (fails < 5)
+      std::fprintf(stderr, "ASSERT FAIL [%s] cyc=%llu value=%llu\n", what,
+                   (unsigned long long)cyc, (unsigned long long)val);
+    fails++;
+  }
+
+  void cycle(uint64_t c, bool commit, bool mret, bool trap, bool unc_req, bool unc_resp) {
+    if (trap_pend && !req && unc_req) { req = true; req_cyc = c; }
+    else if (trap_pend && req && !resp && unc_resp) {
+      resp = true; lat = c - req_cyc;
+      if (!first) { prev_bound = I2_BOUND + lat; prev_bound_valid = true; }
+    }
+    if (commit) {
+      commits++;
+      if (mret_pend && c > mret_cyc) {
+        i1++;
+        if (c - mret_cyc > i1_max) i1_max = c - mret_cyc;
+        if (c - mret_cyc == I1_BOUND) i1_at++;
+        mret_pend = false;
+      }
+      if (trap_pend && c > trap_cyc) {
+        if (!first) {
+          if (!resp) {
+            fail("I2 commit before the handler's response", c, c - trap_cyc);
+          } else {
+            int64_t slack = static_cast<int64_t>(I2_BOUND + lat) - static_cast<int64_t>(c - trap_cyc);
+            i2++;
+            if (slack == 0) i2_at++;
+            if (slack < i2_slack_min) i2_slack_min = slack;
+          }
+        }
+        trap_pend = false;
+      }
+    }
+    if (mret) { mret_pend = true; mret_cyc = c; }
+    if (trap) {
+      traps++;
+      if (mret_pend) { i1_skipped++; mret_pend = false; }
+      if (trap_pend && !first) i2_skipped++;
+      if (have_prev) {
+        uint64_t d = c - prev_cyc;
+        periods[d]++;
+        if (prev_bound_valid && d > prev_bound) {
+          i3++;
+          if (commits == 0) fail("I3 no commit between two traps", c, d);
+        } else if (prev_bound_valid) {
+          within++;
+        }
+      }
+      have_prev = true; prev_cyc = c; commits = 0; prev_bound_valid = false;
+      trap_pend = true; first = (traps == 1); req = false; resp = false; trap_cyc = c;
+    }
+    // Fail at the cycle the bound passes, without waiting for a later event
+    if (mret_pend && c - mret_cyc >= I1_BOUND) {
+      fail("I1 no commit within the bound of mret", c, c - mret_cyc);
+      mret_pend = false;
+    }
+    if (trap_pend && !first) {
+      if (!req && c - trap_cyc >= I2_BOUND) { fail("I2 no uncached request", c, c - trap_cyc); trap_pend = false; }
+      else if (resp && c - trap_cyc >= I2_BOUND + lat) { fail("I2 no commit within the bound", c, I2_BOUND + lat); trap_pend = false; }
+      else if (req && !resp && c - req_cyc > 2000) { fail("I2 no uncached response", c, c - req_cyc); trap_pend = false; }
+    }
+  }
+
+  void report() const {
+    std::printf("IRQCHK traps=%llu i1=%llu i1_skipped=%llu i1_max=%llu i1_at=%llu i2=%llu i2_skipped=%llu i2_slack_min=%lld i2_at=%llu i3=%llu within=%llu fails=%llu\n",
+                (unsigned long long)traps, (unsigned long long)i1, (unsigned long long)i1_skipped,
+                (unsigned long long)i1_max, (unsigned long long)i1_at, (unsigned long long)i2,
+                (unsigned long long)i2_skipped, (long long)(i2 ? i2_slack_min : 0),
+                (unsigned long long)i2_at, (unsigned long long)i3,
+                (unsigned long long)within, (unsigned long long)fails);
+    for (const auto &p : periods)
+      std::printf("IRQP %llu %llu\n", (unsigned long long)p.first, (unsigned long long)p.second);
+  }
+};
+
 struct HartObs {
   uint64_t ma_accepted = 0;
   uint64_t ma_resp     = 0;
@@ -103,6 +210,8 @@ int main(int argc, char **argv) {
   bool rand_axi = false;
   uint64_t rand_seed = 1;
   uint32_t check_harts = 1;
+  bool irqchk = false;
+  uint64_t irq_handler = 0;
 
   for (int i = 1; i < argc; i++) {
     if (!std::strncmp(argv[i], "+bin=", 5)) bin = argv[i] + 5;
@@ -115,6 +224,8 @@ int main(int argc, char **argv) {
       if (rand_seed == 0) rand_seed = 1;
     } else if (!std::strncmp(argv[i], "+record=", 8)) record_path = argv[i] + 8;
     else if (!std::strncmp(argv[i], "+check=", 7)) check_path = argv[i] + 7;
+    else if (!std::strncmp(argv[i], "+irqchk=", 8)) irqchk = std::atoi(argv[i] + 8) != 0;
+    else if (!std::strncmp(argv[i], "+irq_handler=", 13)) irq_handler = std::strtoull(argv[i] + 13, nullptr, 0);
     else if (!std::strncmp(argv[i], "+check_harts=", 13)) check_harts = static_cast<uint32_t>(std::strtoul(argv[i] + 13, nullptr, 0));
   }
   g_rng = rand_seed;
@@ -155,6 +266,7 @@ int main(int argc, char **argv) {
   uint64_t assert_fails = 0;
 
   HartObs obs[2];
+  IrqChk irq;
   std::vector<RetireEvent> trace;
   trace.reserve(65536);
 
@@ -354,6 +466,13 @@ int main(int argc, char **argv) {
     if (agu_resp)   obs[h].ma_resp++;
     obs[h].ma_killed += killed_cnt;
     obs[h].retired += ret_cnt;
+    if (irqchk && h == 0) {
+      auto *ex0 = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
+      auto in_handler = [&](uint64_t pc) { return pc >= irq_handler && pc < irq_handler + 8; };
+      irq.cycle(cycles, (l0_c && !in_handler(pc0)) || (l1_c && !in_handler(pc1)),
+                r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__mret_valid_o,
+                tr_v && tr_irq, unc_v, ex0->u_agu_eu__DOT__uncached_resp_valid_i);
+    }
 
     if (((check_harts >> h) & 1U) == 0U)
       return;
@@ -607,6 +726,10 @@ int main(int argc, char **argv) {
                    (long long)diff, (unsigned)exit_inflight[h]);
       assert_fails++;
     }
+  }
+  if (irqchk) {
+    irq.report();
+    assert_fails += irq.fails;
   }
   if (assert_fails != 0) {
     std::fprintf(stderr, "FAIL: %llu pipeline assertion failures\n", (unsigned long long)assert_fails);
