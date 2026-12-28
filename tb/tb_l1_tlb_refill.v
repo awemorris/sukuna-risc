@@ -55,7 +55,7 @@ module tb_l1_tlb_refill;
     .mstatus_sum_i (1'b0), .mstatus_mxr_i (1'b0),
     .lookup_valid_i (lookup_valid), .lookup_valid_nostall_i (lookup_nostall),
     .is_store_i (1'b0), .vaddr_w_i (vaddr_w),
-    .hit_o (hit), .paddr_w_o (paddr_w), .is_uncached_o (), .cached_ok_o (),
+    .hit_o (hit), .paddr_w_o (paddr_w), .is_uncached_o (), .cached_ok_o (), .fetch_ok_o (),
     .page_fault_o (page_fault), .acc_fault_o (acc_fault),
     .refill_req_o (refill_req), .refill_req_id_o (refill_id), .refill_vaddr_w_o (refill_vaddr_w),
     .refill_resp_valid_i (resp_valid), .refill_resp_id_i (resp_id),

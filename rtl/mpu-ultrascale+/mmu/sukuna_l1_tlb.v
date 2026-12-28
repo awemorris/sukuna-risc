@@ -35,6 +35,7 @@ module sukuna_l1_tlb #(
   output wire [PADDR_WIDTH-1:2] paddr_w_o,
   output wire                   is_uncached_o,
   output wire                   cached_ok_o,
+  output wire                   fetch_ok_o,
   output wire                   page_fault_o,
   output wire                   acc_fault_o,
 
@@ -59,7 +60,7 @@ module sukuna_l1_tlb #(
   // CAM Entry Storage (4 Entries; faults are NEVER cached in CAM!)
   // --------------------------------------------------------------------------
   reg [NUM_ENTRIES-1:0]      entry_valid_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  // Pre-registered per-entry ASID/Global match (DTLB includes entry_valid_q) & DDR PMA attribute
+  // Pre-registered per-entry valid-and-ASID/Global match & DDR PMA attribute
   reg [NUM_ENTRIES-1:0]      entry_asid_match_q;
   reg [NUM_ENTRIES-1:0]      entry_is_ddr_q;
 
@@ -230,6 +231,8 @@ module sukuna_l1_tlb #(
   wire                   hit_core;
   wire                   hit_w;
   wire                   cached_ok_w;
+  wire                   fetch_ok_w;
+  wire                   page_fault_w;
   wire                   dtlb_refill_id_en;
   wire                   dtlb_refill_busy_d;
 
@@ -256,27 +259,29 @@ module sukuna_l1_tlb #(
 
       (* max_fanout = 8 *) wire [NUM_ENTRIES-1:0] match_vec_i;
       wire [NUM_ENTRIES-1:0] vpn_lo_eq_vec;
+      wire [NUM_ENTRIES-1:0] entry_base_ok_vec;
       wire [NUM_ENTRIES-1:0] entry_ddr_pre;
       wire [NUM_ENTRIES-1:0] entry_flt_pre;
 
       for (i = 0; i < NUM_ENTRIES; i = i + 1) begin : gen_cam
         wire vpn_lo_eq     = (entry_vpn_q[i][23:0]  == vaddr_full[35:12]);
         wire vpn_hi_eq     = (entry_vpn_q[i][26:24] == vaddr_full[38:36]);
-        wire entry_base_ok = entry_valid_q[i] && entry_asid_match_q[i] && vpn_hi_eq;
+        wire entry_base_ok = entry_asid_match_q[i] && vpn_hi_eq;
 
         // Parallel per-entry ITLB permission check: {D(6), A(5), G(4), U(3), X(2), W(1), R(0)}
         wire e_priv_bad   = (priv_mode_i == 2'b00) ? !entry_perm_q[i][3] : entry_perm_q[i][3];
         wire e_perm_fault = !entry_perm_q[i][5] || !entry_perm_q[i][2] || e_priv_bad;
 
-        assign vpn_lo_eq_vec[i]   = vpn_lo_eq;
-        assign entry_ddr_pre[i]   = entry_base_ok && entry_is_ddr_q[i];
-        assign entry_flt_pre[i]   = entry_base_ok && e_perm_fault;
-        assign match_vec_i[i]     = entry_base_ok && vpn_lo_eq;
-        assign match_fault_vec[i] = match_vec_i[i] && e_perm_fault;
+        assign vpn_lo_eq_vec[i]     = vpn_lo_eq;
+        assign entry_base_ok_vec[i] = entry_base_ok;
+        assign entry_ddr_pre[i]     = entry_base_ok && entry_is_ddr_q[i];
+        assign entry_flt_pre[i]     = entry_base_ok && e_perm_fault;
+        assign match_vec_i[i]       = entry_base_ok && vpn_lo_eq;
+        assign match_fault_vec[i]   = match_vec_i[i] && e_perm_fault;
       end
 
       assign match_vec = match_vec_i;
-      wire tlb_hit_i = |match_vec_i;
+      wire tlb_hit_i;
 
       if (NUM_ENTRIES == 4) begin : gen_ppn_4e
         wire [PADDR_WIDTH-13:0] ppn_pair01 = ({(PADDR_WIDTH-12){match_vec_i[0]}} & entry_paddr_hi[0]) |
@@ -298,18 +303,87 @@ module sukuna_l1_tlb #(
         assign final_paddr_hi = is_bare_i ? vaddr_w_i[PADDR_WIDTH-1:12] : hit_paddr_hi_r;
       end
 
-      assign hit_core = is_bare_i || tlb_hit_i || !canonical_ok || fault_hold_match;
-      assign hit_w    = lookup_valid_nostall_i && hit_core;
-
       wire bare_ok_i = is_bare_i && bare_is_ddr;
       wire sv39_en_i = !is_bare_i && canonical_ok && !fault_hold_match;
-      if (NUM_ENTRIES == 4) begin : gen_cached_ok_4e
+      if (NUM_ENTRIES == 4) begin : gen_itlb_4e
+        wire c_hit_01;
+        wire c_hit_23;
+        wire c_flt_01;
+        wire c_flt_23;
+        (* dont_touch = "true" *) sukuna_l1_tlb_pair4_lut u_c_hit_01 (
+          .p0(entry_base_ok_vec[0]),
+          .v0(vpn_lo_eq_vec[0]),
+          .p1(entry_base_ok_vec[1]),
+          .v1(vpn_lo_eq_vec[1]),
+          .o (c_hit_01)
+        );
+        (* dont_touch = "true" *) sukuna_l1_tlb_pair4_lut u_c_hit_23 (
+          .p0(entry_base_ok_vec[2]),
+          .v0(vpn_lo_eq_vec[2]),
+          .p1(entry_base_ok_vec[3]),
+          .v1(vpn_lo_eq_vec[3]),
+          .o (c_hit_23)
+        );
+        (* dont_touch = "true" *) sukuna_l1_tlb_pair4_lut u_c_flt_01 (
+          .p0(entry_flt_pre[0]),
+          .v0(vpn_lo_eq_vec[0]),
+          .p1(entry_flt_pre[1]),
+          .v1(vpn_lo_eq_vec[1]),
+          .o (c_flt_01)
+        );
+        (* dont_touch = "true" *) sukuna_l1_tlb_pair4_lut u_c_flt_23 (
+          .p0(entry_flt_pre[2]),
+          .v0(vpn_lo_eq_vec[2]),
+          .p1(entry_flt_pre[3]),
+          .v1(vpn_lo_eq_vec[3]),
+          .o (c_flt_23)
+        );
+
+        assign tlb_hit_i = c_hit_01 || c_hit_23;
+
+        (* keep = "true" *) wire hit_other_i   = is_bare_i || !canonical_ok || fault_hold_match;
+        (* keep = "true" *) wire pf_en_i       = lookup_valid_nostall_i && !is_bare_i;
+        (* keep = "true" *) wire pf_other_i    = !canonical_ok || fault_hold_match;
+        (* keep = "true" *) wire early_ok_bare = lookup_valid_nostall_i && is_bare_i;
+        (* keep = "true" *) wire early_ok_sv39 = lookup_valid_nostall_i && !is_bare_i &&
+                                                 canonical_ok && !fault_hold_match;
+
+        assign hit_core = hit_other_i || tlb_hit_i;
+
+        (* dont_touch = "true" *) sukuna_l1_tlb_hit2_lut u_itlb_hit_o (
+          .en_i   (lookup_valid_nostall_i),
+          .other_i(hit_other_i),
+          .m0     (c_hit_01),
+          .m1     (c_hit_23),
+          .o      (hit_w)
+        );
+        (* dont_touch = "true" *) sukuna_l1_tlb_hit2_lut u_itlb_pf_o (
+          .en_i   (pf_en_i),
+          .other_i(pf_other_i),
+          .m0     (c_flt_01),
+          .m1     (c_flt_23),
+          .o      (page_fault_w)
+        );
+        (* dont_touch = "true" *) sukuna_l1_tlb_fok_lut u_itlb_fok_o (
+          .bare_i(early_ok_bare),
+          .sv39_i(early_ok_sv39),
+          .h01_i (c_hit_01),
+          .h23_i (c_hit_23),
+          .f01_i (c_flt_01),
+          .f23_i (c_flt_23),
+          .o     (fetch_ok_w)
+        );
+
         wire c_ddr_01 = (entry_ddr_pre[0] && vpn_lo_eq_vec[0]) || (entry_ddr_pre[1] && vpn_lo_eq_vec[1]);
         wire c_ddr_23 = (entry_ddr_pre[2] && vpn_lo_eq_vec[2]) || (entry_ddr_pre[3] && vpn_lo_eq_vec[3]);
-        wire c_flt_01 = (entry_flt_pre[0] && vpn_lo_eq_vec[0]) || (entry_flt_pre[1] && vpn_lo_eq_vec[1]);
-        wire c_flt_23 = (entry_flt_pre[2] && vpn_lo_eq_vec[2]) || (entry_flt_pre[3] && vpn_lo_eq_vec[3]);
         assign cached_ok_w = bare_ok_i || (sv39_en_i && (c_ddr_01 || c_ddr_23) && !(c_flt_01 || c_flt_23));
-      end else begin : gen_cached_ok_ne
+      end else begin : gen_itlb_ne
+        assign tlb_hit_i    = |match_vec_i;
+        assign hit_core     = is_bare_i || tlb_hit_i || !canonical_ok || fault_hold_match;
+        assign hit_w        = lookup_valid_nostall_i && hit_core;
+        assign page_fault_w = lookup_valid_nostall_i && !is_bare_i &&
+                              (!canonical_ok || fault_hold_match || (|match_fault_vec));
+        assign fetch_ok_w   = hit_w && !page_fault_w;
         wire c_ddr = |(entry_ddr_pre & vpn_lo_eq_vec);
         wire c_flt = |(entry_flt_pre & vpn_lo_eq_vec);
         assign cached_ok_w = bare_ok_i || (sv39_en_i && c_ddr && !c_flt);
@@ -339,7 +413,7 @@ module sukuna_l1_tlb #(
               entry_asid_match_q[ei_i] <= refill_perm_i[4] || refill_resp_asid_cur;
               entry_is_ddr_q[ei_i]     <= refill_is_ddr;
             end else begin
-              entry_asid_match_q[ei_i] <= entry_perm_q[ei_i][4] || (entry_asid_q[ei_i] == satp_asid_i);
+              entry_asid_match_q[ei_i] <= entry_valid_q[ei_i] && (entry_perm_q[ei_i][4] || (entry_asid_q[ei_i] == satp_asid_i));
             end
           end
 
@@ -583,6 +657,10 @@ module sukuna_l1_tlb #(
         assign refill_busy_d = refill_busy_keep_k || (refill_start_pre_k && !tlb_hit_d);
       end
 
+      assign page_fault_w = lookup_valid_nostall_i && !is_bare_d &&
+                            (!canonical_ok || fault_hold_match || (|match_fault_vec));
+      assign fetch_ok_w   = 1'b0;
+
       assign dtlb_refill_id_en  = refill_id_en;
       assign dtlb_refill_busy_d = refill_busy_d;
 
@@ -664,8 +742,8 @@ module sukuna_l1_tlb #(
   wire   cam_is_ddr       = |(match_vec & entry_is_ddr_q);
   assign is_uncached_o    = !(is_bare ? bare_is_ddr : cam_is_ddr);
   assign cached_ok_o      = cached_ok_w;
-  assign page_fault_o     = lookup_valid_nostall_i && !is_bare &&
-                            (!canonical_ok || fault_hold_match || (|match_fault_vec));
+  assign fetch_ok_o       = fetch_ok_w;
+  assign page_fault_o     = page_fault_w;
   assign acc_fault_o      = lookup_valid_nostall_i && !is_bare && fault_hold_match && refill_acc_fault_hold_q;
   assign refill_req_o     = refill_busy_q;
   assign refill_req_id_o  = refill_id_q;
@@ -760,6 +838,9 @@ module sukuna_l1_tlb #(
                                (refill_resp_valid_i && refill_busy_q && refill_id_ok) ? 1'b0 :
                                eq_orig_refill_start ? 1'b1 : refill_busy_q;
   wire eq_orig_hit_o        = lookup_valid_nostall_i && (is_bare || eq_orig_tlb_hit || !canonical_ok || eq_orig_fault_hold);
+  wire eq_orig_page_fault_o = lookup_valid_nostall_i && !is_bare &&
+                              (!canonical_ok || eq_orig_fault_hold || (|match_fault_vec));
+  wire eq_orig_fetch_ok_o   = (IS_ITLB != 0) ? (eq_orig_hit_o && !eq_orig_page_fault_o) : 1'b0;
 
   wire eq_cached_ok_ref = is_bare ? bare_is_ddr
                                   : (canonical_ok && !eq_orig_fault_hold && cam_is_ddr && !(|match_fault_vec));
@@ -790,11 +871,11 @@ module sukuna_l1_tlb #(
         eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
         $fatal(1, "l1_tlb fault hold metadata mismatch");
       end
+      if (entry_asid_match_q !== (entry_valid_q & eq_orig_asid_match_q)) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb entry_asid_match_q equivalence monitor failed");
+      end
       if (IS_ITLB == 0) begin
-        if (entry_asid_match_q !== (entry_valid_q & eq_orig_asid_match_q)) begin
-          eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
-          $fatal(1, "l1_tlb entry_asid_match_q equivalence monitor failed");
-        end
         if (dtlb_refill_id_en !== eq_orig_refill_id_en) begin
           eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
           $fatal(1, "l1_tlb refill_id_en equivalence monitor failed");
@@ -803,11 +884,14 @@ module sukuna_l1_tlb #(
           eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
           $fatal(1, "l1_tlb refill_busy_d equivalence monitor failed");
         end
-      end else begin
-        if (entry_asid_match_q !== eq_orig_asid_match_q) begin
-          eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
-          $fatal(1, "l1_tlb itlb entry_asid_match_q equivalence monitor failed");
-        end
+      end
+      if (page_fault_o !== eq_orig_page_fault_o) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb page_fault_o equivalence monitor failed");
+      end
+      if (fetch_ok_o !== eq_orig_fetch_ok_o) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb fetch_ok_o equivalence monitor failed");
       end
       if (fault_hold_match !== eq_orig_fault_hold) begin
         eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
@@ -945,4 +1029,42 @@ module sukuna_l1_tlb_cam_ce_lut #(
 );
   /* verilator inline_module */
   assign o = resp_vld_i && pre_i && (ptr_i == ENTRY_ID);
+endmodule
+
+// 4-input pair OR-of-ANDs cell for ITLB entry hit and fault terms
+module sukuna_l1_tlb_pair4_lut (
+  input  wire p0,
+  input  wire v0,
+  input  wire p1,
+  input  wire v1,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = (p0 && v0) || (p1 && v1);
+endmodule
+
+// 4-input ITLB hit or page-fault output cell
+module sukuna_l1_tlb_hit2_lut (
+  input  wire en_i,
+  input  wire other_i,
+  input  wire m0,
+  input  wire m1,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = en_i && (other_i || m0 || m1);
+endmodule
+
+// 6-input ITLB non-faulting fetch-valid output cell
+module sukuna_l1_tlb_fok_lut (
+  input  wire bare_i,
+  input  wire sv39_i,
+  input  wire h01_i,
+  input  wire h23_i,
+  input  wire f01_i,
+  input  wire f23_i,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = bare_i || (sv39_i && (h01_i || h23_i) && !f01_i && !f23_i);
 endmodule

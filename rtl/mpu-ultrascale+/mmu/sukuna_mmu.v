@@ -20,6 +20,7 @@ module sukuna_mmu #(
   input  wire [NUM_HARTS-1:0]                 itlb_lookup_valid_nostall_i,
   input  wire [NUM_HARTS*(VADDR_WIDTH-2)-1:0] itlb_vaddr_w_i,
   output wire [NUM_HARTS-1:0]                 itlb_hit_o,
+  output wire [NUM_HARTS-1:0]                 itlb_fetch_ok_o,
   output wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] itlb_paddr_w_o,
   output wire [NUM_HARTS-1:0]                 itlb_page_fault_o,
   output wire [NUM_HARTS-1:0]                 itlb_acc_fault_o,
@@ -129,6 +130,7 @@ module sukuna_mmu #(
         .paddr_w_o          (itlb_paddr_w_o[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .is_uncached_o      (),
         .cached_ok_o        (itlb_cached_ok_unused[h]),
+        .fetch_ok_o         (itlb_fetch_ok_o[h]),
         .page_fault_o       (itlb_page_fault_o[h]),
         .acc_fault_o        (itlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[h]),
@@ -166,6 +168,7 @@ module sukuna_mmu #(
         .paddr_w_o          (dtlb_paddr_w_o[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .is_uncached_o      (dtlb_is_uncached_o[h]),
         .cached_ok_o        (dtlb_cached_ok_o[h]),
+        .fetch_ok_o         (),
         .page_fault_o       (dtlb_page_fault_o[h]),
         .acc_fault_o        (dtlb_acc_fault_o[h]),
         .refill_req_o       (refill_req[NUM_HARTS + h]),
@@ -409,6 +412,9 @@ module sukuna_mmu #(
   always @(posedge clk_i) begin
     if (rst_ni && (refill_resp_valid !== eq_refill_resp_vld_ref)) begin
       $fatal(1, "sukuna_mmu refill_resp_valid mismatch");
+    end
+    if (rst_ni && (itlb_fetch_ok_o !== (itlb_hit_o & ~itlb_page_fault_o))) begin
+      $fatal(1, "sukuna_mmu itlb_fetch_ok_o mismatch");
     end
   end
 `endif

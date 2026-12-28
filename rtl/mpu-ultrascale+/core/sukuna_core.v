@@ -79,6 +79,7 @@ module sukuna_core #(
   wire [NUM_HARTS-1:0]                 itlb_req_valid_nostall;
   wire [NUM_HARTS*(VADDR_WIDTH-2)-1:0] itlb_vaddr_w;
   wire [NUM_HARTS-1:0]                 itlb_hit;
+  wire [NUM_HARTS-1:0]                 itlb_fetch_ok;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] itlb_paddr_w;
   wire [NUM_HARTS-1:0]                 itlb_fault;
   wire [NUM_HARTS-1:0]                 itlb_acc_fault;
@@ -92,7 +93,7 @@ module sukuna_core #(
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1i_paddr_w;
   wire [NUM_HARTS-1:0]                 l1i_resp_valid;
   wire [NUM_HARTS*64-1:0]              l1i_inst;
-  wire [NUM_HARTS*5-1:0]               l1i_meta;
+  wire [NUM_HARTS*7-1:0]               l1i_meta;
   wire [NUM_HARTS-1:0]                 l1i_err;
   wire [NUM_HARTS-1:0]                 l1i_miss;
   wire [NUM_HARTS-1:0]                 l1i_is_miss;
@@ -257,6 +258,7 @@ module sukuna_core #(
         .itlb_req_valid_nostall_o(itlb_req_valid_nostall[h]),
         .itlb_vaddr_w_o        (itlb_vaddr_w[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .itlb_hit_i            (itlb_hit[h]),
+        .itlb_fetch_ok_i       (itlb_fetch_ok[h]),
         .itlb_paddr_w_i        (itlb_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .itlb_fault_i          (itlb_fault[h]),
         .itlb_acc_fault_i      (itlb_acc_fault[h]),
@@ -269,7 +271,7 @@ module sukuna_core #(
         .l1i_paddr_w_o         (l1i_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1i_resp_valid_i      (l1i_resp_valid[h]),
         .l1i_inst_i            (l1i_inst[h*64 +: 64]),
-        .l1i_meta_i            (l1i_meta[h*5 +: 5]),
+        .l1i_meta_i            (l1i_meta[h*7 +: 7]),
         .l1i_err_i             (l1i_err[h]),
         .l1i_miss_i            (l1i_miss[h]),
         .l1i_is_miss_i         (l1i_is_miss[h]),
@@ -357,6 +359,7 @@ module sukuna_core #(
     .itlb_lookup_valid_nostall_i(itlb_req_valid_nostall),
     .itlb_vaddr_w_i       (itlb_vaddr_w),
     .itlb_hit_o           (itlb_hit),
+    .itlb_fetch_ok_o      (itlb_fetch_ok),
     .itlb_paddr_w_o       (itlb_paddr_w),
     .itlb_page_fault_o    (itlb_fault),
     .itlb_acc_fault_o     (itlb_acc_fault),

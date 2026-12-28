@@ -36,6 +36,7 @@ module sukuna_stage_if1 #(
   output wire                   itlb_req_valid_nostall_o,
   output wire [VADDR_WIDTH-1:2] itlb_vaddr_w_o,
   input  wire                   itlb_hit_i,
+  input  wire                   itlb_fetch_ok_i,
   input  wire [PADDR_WIDTH-1:2] itlb_paddr_w_i,
   input  wire                   itlb_fault_i,
   input  wire                   itlb_acc_fault_i,
@@ -76,9 +77,11 @@ module sukuna_stage_if1 #(
   assign itlb_req_valid_nostall_o = req_active_nostall;
   assign itlb_vaddr_w_o           = pc_q[VADDR_WIDTH-1:2];
 
-  // L1I cache read request (suppressed on ITLB page fault!)
-  assign l1i_req_valid_o  = itlb_hit_i && !itlb_fault_i && req_active_nostall;
+  // L1I cache read request (suppressed on ITLB page fault)
+  assign l1i_req_valid_o  = itlb_fetch_ok_i;
   assign l1i_paddr_w_o    = itlb_paddr_w_i;
+
+  wire if1_flt_ce = flush_i || (l1i_miss_i ? !miss_saved_q : stall_n_i);
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -107,10 +110,13 @@ module sukuna_stage_if1 #(
       end
 
       // IF1 output registers (lockstep with L1I Stage-2 req_valid_q / BRAM-Hold)
+      if (if1_flt_ce) begin
+        if1_fault_o     <= itlb_fault_i;
+        if1_acc_fault_o <= itlb_acc_fault_i;
+      end
+
       if (flush_i) begin
         if1_valid_o     <= 1'b0;
-        if1_fault_o     <= 1'b0;
-        if1_acc_fault_o <= 1'b0;
         miss_saved_q    <= l1i_miss_i;
       end else if (l1i_miss_i) begin
         if (!miss_saved_q) begin
@@ -118,15 +124,11 @@ module sukuna_stage_if1 #(
           if1_valid_o     <= 1'b1;
           if1_pc_o        <= miss_target_pc;
           if1_odd_o       <= miss_target_odd;
-          if1_fault_o     <= 1'b0;
-          if1_acc_fault_o <= 1'b0;
         end
       end else if (stall_n_i) begin
-        if1_valid_o     <= itlb_hit_i && req_active_nostall;
+        if1_valid_o     <= itlb_hit_i;
         if1_pc_o        <= pc_q;
         if1_odd_o       <= pend_odd_q;
-        if1_fault_o     <= itlb_hit_i && itlb_fault_i && req_active_nostall;
-        if1_acc_fault_o <= itlb_hit_i && itlb_acc_fault_i && req_active_nostall;
       end
 
       if (!itlb_miss_q && stall_n_i) begin
@@ -163,8 +165,23 @@ module sukuna_stage_if1 #(
   wire _unused = &{1'b0, _unused_hart, stall_i, if2_stall_req_i, 1'b0};
 
 `ifndef SYNTHESIS
-  wire orig_req_active    = rst_ni && !flush_i && !stall_i && !l1i_miss_i && !wfi_sleep_i && !itlb_miss_q;
-  wire orig_l1i_req_valid = itlb_hit_i && !itlb_fault_i && orig_req_active;
+  wire orig_req_active       = rst_ni && !flush_i && !stall_i && !l1i_miss_i && !wfi_sleep_i && !itlb_miss_q;
+  wire orig_l1i_req_valid    = itlb_hit_i && !itlb_fault_i && orig_req_active;
+  wire orig_l1i_req_nostall  = itlb_hit_i && !itlb_fault_i && req_active_nostall;
+  wire orig_if1_valid_d      = flush_i ? 1'b0 :
+                               l1i_miss_i ? (!miss_saved_q ? 1'b1 : if1_valid_o) :
+                               stall_n_i ? (itlb_hit_i && req_active_nostall) : if1_valid_o;
+  wire new_if1_valid_d       = flush_i ? 1'b0 :
+                               l1i_miss_i ? (!miss_saved_q ? 1'b1 : if1_valid_o) :
+                               stall_n_i ? itlb_hit_i : if1_valid_o;
+  wire orig_if1_fault_d      = flush_i ? 1'b0 :
+                               l1i_miss_i ? (!miss_saved_q ? 1'b0 : if1_fault_o) :
+                               stall_n_i ? (itlb_hit_i && itlb_fault_i && req_active_nostall) : if1_fault_o;
+  wire new_if1_fault_d       = if1_flt_ce ? itlb_fault_i : if1_fault_o;
+  wire orig_if1_acc_fault_d  = flush_i ? 1'b0 :
+                               l1i_miss_i ? (!miss_saved_q ? 1'b0 : if1_acc_fault_o) :
+                               stall_n_i ? (itlb_hit_i && itlb_acc_fault_i && req_active_nostall) : if1_acc_fault_o;
+  wire new_if1_acc_fault_d   = if1_flt_ce ? itlb_acc_fault_i : if1_acc_fault_o;
   always @(posedge clk_i) begin
     if (rst_ni) begin
       if (stall_n_i !== !stall_i) begin
@@ -172,6 +189,18 @@ module sukuna_stage_if1 #(
       end
       if (req_active !== orig_req_active) begin
         $fatal(1, "stage_if1: req_active mismatch");
+      end
+      if (l1i_req_valid_o !== orig_l1i_req_nostall) begin
+        $fatal(1, "stage_if1: l1i_req_valid_o mismatch");
+      end
+      if (new_if1_valid_d !== orig_if1_valid_d) begin
+        $fatal(1, "stage_if1: if1_valid_o next-state mismatch");
+      end
+      if (new_if1_fault_d !== orig_if1_fault_d) begin
+        $fatal(1, "stage_if1: if1_fault_o next-state mismatch");
+      end
+      if (new_if1_acc_fault_d !== orig_if1_acc_fault_d) begin
+        $fatal(1, "stage_if1: if1_acc_fault_o next-state mismatch");
       end
       if (!stall_i && !l1i_miss_i && (l1i_req_valid_o !== orig_l1i_req_valid)) begin
         $fatal(1, "stage_if1: l1i_req_valid_o mismatch when advancing");

@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd retire-drain retire-irqlat retire-litmus retire-turns mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self run-rand retire-test-rand retire-directed-rand lockstep-top-rand run-rand-base retire-test-rand-base retire-directed-rand-base lockstep-top-rand-base mid-reset-test iverilog-xprop
+.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill ptw-directed retire-test retire-directed retire-rnd retire-drain retire-irqlat retire-litmus retire-turns mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self run-rand retire-test-rand retire-directed-rand lockstep-top-rand run-rand-base retire-test-rand-base retire-directed-rand-base lockstep-top-rand-base mid-reset-test iverilog-xprop
 
 all: run fp-check
 
@@ -72,6 +72,16 @@ $(WORK)/obj_l1_tlb_refill/Vtb_l1_tlb_refill: tb_l1_tlb_refill.v $(DUT_SRCS)
 
 l1-tlb-refill: $(WORK)/obj_l1_tlb_refill/Vtb_l1_tlb_refill
 	$(WORK)/obj_l1_tlb_refill/Vtb_l1_tlb_refill
+
+$(WORK)/obj_ptw_directed/Vtb_ptw_directed: tb_ptw_directed.v $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --binary --timing -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING --assert \
+	  -I$(MPU)/include -y $(MPU)/mmu -y $(MPU)/core $(LIBY) \
+	  --top-module tb_ptw_directed --Mdir $(WORK)/obj_ptw_directed \
+	  tb_ptw_directed.v
+
+ptw-directed: $(WORK)/obj_ptw_directed/Vtb_ptw_directed
+	$(WORK)/obj_ptw_directed/Vtb_ptw_directed
 
 run: $(WORK)/obj_audit/Vsukuna_top $(WORK)/obj_plic/Vsukuna_plic $(WORK)/obj_l2_scrub/Vtb_l2_reset_scrub $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
 	@echo "=== [1/8] audit_suite (normal AXI4) ==="
@@ -371,7 +381,7 @@ $(WORK)/ex_lu_wait_directed.bin: sw/ex_lu_wait_directed.S sw/link.ld
 
 DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed ma4_directed \
                   fp_overtake_directed instret_directed l1i_flush_refill_directed branch_lu_directed \
-                  instret_2hart_directed branch_l1i_directed
+                  instret_2hart_directed branch_l1i_directed mmu_2hart_directed
 
 $(WORK)/fp_overtake_2hart.bin: sw/fp_overtake_directed.S sw/link.ld
 	@mkdir -p $(WORK)
