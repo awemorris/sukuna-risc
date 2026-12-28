@@ -263,6 +263,8 @@ module sukuna_mmu #(
   wire [1:0]             l2_ptw_req_hart_id;
   wire [XLEN-1:0]        l2_ptw_req_satp;
   wire [VADDR_WIDTH-1:0] l2_ptw_req_vaddr;
+  wire                   l2_ptw_req_canonical_ok;
+  wire                   l2_ptw_req_satp_oob;
   wire                   ptw_req_ready;
 
   wire                   ptw_resp_valid;
@@ -293,11 +295,13 @@ module sukuna_mmu #(
     .resp_perm_o        (l2_resp_perm),
     .resp_fault_o       (l2_resp_fault),
     .resp_acc_fault_o   (l2_resp_acc_fault),
-    .ptw_req_valid_o    (l2_ptw_req_valid),
-    .ptw_req_hart_id_o  (l2_ptw_req_hart_id),
-    .ptw_req_satp_o     (l2_ptw_req_satp),
-    .ptw_req_vaddr_o    (l2_ptw_req_vaddr),
-    .ptw_req_ready_i    (ptw_req_ready),
+    .ptw_req_valid_o        (l2_ptw_req_valid),
+    .ptw_req_hart_id_o      (l2_ptw_req_hart_id),
+    .ptw_req_satp_o         (l2_ptw_req_satp),
+    .ptw_req_vaddr_o        (l2_ptw_req_vaddr),
+    .ptw_req_canonical_ok_o (l2_ptw_req_canonical_ok),
+    .ptw_req_satp_oob_o     (l2_ptw_req_satp_oob),
+    .ptw_req_ready_i        (ptw_req_ready),
     .ptw_resp_valid_i   (ptw_resp_valid),
     .ptw_resp_hart_id_i (ptw_resp_hart_id),
     .ptw_resp_paddr_i   (ptw_resp_paddr),
@@ -317,11 +321,13 @@ module sukuna_mmu #(
   ) u_ptw (
     .clk_i            (clk_i),
     .rst_ni           (rst_ni),
-    .req_valid_i      (l2_ptw_req_valid),
-    .req_hart_id_i    (l2_ptw_req_hart_id),
-    .req_satp_i       (l2_ptw_req_satp),
-    .req_vaddr_i      (l2_ptw_req_vaddr),
-    .req_ready_o      (ptw_req_ready),
+    .req_valid_i        (l2_ptw_req_valid),
+    .req_hart_id_i      (l2_ptw_req_hart_id),
+    .req_satp_i         (l2_ptw_req_satp),
+    .req_vaddr_i        (l2_ptw_req_vaddr),
+    .req_canonical_ok_i (l2_ptw_req_canonical_ok),
+    .req_satp_oob_i     (l2_ptw_req_satp_oob),
+    .req_ready_o        (ptw_req_ready),
     .resp_valid_o     (ptw_resp_valid),
     .resp_hart_id_o   (ptw_resp_hart_id),
     .resp_paddr_o     (ptw_resp_paddr),

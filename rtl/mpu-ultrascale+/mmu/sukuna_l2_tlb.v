@@ -38,6 +38,8 @@ module sukuna_l2_tlb #(
   output reg  [1:0]             ptw_req_hart_id_o, /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [XLEN-1:0]        ptw_req_satp_o,    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   output reg  [VADDR_WIDTH-1:0] ptw_req_vaddr_o,   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  output reg                    ptw_req_canonical_ok_o,
+  output reg                    ptw_req_satp_oob_o,
   input  wire                   ptw_req_ready_i,
   input  wire                   ptw_resp_valid_i,
   input  wire [1:0]             ptw_resp_hart_id_i,
@@ -221,22 +223,26 @@ module sukuna_l2_tlb #(
       resp_perm_o       <= 7'd0;
       resp_fault_o      <= 1'b0;
       resp_acc_fault_o  <= 1'b0;
-      ptw_req_valid_o   <= 1'b0;
-      ptw_req_hart_id_o <= 2'd0;
-      ptw_req_satp_o    <= {XLEN{1'b0}};
-      ptw_req_vaddr_o   <= {VADDR_WIDTH{1'b0}};
-      ram_wen           <= {NUM_WAYS{1'b0}};
-      ram_waddr         <= 6'd0;
-      ram_wdata         <= {ENTRY_WIDTH{1'b0}};
+      ptw_req_valid_o        <= 1'b0;
+      ptw_req_hart_id_o      <= 2'd0;
+      ptw_req_satp_o         <= {XLEN{1'b0}};
+      ptw_req_vaddr_o        <= {VADDR_WIDTH{1'b0}};
+      ptw_req_canonical_ok_o <= 1'b0;
+      ptw_req_satp_oob_o     <= 1'b0;
+      ram_wen                <= {NUM_WAYS{1'b0}};
+      ram_waddr              <= 6'd0;
+      ram_wdata              <= {ENTRY_WIDTH{1'b0}};
     end else begin
       resp_valid_o    <= 1'b0;
       ram_wen         <= {NUM_WAYS{1'b0}};
       ptw_req_valid_o <= 1'b0;
 
       // Capture output payloads unconditionally; valid flags qualify delivery
-      ptw_req_hart_id_o <= hart_id_q;
-      ptw_req_satp_o    <= satp_q;
-      ptw_req_vaddr_o   <= vaddr_q;
+      ptw_req_hart_id_o      <= hart_id_q;
+      ptw_req_satp_o         <= satp_q;
+      ptw_req_vaddr_o        <= vaddr_q;
+      ptw_req_canonical_ok_o <= (vaddr_q[63:38] == {26{vaddr_q[38]}});
+      ptw_req_satp_oob_o     <= (satp_q[43:PADDR_WIDTH-12] != {(56-PADDR_WIDTH){1'b0}});
       resp_satp_mode_o  <= satp_mode_q;
       resp_asid_o       <= asid_q;
       resp_hart_id_o    <= (state_q == S_PTW_WAIT) ? ptw_resp_hart_id_i   : hart_id_q;
@@ -405,9 +411,11 @@ module sukuna_l2_tlb #(
       end
       if (ptw_req_valid_o) begin
         eq_l2_ptw_checks_q <= eq_l2_ptw_checks_q + 64'd1;
-        if (ptw_req_hart_id_o !== eq_ptw_hart_id_q ||
-            ptw_req_satp_o    !== eq_ptw_satp_q    ||
-            ptw_req_vaddr_o   !== eq_ptw_vaddr_q) begin
+        if (ptw_req_hart_id_o      !== eq_ptw_hart_id_q ||
+            ptw_req_satp_o         !== eq_ptw_satp_q    ||
+            ptw_req_vaddr_o        !== eq_ptw_vaddr_q   ||
+            ptw_req_canonical_ok_o !== (eq_ptw_vaddr_q[63:38] == {26{eq_ptw_vaddr_q[38]}}) ||
+            ptw_req_satp_oob_o     !== (eq_ptw_satp_q[43:PADDR_WIDTH-12] != {(56-PADDR_WIDTH){1'b0}})) begin
           eq_l2_mismatches_q <= eq_l2_mismatches_q + 64'd1;
           $fatal(1, "l2_tlb ptw_req payload mismatch");
         end
