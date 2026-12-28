@@ -10,6 +10,7 @@
 // Architecture Parameters
 `define XLEN              64
 `define VADDR_WIDTH       64
+`define SUKUNA_BLOCK_RESET_PORTS 1
 
 `ifndef PADDR_WIDTH
 `define PADDR_WIDTH       40

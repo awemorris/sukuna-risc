@@ -20,6 +20,11 @@ module sukuna_core #(
 )(
   input  wire                                 clk_i,
   input  wire                                 rst_ni,
+  input  wire [NUM_HARTS-1:0]                 hart_rst_ni,
+  input  wire [NUM_HARTS-1:0]                 l1i_rst_ni,
+  input  wire [NUM_HARTS-1:0]                 l1d_rst_ni,
+  input  wire                                 mmu_rst_ni,
+  input  wire                                 fpu_rst_ni,
 
   // Interrupts & Global Timer from Interrupt Subsystem
   input  wire [NUM_HARTS-1:0]                 meip_i,
@@ -184,7 +189,7 @@ module sukuna_core #(
     .MUL_LAT  (FP_MUL_LAT)
   ) u_shared_fp_pipe (
     .clk_i        (clk_i),
-    .rst_ni       (rst_ni),
+    .rst_ni       (fpu_rst_ni),
     .req_valid_i  (fp_req_valid),
     .req_ready_o  (fp_req_ready),
     .req_block_i  (fp_req_block),
@@ -231,7 +236,7 @@ module sukuna_core #(
         .RESET_PC   (RESET_PC)
       ) u_thread (
         .clk_i                 (clk_i),
-        .rst_ni                (rst_ni),
+        .rst_ni                (hart_rst_ni[h]),
         .meip_i                (meip_i[h]),
         .seip_i                (seip_i[h]),
         .mtip_i                (mtip_i[h]),
@@ -343,7 +348,7 @@ module sukuna_core #(
     .XLEN       (XLEN)
   ) u_mmu (
     .clk_i                (clk_i),
-    .rst_ni               (rst_ni),
+    .rst_ni               (mmu_rst_ni),
     .itlb_lookup_valid_i  (itlb_req_valid),
     .itlb_lookup_valid_nostall_i(itlb_req_valid_nostall),
     .itlb_vaddr_w_i       (itlb_vaddr_w),
@@ -387,6 +392,8 @@ module sukuna_core #(
   ) u_l1_subsys (
     .clk_i                (clk_i),
     .rst_ni               (rst_ni),
+    .l1i_rst_ni           (l1i_rst_ni),
+    .l1d_rst_ni           (l1d_rst_ni),
     .fetch_req_valid_i    (l1i_req_valid),
     .fetch_adv_en_i       (l1i_adv_en),
     .fetch_flush_i        (l1i_flush),

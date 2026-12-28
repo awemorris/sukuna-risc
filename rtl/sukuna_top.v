@@ -98,22 +98,52 @@ module sukuna_top #(
     .q    (sync_rst_n)
   );
 
-  // 2-level replicable reset pipeline tree: ASYNC_REG on am_sync prevents Vivado
-  // from duplicating u_rst_sync/s2 directly; core_rst_l1_q distributes s2 to
-  // regional clusters of core_rst_pipe_q leaf replicas for 400 MHz closure.
-  (* max_fanout = 64 *) reg core_rst_l1_q;
-  (* max_fanout = 64 *) reg core_rst_pipe_q;
+  // 2-level registered reset tree: core_rst_l1_q drives one leaf FF per block.
+  // All leaf FFs assert asynchronously and deassert on the same clock edge.
+  (* dont_touch = "true" *) reg                 core_rst_l1_q;
+  (* dont_touch = "true" *) reg                 core_rst_pipe_unc_q;
+  (* dont_touch = "true" *) reg                 core_rst_pipe_int_q;
+  (* dont_touch = "true" *) reg                 core_rst_pipe_l2_q;
+  (* dont_touch = "true" *) reg                 core_rst_pipe_biu_q;
+  (* dont_touch = "true" *) reg                 core_rst_pipe_core_q;
+`ifdef SUKUNA_BLOCK_RESET_PORTS
+  (* dont_touch = "true" *) reg [NUM_HARTS-1:0] core_rst_pipe_hart_q;
+  (* dont_touch = "true" *) reg [NUM_HARTS-1:0] core_rst_pipe_l1i_q;
+  (* dont_touch = "true" *) reg [NUM_HARTS-1:0] core_rst_pipe_l1d_q;
+  (* dont_touch = "true" *) reg                 core_rst_pipe_mmu_q;
+  (* dont_touch = "true" *) reg                 core_rst_pipe_fpu_q;
+`endif
   always @(posedge clk_i or negedge core_rst_raw_n) begin
     if (!core_rst_raw_n) begin
-      core_rst_l1_q   <= 1'b0;
-      core_rst_pipe_q <= 1'b0;
+      core_rst_l1_q        <= 1'b0;
+      core_rst_pipe_unc_q  <= 1'b0;
+      core_rst_pipe_int_q  <= 1'b0;
+      core_rst_pipe_l2_q   <= 1'b0;
+      core_rst_pipe_biu_q  <= 1'b0;
+      core_rst_pipe_core_q <= 1'b0;
+`ifdef SUKUNA_BLOCK_RESET_PORTS
+      core_rst_pipe_hart_q <= {NUM_HARTS{1'b0}};
+      core_rst_pipe_l1i_q  <= {NUM_HARTS{1'b0}};
+      core_rst_pipe_l1d_q  <= {NUM_HARTS{1'b0}};
+      core_rst_pipe_mmu_q  <= 1'b0;
+      core_rst_pipe_fpu_q  <= 1'b0;
+`endif
     end else begin
-      core_rst_l1_q   <= sync_rst_n;
-      core_rst_pipe_q <= core_rst_l1_q;
+      core_rst_l1_q        <= sync_rst_n;
+      core_rst_pipe_unc_q  <= core_rst_l1_q;
+      core_rst_pipe_int_q  <= core_rst_l1_q;
+      core_rst_pipe_l2_q   <= core_rst_l1_q;
+      core_rst_pipe_biu_q  <= core_rst_l1_q;
+      core_rst_pipe_core_q <= core_rst_l1_q;
+`ifdef SUKUNA_BLOCK_RESET_PORTS
+      core_rst_pipe_hart_q <= {NUM_HARTS{core_rst_l1_q}};
+      core_rst_pipe_l1i_q  <= {NUM_HARTS{core_rst_l1_q}};
+      core_rst_pipe_l1d_q  <= {NUM_HARTS{core_rst_l1_q}};
+      core_rst_pipe_mmu_q  <= core_rst_l1_q;
+      core_rst_pipe_fpu_q  <= core_rst_l1_q;
+`endif
     end
   end
-
-  wire core_rst_n = core_rst_pipe_q;
 
   // Interrupt & global timer routing wires
   wire [NUM_HARTS-1:0] meip;
@@ -211,7 +241,7 @@ module sukuna_top #(
     .PADDR_WIDTH(PADDR_WIDTH)
   ) u_uncached_ctrl (
     .clk_i            (clk_i),
-    .rst_ni           (core_rst_n),
+    .rst_ni           (core_rst_pipe_unc_q),
     .core_req_valid_i (uncached_core_req_valid),
     .core_req_write_i (uncached_core_req_write),
     .core_req_op_i    (uncached_core_req_op),
@@ -254,7 +284,7 @@ module sukuna_top #(
     .XLEN       (XLEN)
   ) u_interrupt_subsys (
     .clk_i            (clk_i),
-    .rst_ni           (core_rst_n),
+    .rst_ni           (core_rst_pipe_int_q),
     .ext_irq_i        (ext_irq_i),
     .mmio_req_valid_i (mmio_req_valid),
     .mmio_req_write_i (mmio_req_write),
@@ -283,7 +313,14 @@ module sukuna_top #(
     .RESET_PC       (RESET_PC)
   ) u_core (
     .clk_i           (clk_i),
-    .rst_ni          (core_rst_n),
+    .rst_ni          (core_rst_pipe_core_q),
+`ifdef SUKUNA_BLOCK_RESET_PORTS
+    .hart_rst_ni     (core_rst_pipe_hart_q),
+    .l1i_rst_ni      (core_rst_pipe_l1i_q),
+    .l1d_rst_ni      (core_rst_pipe_l1d_q),
+    .mmu_rst_ni      (core_rst_pipe_mmu_q),
+    .fpu_rst_ni      (core_rst_pipe_fpu_q),
+`endif
     .meip_i          (meip),
     .seip_i          (seip),
     .mtip_i          (mtip),
@@ -324,7 +361,7 @@ module sukuna_top #(
     .CACHE_LINE_BITS(CACHE_LINE_BITS)
   ) u_l2_cache (
     .clk_i           (clk_i),
-    .rst_ni          (core_rst_n),
+    .rst_ni          (core_rst_pipe_l2_q),
     .req_valid_i     (l2_req_valid),
     .req_write_i     (l2_req_write),
     .req_cbo_op_i    (l2_req_cbo_op),
@@ -363,7 +400,7 @@ module sukuna_top #(
     .CACHE_LINE_BITS(CACHE_LINE_BITS)
   ) u_biu_axi4 (
     .clk_i           (clk_i),
-    .rst_ni          (core_rst_n),
+    .rst_ni          (core_rst_pipe_biu_q),
     .mem_req_valid_i (mem_req_valid),
     .mem_req_write_i (mem_req_write),
     .mem_req_paddr_w_i(mem_req_paddr_w),
