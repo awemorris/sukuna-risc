@@ -202,6 +202,10 @@ round:
     li   s5, 0x02000000
     li   s6, 0
 #endif
+    li   t2, 0                     /* run the lines behind the loop first: */
+    j    behind                    /* a fetch past its end must not miss   */
+warmed:                            /* in the L1I once hart 1 stores        */
+    li   t2, 1
     sd   t0, 0(s2)                 /* release hart 1 */
     li   t1, 500
 1:  addi t1, t1, -1
@@ -294,7 +298,14 @@ ipi:
 #endif
     addi s0, s0, -1
     bnez s0, loop
-    j    good
+behind:
+    .rept 32
+    nop
+    .endr
+    .balign 64                     /* the end of hart 0, in one line */
+    beqz t2, warmed
+    sd   zero, 8(s11)
+9:  j    9b
 
     .balign 64
 slot:
@@ -306,6 +317,9 @@ slot:
 other:
     ld   t1, 0(s2)
     beqz t1, other
+    li   t1, 1500                  /* hart 0 runs a few rounds: its code is */
+9:  addi t1, t1, -1                /* then in the L1I when the stores start */
+    bnez t1, 9b
 #if K == 3
     li   s5, 0x02000000
     li   s6, 0

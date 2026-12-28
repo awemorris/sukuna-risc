@@ -124,27 +124,40 @@ machine:
     addi s0, s0, -1
     bnez s0, loop
 
-    bnez s10, report
+    /* A fetch past the end of the loop must not miss in the L1I once hart 1
+       stores: the lines behind the loop are run in the warm up */
+report:
+    beqz s10, pad
+    sd   s1, 0(s11)
+    sd   zero, 8(s11)
+3:  j    3b
+pad:
+    .rept 32
+    nop
+    .endr
     li   s10, 1
     li   s0, ROUNDS
     li   s1, 0
     lla  s5, cold_lines
     li   s6, 256
+    li   t1, 1000
     sd   t0, 0(s2)                 /* release hart 1 */
-    li   t1, 300
-2:  addi t1, t1, -1
-    bnez t1, 2b
-    j    loop
+    j    delay
 
-report:
-    sd   s1, 0(s11)
-    sd   zero, 8(s11)
-3:  j    3b
+    /* in one line: a fetch past the jump stays in it */
+    .balign 64
+delay:
+    addi t1, t1, -1
+    bnez t1, delay
+    j    loop
 
     .balign 64
 aggressor:
     ld   t1, 0(s2)
     beqz t1, aggressor
+    li   t1, 200                   /* hart 0 fetches its code first */
+1:  addi t1, t1, -1
+    bnez t1, 1b
 #if A == 0
 4:  wfi
     j    4b
