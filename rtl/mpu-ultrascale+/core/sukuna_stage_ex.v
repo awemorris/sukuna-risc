@@ -600,7 +600,9 @@ module sukuna_stage_ex #(
   wire fp_fs_exc   = m_valid && (m_is_fp || m_is_fp_mem) && fp_fs_off;
   wire [2:0] eff_fp_rm = m_fp_uses_rm ? fcsr_frm_i : m_mem_op[2:0];
   wire fp_rm_exc   = m_valid && m_fp_uses_rm && (fcsr_frm_i >= 3'd5);
-  wire is_fp_op    = m_valid && m_is_fp && !fp_fs_off && !fp_rm_exc;
+  (* keep = "true" *) wire l0_fp_go = l0_is_fp_i && !fp_off_i && !(l0_fp_uses_rm_i && frm_bad_i);
+  (* keep = "true" *) wire l1_fp_go = l1_is_fp_i && !fp_off_i && !(l1_fp_uses_rm_i && frm_bad_i);
+  wire is_fp_op    = m_valid && (slot1_is_older_i ? l1_fp_go : l0_fp_go);
 
   // FPU requests wait in a two-entry queue, q0 first; q1 moves up when q0 is
   // taken.  An operation that writes an FP register (F) leaves EX when it is
@@ -1827,9 +1829,14 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] orig_fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data     :
                                      (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? orig_eff_ma_wb3 : l1_src2_i;
   wire [2:0]      orig_sh_amt_hi   = {!m_is_word && m_src2[5], m_src2[4:3]};
+  wire            orig_is_fp_op    = m_valid && m_is_fp && !fp_fs_off && !fp_rm_exc;
 
   always @(posedge clk_i) begin
     if (rst_ni) begin
+      if (is_fp_op !== orig_is_fp_op) begin
+        $display("ERROR [stage_ex]: is_fp_op=%b exp=%b", is_fp_op, orig_is_fp_op);
+        $fatal(1, "stage_ex is_fp_op equivalence failed");
+      end
       if ((ma_cap_vld_s0_q !== ma_cap_vld_q) || (ma_cap_vld_s1_q !== ma_cap_vld_q) ||
           (ma_cap_vld_s2_q !== ma_cap_vld_q) || (ma_cap_vld_s3_q !== ma_cap_vld_q) ||
           (ma_cap_vld_b_s0_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s1_q !== ma_cap_vld_q[3:0]) ||
