@@ -374,21 +374,19 @@ module sukuna_l1d_cache #(
   wire idle_store_done   = sbuf_push && !req_is_atomic;
   wire amo_drain_done    = (state_q == S_AMO_DRAIN) && sbuf_empty && !wr_pipe_busy_q;
 
-  // Separate local FF terms from late l1d_cancel_req_i
-  wire store_no_cancel = (state_q == S_IDLE) && req_valid_q && req_write_q &&
-                         !sbuf_full && !req_is_atomic && !l1d_err_kill_now;
-  (* keep = "true" *) wire load_can_complete_k = load_can_complete;
-  (* keep = "true" *) wire early_cap_en_k      = !req_valid_q || refill_done_q || amo_drain_done ||
-                                                 (store_no_cancel && !spec_in_req_q);
-  (* keep = "true" *) wire store_spec_k        = store_no_cancel && spec_in_req_q;
-  (* keep = "true" *) wire store_cancel_ok_k   = store_spec_k && !l1d_cancel_req_i;
-  (* keep = "true" *) wire req_done_nocan_k    = refill_done_q || amo_drain_done || store_no_cancel;
-  (* keep = "true" *) wire mem_done_no_hit_k   = ((state_q == S_IDLE) && req_valid_q && req_write_q &&
-                                                  !sbuf_full && !req_is_atomic) ||
-                                                 refill_done_q || amo_drain_done;
-  (* keep = "true" *) wire miss_no_cancel_k    = (state_q == S_IDLE) && req_valid_q && !req_write_q &&
-                                                 (!req_is_atomic || atomic_ready) && !l1d_err_kill_now;
-  (* keep = "true" *) wire miss_pre_k          = miss_no_cancel_k && !(l1d_cancel_req_i && spec_in_req_q);
+  // Local FF completion terms (l1d_cancel_req_i enters only at state_q/req_valid_q/sbuf_push)
+  wire store_no_cancel      = (state_q == S_IDLE) && req_valid_q && req_write_q &&
+                              !sbuf_full && !req_is_atomic && !l1d_err_kill_now;
+  wire req_done_nocan       = refill_done_q || amo_drain_done || store_no_cancel;
+  wire mem_done_no_hit      = ((state_q == S_IDLE) && req_valid_q && req_write_q &&
+                               !sbuf_full && !req_is_atomic) ||
+                              refill_done_q || amo_drain_done;
+  // Request FF capture enable omits cancel/err_kill because req_valid_q clears on that edge
+  wire cap_base             = !req_valid_q || mem_done_no_hit;
+  wire idle_to_amo_nocan    = (state_q == S_IDLE) && req_valid_q && req_write_q &&
+                              !sbuf_full && req_is_atomic && !l1d_err_kill_now;
+  wire miss_no_cancel       = (state_q == S_IDLE) && req_valid_q && !req_write_q &&
+                              (!req_is_atomic || atomic_ready) && !l1d_err_kill_now;
 
   wire req_complete_no_cancel;
   wire mem_done_w;
@@ -397,9 +395,7 @@ module sukuna_l1d_cache #(
   wire req_cap_en_wd0;
   wire req_cap_en_wd1;
   wire [WAYS-1:0] req_cap_en_tag;
-  wire demand_miss_fsm;
-  wire demand_miss_refill;
-  wire demand_miss = demand_miss_fsm;
+  wire idle_to_refill_nocan;
 
   genvar r;
   generate
@@ -426,7 +422,7 @@ module sukuna_l1d_cache #(
             .i2(way_tg[w][7]),
             .i3(way_tg[w][8]),
             .i4(way_tg[w][9]),
-            .i5(load_can_complete_k),
+            .i5(load_can_complete),
             .o (load_tag_b_r[r*2 + w])
           );
         end
@@ -453,65 +449,59 @@ module sukuna_l1d_cache #(
         assign way_hit[w] = tag_a_hit[w] && tag_b_hit[w];
       end
 
-      // Independent 6-input LUT per request-FF CE group (Region 0: tag copies,
+      // Independent 5-input LUT per request-FF CE group (Region 0: tag copies,
       // Region 1: address/control/completion, Region 2: write data)
-      (* dont_touch = "true" *) sukuna_l1d_ce_lut u_ce_tag0 (
-        .early_i(early_cap_en_k),
-        .store_i(store_cancel_ok_k),
-        .w0_a_i (tag_a_r[0]),
-        .w0_b_i (load_tag_b_r[0]),
-        .w1_a_i (tag_a_r[1]),
-        .w1_b_i (load_tag_b_r[1]),
-        .ce_o   (req_cap_en_tag[0])
+      (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_ce_tag0 (
+        .base_i(cap_base),
+        .w0_a_i(tag_a_r[0]),
+        .w0_b_i(load_tag_b_r[0]),
+        .w1_a_i(tag_a_r[1]),
+        .w1_b_i(load_tag_b_r[1]),
+        .o     (req_cap_en_tag[0])
       );
-      (* dont_touch = "true" *) sukuna_l1d_ce_lut u_ce_tag1 (
-        .early_i(early_cap_en_k),
-        .store_i(store_cancel_ok_k),
-        .w0_a_i (tag_a_r[0]),
-        .w0_b_i (load_tag_b_r[0]),
-        .w1_a_i (tag_a_r[1]),
-        .w1_b_i (load_tag_b_r[1]),
-        .ce_o   (req_cap_en_tag[1])
+      (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_ce_tag1 (
+        .base_i(cap_base),
+        .w0_a_i(tag_a_r[0]),
+        .w0_b_i(load_tag_b_r[0]),
+        .w1_a_i(tag_a_r[1]),
+        .w1_b_i(load_tag_b_r[1]),
+        .o     (req_cap_en_tag[1])
       );
-      (* dont_touch = "true" *) sukuna_l1d_ce_lut u_ce_pa_ctrl (
-        .early_i(early_cap_en_k),
-        .store_i(store_cancel_ok_k),
-        .w0_a_i (tag_a_r[2]),
-        .w0_b_i (load_tag_b_r[2]),
-        .w1_a_i (tag_a_r[3]),
-        .w1_b_i (load_tag_b_r[3]),
-        .ce_o   (req_cap_en_pa_ctrl)
+      (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_ce_pa_ctrl (
+        .base_i(cap_base),
+        .w0_a_i(tag_a_r[2]),
+        .w0_b_i(load_tag_b_r[2]),
+        .w1_a_i(tag_a_r[3]),
+        .w1_b_i(load_tag_b_r[3]),
+        .o     (req_cap_en_pa_ctrl)
       );
-      (* dont_touch = "true" *) sukuna_l1d_ce_lut u_ce_pa_hi (
-        .early_i(early_cap_en_k),
-        .store_i(store_cancel_ok_k),
-        .w0_a_i (tag_a_r[2]),
-        .w0_b_i (load_tag_b_r[2]),
-        .w1_a_i (tag_a_r[3]),
-        .w1_b_i (load_tag_b_r[3]),
-        .ce_o   (req_cap_en_pa_hi)
+      (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_ce_pa_hi (
+        .base_i(cap_base),
+        .w0_a_i(tag_a_r[2]),
+        .w0_b_i(load_tag_b_r[2]),
+        .w1_a_i(tag_a_r[3]),
+        .w1_b_i(load_tag_b_r[3]),
+        .o     (req_cap_en_pa_hi)
       );
-      (* dont_touch = "true" *) sukuna_l1d_ce_lut u_ce_wd0 (
-        .early_i(early_cap_en_k),
-        .store_i(store_cancel_ok_k),
-        .w0_a_i (tag_a_r[4]),
-        .w0_b_i (load_tag_b_r[4]),
-        .w1_a_i (tag_a_r[5]),
-        .w1_b_i (load_tag_b_r[5]),
-        .ce_o   (req_cap_en_wd0)
+      (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_ce_wd0 (
+        .base_i(cap_base),
+        .w0_a_i(tag_a_r[4]),
+        .w0_b_i(load_tag_b_r[4]),
+        .w1_a_i(tag_a_r[5]),
+        .w1_b_i(load_tag_b_r[5]),
+        .o     (req_cap_en_wd0)
       );
-      (* dont_touch = "true" *) sukuna_l1d_ce_lut u_ce_wd1 (
-        .early_i(early_cap_en_k),
-        .store_i(store_cancel_ok_k),
-        .w0_a_i (tag_a_r[4]),
-        .w0_b_i (load_tag_b_r[4]),
-        .w1_a_i (tag_a_r[5]),
-        .w1_b_i (load_tag_b_r[5]),
-        .ce_o   (req_cap_en_wd1)
+      (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_ce_wd1 (
+        .base_i(cap_base),
+        .w0_a_i(tag_a_r[4]),
+        .w0_b_i(load_tag_b_r[4]),
+        .w1_a_i(tag_a_r[5]),
+        .w1_b_i(load_tag_b_r[5]),
+        .o     (req_cap_en_wd1)
       );
 
       (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_req_complete (
-        .base_i(req_done_nocan_k),
+        .base_i(req_done_nocan),
         .w0_a_i(tag_a_r[2]),
         .w0_b_i(load_tag_b_r[2]),
         .w1_a_i(tag_a_r[3]),
@@ -519,7 +509,7 @@ module sukuna_l1d_cache #(
         .o     (req_complete_no_cancel)
       );
       (* dont_touch = "true" *) sukuna_l1d_or_hit_lut u_mem_done (
-        .base_i(mem_done_no_hit_k),
+        .base_i(mem_done_no_hit),
         .w0_a_i(tag_a_r[2]),
         .w0_b_i(load_tag_b_r[2]),
         .w1_a_i(tag_a_r[3]),
@@ -527,38 +517,29 @@ module sukuna_l1d_cache #(
         .o     (mem_done_w)
       );
 
-      // Split demand-miss LUT between FSM state update and refill_paddr_w_q CE
-      (* dont_touch = "true" *) sukuna_l1d_miss_lut u_demand_miss_fsm (
-        .pre_i (miss_pre_k),
+      // Un-canceled demand miss; cancel is applied once at the final state_q LUT
+      (* dont_touch = "true" *) sukuna_l1d_miss_lut u_idle_to_refill_nocan (
+        .pre_i (miss_no_cancel),
         .w0_a_i(tag_a_hit[0]),
         .w0_b_i(tag_b_hit[0]),
         .w1_a_i(tag_a_hit[1]),
         .w1_b_i(tag_b_hit[1]),
-        .miss_o(demand_miss_fsm)
-      );
-      (* dont_touch = "true" *) sukuna_l1d_miss_lut u_demand_miss_refill (
-        .pre_i (miss_pre_k),
-        .w0_a_i(tag_a_hit[0]),
-        .w0_b_i(tag_b_hit[0]),
-        .w1_a_i(tag_a_hit[1]),
-        .w1_b_i(tag_b_hit[1]),
-        .miss_o(demand_miss_refill)
+        .miss_o(idle_to_refill_nocan)
       );
     end else begin : gen_cap_nw
       for (w = 0; w < WAYS; w = w + 1) begin : gen_hit_nw
         assign way_hit[w] = &way_tg[w];
       end
-      wire load_hit_done_nw = load_can_complete_k && (|way_hit);
-      wire cap_en_nw        = early_cap_en_k || store_cancel_ok_k || load_hit_done_nw;
-      assign req_complete_no_cancel = req_done_nocan_k || load_hit_done_nw;
-      assign mem_done_w             = mem_done_no_hit_k || load_hit_done_nw;
+      wire load_hit_done_nw = load_can_complete && (|way_hit);
+      wire cap_en_nw        = cap_base || load_hit_done_nw;
+      assign req_complete_no_cancel = req_done_nocan || load_hit_done_nw;
+      assign mem_done_w             = mem_done_no_hit || load_hit_done_nw;
       assign req_cap_en_pa_ctrl     = cap_en_nw;
       assign req_cap_en_pa_hi       = cap_en_nw;
       assign req_cap_en_wd0         = cap_en_nw;
       assign req_cap_en_wd1         = cap_en_nw;
       assign req_cap_en_tag         = {WAYS{cap_en_nw}};
-      assign demand_miss_fsm        = miss_pre_k && !(|way_hit);
-      assign demand_miss_refill     = miss_pre_k && !(|way_hit);
+      assign idle_to_refill_nocan   = miss_no_cancel && !(|way_hit);
     end
   endgenerate
 
@@ -603,6 +584,42 @@ module sukuna_l1d_cache #(
   wire amo_lock_clr   = amo_drain_done || (amo_lock_idle && !amo_rw_pend_q && !is_sc_pipe_q && !req_is_sc_s1);
   wire amo_lock_if_v1 = (amo_lock_idle && (amo_lock_s1 || is_sc_pipe_q)) ? 1'b1 : amo_lock_q;
   wire amo_lock_if_v0 = (amo_lock_idle && is_sc_pipe_q) ? 1'b1 : (amo_lock_clr ? 1'b0 : amo_lock_q);
+
+  // Non-idle next-state logic (S_IDLE returns 3'b000 so cancel enters once at the last LUT)
+  reg [2:0] state_nonidle_next;
+  always @(*) begin
+    case (state_q)
+      S_REFILL_REQ:  state_nonidle_next = (sbuf_empty && l2_req_ready_i) ? S_REFILL_WAIT : S_REFILL_REQ;
+      S_REFILL_WAIT: state_nonidle_next = !l2_resp_valid_i ? S_REFILL_WAIT :
+                                          l2_resp_err_i    ? S_REFILL_DONE :
+                                          refill_snoop_hit ? (refill_retry_now ? S_REFILL_REQ : S_REFILL_DONE) :
+                                                             S_REFILL_WR;
+      S_REFILL_WR:   state_nonidle_next = (ref_beat_q == 3'd7)
+                                        ? ((refill_snoop_hit && refill_retry_now) ? S_REFILL_REQ : S_REFILL_DONE)
+                                        : S_REFILL_WR;
+      S_REFILL_DONE: state_nonidle_next = S_IDLE;
+      S_AMO_DRAIN:   state_nonidle_next = (sbuf_empty && !wr_pipe_busy_q) ? S_IDLE : S_AMO_DRAIN;
+      default:       state_nonidle_next = S_IDLE;
+    endcase
+  end
+
+  wire [2:0] state_next;
+  (* dont_touch = "true" *) sukuna_l1d_state_b0_lut u_state_d0 (
+    .nonidle_i(state_nonidle_next[0]),
+    .amo_i    (idle_to_amo_nocan),
+    .refill_i (idle_to_refill_nocan),
+    .spec_i   (spec_in_req_q),
+    .cancel_i (l1d_cancel_req_i),
+    .o        (state_next[0])
+  );
+  assign state_next[1] = state_nonidle_next[1];
+  (* dont_touch = "true" *) sukuna_l1d_state_b2_lut u_state_d2 (
+    .nonidle_i(state_nonidle_next[2]),
+    .amo_i    (idle_to_amo_nocan),
+    .spec_i   (spec_in_req_q),
+    .cancel_i (l1d_cancel_req_i),
+    .o        (state_next[2])
+  );
 
   integer tw;
   always @(posedge clk_i or negedge rst_ni) begin
@@ -718,24 +735,16 @@ module sukuna_l1d_cache #(
       end
 
       // Main Refill / Atomic Drain FSM
+      state_q <= state_next;
+
       case (state_q)
         S_IDLE: begin
           refill_snoop_inv_q  <= 1'b0;
           refill_snoop_line_q <= 1'b0;
-          if (sbuf_push && req_is_atomic) begin
-            state_q <= S_AMO_DRAIN;
-          end else if (demand_miss_fsm) begin
-            state_q <= S_REFILL_REQ;
-          end
-          if (demand_miss_refill) begin
-            refill_paddr_w_q <= req_paddr_w_q;
-          end
+          refill_paddr_w_q    <= req_paddr_w_q;
         end
 
         S_REFILL_REQ: begin
-          if (sbuf_empty && l2_req_ready_i) begin
-            state_q <= S_REFILL_WAIT;
-          end
         end
 
         S_REFILL_WAIT: begin
@@ -745,17 +754,13 @@ module sukuna_l1d_cache #(
               refill_snoop_line_q <= 1'b0;
               refill_done_q       <= 1'b1;
               refill_err_q        <= 1'b1;
-              state_q             <= S_REFILL_DONE;
             end else if (refill_snoop_hit) begin
               refill_snoop_inv_q  <= 1'b0;
               refill_snoop_line_q <= 1'b0;
-              if (refill_retry_now) begin
-                state_q          <= S_REFILL_REQ;
-              end else begin
+              if (!refill_retry_now) begin
                 // Return L2 data without installing line (avoids refill livelock)
                 refill_rdata64_q <= l2_rline_data_i[req_dw_s2*64 +: 64];
                 refill_done_q    <= 1'b1;
-                state_q          <= S_REFILL_DONE;
               end
             end else begin
               // Beat 0 written on this edge; capture if req_dw_s2==0 (refill_shift_q updated unconditionally above)
@@ -763,7 +768,6 @@ module sukuna_l1d_cache #(
                 refill_rdata64_q <= l2_rline_data_i[63:0];
               end
               ref_beat_q       <= 3'd1;
-              state_q          <= S_REFILL_WR;
             end
           end
         end
@@ -776,16 +780,12 @@ module sukuna_l1d_cache #(
             if (refill_snoop_hit) begin
               refill_snoop_inv_q  <= 1'b0;
               refill_snoop_line_q <= 1'b0;
-              if (refill_retry_now) begin
-                state_q       <= S_REFILL_REQ;
-              end else begin
+              if (!refill_retry_now) begin
                 // Complete with captured L2 data without setting valid
                 refill_done_q <= 1'b1;
-                state_q       <= S_REFILL_DONE;
               end
             end else begin
               refill_done_q <= 1'b1;
-              state_q       <= S_REFILL_DONE;
             end
           end else begin
             ref_beat_q     <= ref_beat_q + 3'd1;
@@ -794,25 +794,22 @@ module sukuna_l1d_cache #(
 
         S_REFILL_DONE: begin
           victim_ptr_q <= victim_ptr_next;
-          state_q      <= S_IDLE;
         end
 
         S_AMO_DRAIN: begin
-          if (sbuf_empty && !wr_pipe_busy_q) begin
-            state_q <= S_IDLE;
-          end
         end
 
-        default: state_q <= S_IDLE;
+        default: ;
       endcase
     end
   end
 
   wire [31:0] _unused_hid = HART_ID;
-  wire _unused_l1d = &{1'b0, _unused_hid, idle_store_done, demand_miss, way_vld_s2_vec, req_tag_s2,
+  wire _unused_l1d = &{1'b0, _unused_hid, idle_store_done, way_vld_s2_vec, req_tag_s2,
                        snoop_paddr_w_i[5:2], mem_paddr_w_i[2], 1'b0};
 
 `ifndef SYNTHESIS
+  wire demand_miss = idle_to_refill_nocan && !cancel_req_now;
 `ifndef DISABLE_EQ_MON
   wire [WAYS-1:0] eq_orig_way_hit;
   genvar eq_gw;
@@ -828,7 +825,39 @@ module sukuna_l1d_cache #(
                               refill_done_q || amo_drain_done || (load_can_complete && eq_orig_any_hit);
   wire eq_orig_demand_miss  = (state_q == S_IDLE) && req_valid_q && !req_write_q &&
                               (!req_is_atomic || atomic_ready) && !eq_orig_any_hit && !req_kill_now;
+  reg [2:0] eq_orig_state_next;
+  always @(*) begin
+    eq_orig_state_next = state_q;
+    case (state_q)
+      S_IDLE: begin
+        if (sbuf_push && req_is_atomic)       eq_orig_state_next = S_AMO_DRAIN;
+        else if (eq_orig_demand_miss)         eq_orig_state_next = S_REFILL_REQ;
+      end
+      S_REFILL_REQ: begin
+        if (sbuf_empty && l2_req_ready_i)     eq_orig_state_next = S_REFILL_WAIT;
+      end
+      S_REFILL_WAIT: begin
+        if (l2_resp_valid_i) begin
+          if (l2_resp_err_i)                  eq_orig_state_next = S_REFILL_DONE;
+          else if (refill_snoop_hit)          eq_orig_state_next = refill_retry_now ? S_REFILL_REQ : S_REFILL_DONE;
+          else                                eq_orig_state_next = S_REFILL_WR;
+        end
+      end
+      S_REFILL_WR: begin
+        if (ref_beat_q == 3'd7) begin
+          if (refill_snoop_hit && refill_retry_now) eq_orig_state_next = S_REFILL_REQ;
+          else                                      eq_orig_state_next = S_REFILL_DONE;
+        end
+      end
+      S_REFILL_DONE:                          eq_orig_state_next = S_IDLE;
+      S_AMO_DRAIN: begin
+        if (sbuf_empty && !wr_pipe_busy_q)    eq_orig_state_next = S_IDLE;
+      end
+      default:                                eq_orig_state_next = S_IDLE;
+    endcase
+  end
   reg [63:0] eq_l1d_checks_q;
+  reg [PADDR_WIDTH-1:2] eq_refill_paddr_w_q;
   reg [109:0] eq_sbuf_ref_q [0:3];
   reg [1:0]   eq_sbuf_wptr_q;
   reg [1:0]   eq_sbuf_rptr_q;
@@ -839,6 +868,7 @@ module sukuna_l1d_cache #(
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       eq_l1d_checks_q      <= 64'd0;
+      eq_refill_paddr_w_q  <= {(PADDR_WIDTH-2){1'b0}};
       eq_sbuf_wptr_q       <= 2'd0;
       eq_sbuf_rptr_q       <= 2'd0;
       eq_sbuf_cnt_q        <= 3'd0;
@@ -849,6 +879,21 @@ module sukuna_l1d_cache #(
       eq_sbuf_ref_q[3]     <= 110'd0;
     end else begin
       eq_l1d_checks_q <= eq_l1d_checks_q + 64'd1;
+      if (eq_orig_demand_miss) begin
+        eq_refill_paddr_w_q <= req_paddr_w_q;
+      end
+      if ((state_q == S_REFILL_REQ || state_q == S_REFILL_WAIT || state_q == S_REFILL_WR) &&
+          (refill_paddr_w_q !== eq_refill_paddr_w_q)) begin
+        $fatal(1, "l1d_cache refill_paddr_w_q mismatch during refill");
+      end
+      if ((state_q != S_IDLE) && spec_in_req_q) begin
+        $fatal(1, "l1d_cache spec_in_req_q set outside S_IDLE");
+      end
+      if (state_next !== eq_orig_state_next) begin
+        $display("ERROR [l1d_cache hart %0d] state_next=%0d != eq_orig=%0d (state=%0d)",
+                 HART_ID, state_next, eq_orig_state_next, state_q);
+        $fatal(1, "l1d_cache state_next mismatch");
+      end
       if (eq_sbuf_cnt_q !== sbuf_count_q) begin
         $fatal(1, "l1d_cache eq_sbuf_cnt mismatch");
       end
@@ -881,18 +926,20 @@ module sukuna_l1d_cache #(
                    HART_ID, eq_w, req_paddr_tag_q[eq_w*TAG_WIDTH +: TAG_WIDTH], req_tag_s2);
           $fatal(1, "l1d_cache req_paddr_tag_q mismatch");
         end
-        if (req_cap_en_tag[eq_w] !== eq_orig_cap_en) begin
-          $fatal(1, "l1d_cache req_cap_en_tag mismatch");
+        if (req_cap_en_tag[eq_w] !== req_cap_en_pa_ctrl) begin
+          $fatal(1, "l1d_cache req_cap_en_tag split mismatch");
         end
       end
       if (way_hit !== eq_orig_way_hit) begin
         $fatal(1, "l1d_cache way_hit mismatch");
       end
-      if ((req_cap_en_pa_ctrl !== eq_orig_cap_en) ||
-          (req_cap_en_pa_hi   !== eq_orig_cap_en) ||
-          (req_cap_en_wd0     !== eq_orig_cap_en) ||
-          (req_cap_en_wd1     !== eq_orig_cap_en)) begin
-        $fatal(1, "l1d_cache req_cap_en group mismatch");
+      if ((req_cap_en_pa_hi !== req_cap_en_pa_ctrl) ||
+          (req_cap_en_wd0   !== req_cap_en_pa_ctrl) ||
+          (req_cap_en_wd1   !== req_cap_en_pa_ctrl)) begin
+        $fatal(1, "l1d_cache req_cap_en split mismatch");
+      end
+      if (!req_kill_now && (req_cap_en_pa_ctrl !== eq_orig_cap_en)) begin
+        $fatal(1, "l1d_cache req_cap_en mismatch without kill/cancel");
       end
       if (!cancel_req_now && (req_complete_no_cancel !== eq_orig_req_complete)) begin
         $fatal(1, "l1d_cache req_complete_no_cancel mismatch");
@@ -900,7 +947,7 @@ module sukuna_l1d_cache #(
       if (mem_done_o !== eq_orig_mem_done) begin
         $fatal(1, "l1d_cache mem_done_o eq mismatch");
       end
-      if ((demand_miss_fsm !== eq_orig_demand_miss) || (demand_miss_refill !== eq_orig_demand_miss)) begin
+      if ((idle_to_refill_nocan && !cancel_req_now) !== eq_orig_demand_miss) begin
         $fatal(1, "l1d_cache demand_miss mismatch");
       end
     end
@@ -977,21 +1024,7 @@ module sukuna_l1d_or_hit_lut (
   assign o = base_i || (w0_a_i && w0_b_i) || (w1_a_i && w1_b_i);
 endmodule
 
-// 6-input LUT cell for per-group Stage 2 request capture enable
-module sukuna_l1d_ce_lut (
-  input  wire early_i,
-  input  wire store_i,
-  input  wire w0_a_i,
-  input  wire w0_b_i,
-  input  wire w1_a_i,
-  input  wire w1_b_i,
-  output wire ce_o
-);
-  /* verilator inline_module */
-  assign ce_o = early_i || store_i || (w0_a_i && w0_b_i) || (w1_a_i && w1_b_i);
-endmodule
-
-// 5-input LUT cell for split demand-miss control
+// 5-input LUT cell for demand-miss control
 module sukuna_l1d_miss_lut (
   input  wire pre_i,
   input  wire w0_a_i,
@@ -1002,6 +1035,31 @@ module sukuna_l1d_miss_lut (
 );
   /* verilator inline_module */
   assign miss_o = pre_i && !(w0_a_i && w0_b_i) && !(w1_a_i && w1_b_i);
+endmodule
+
+// 5-input final LUT cell for FSM state_q[0] with late cancel
+module sukuna_l1d_state_b0_lut (
+  input  wire nonidle_i,
+  input  wire amo_i,
+  input  wire refill_i,
+  input  wire spec_i,
+  input  wire cancel_i,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = nonidle_i || ((amo_i || refill_i) && !(cancel_i && spec_i));
+endmodule
+
+// 4-input final LUT cell for FSM state_q[2] with late cancel
+module sukuna_l1d_state_b2_lut (
+  input  wire nonidle_i,
+  input  wire amo_i,
+  input  wire spec_i,
+  input  wire cancel_i,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = nonidle_i || (amo_i && !(cancel_i && spec_i));
 endmodule
 
 `default_nettype wire
