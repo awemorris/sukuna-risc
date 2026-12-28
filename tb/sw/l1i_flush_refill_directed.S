@@ -2,8 +2,8 @@
  * Directed test for a flush during an L1I refill:
  *   1. A taken branch in the last word of a line leaves the next line's miss
  *      behind; the next line is then called, after 0..9 instructions
- *   2. The same, but the next line is rewritten and fence.i runs before the call:
- *      the old contents must not stay in the cache
+ *   2. A line is rewritten and fence.i runs while the old contents are on their
+ *      way: they must not stay in the cache
  *   3. The next line answers with an error: no exception unless it is executed
  *   4. A loop whose backward branch ends a line must not miss in every round
  * Both harts run parts 1 and 4 at once.
@@ -35,7 +35,7 @@ _start:
     j       76f
     .fill   12 - \n, 4, 0x13
 79:
-    j       78b
+    beq     x0, x0, 78b         /* resolved in EX, after the next line has missed */
 77:
     .rept   \dw
     nop
@@ -84,32 +84,31 @@ part1:
     sd      t0, 0(s10)
     j       park
 
-/* The second line first returns 1; it is rewritten to return 2 */
-.macro REWRITE n, dw
+/* The line behind a store and a fence.i is already being fetched when the store
+   rewrites it: li a0, 1 becomes li a0, 2 */
+.macro REWRITE n, dw, own
     lla     s6, 77f
     lla     s7, two
     lw      s7, 0(s7)
-    j       79f
+    li      a0, 0
+    .if     \own                /* the store hits, so it is done early */
+    lw      t0, 0(s6)
+    sw      t0, 0(s6)
+    fence
+    .endif
     .balign 64
-78:
+    .fill   14 - \n, 4, 0x13
+    sw      s7, (\dw * 4)(s6)
+    fence.i
     .rept   \n
     nop
     .endr
-    sw      s7, (\dw * 4)(s6)
-    fence.i
-    jal     ra, 77f
-    j       76f
-    .fill   11 - \n, 4, 0x13
-79:
-    j       78b
-77:
+77:                             /* on a line boundary */
     .rept   \dw
     nop
     .endr
     li      a0, 1
-    ret
     .balign 64
-76:
     li      t0, 2
     beq     a0, t0, 75f
     j       fail
@@ -124,7 +123,8 @@ part2:
     li      s1, 2
     .irp    dw, 0, 5, 12
     .irp    n, 0, 1, 2, 3, 4, 5, 6, 7
-    REWRITE \n, \dw
+    REWRITE \n, \dw, 0
+    REWRITE \n, \dw, 1
     .endr
     .endr
 
@@ -135,7 +135,7 @@ edge:
     addi    s8, s8, 1
     ret
     .fill   13, 4, 0x13
-    j       edge
+    beq     x0, x0, edge
 
 part3:
     li      s1, 3
