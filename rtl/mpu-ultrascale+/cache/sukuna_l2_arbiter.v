@@ -158,6 +158,14 @@ module sukuna_l2_arbiter #(
   wire any_cbo_req = |cbo_req_masked;
   wire any_l1i_req = |l1i_req_valid_i;
 
+  // Turns between L1D and the requesters below it (CBO, L1I).  An L1D request
+  // that went before a waiting CBO or L1I request gives the next turn to it, so
+  // that a hart storing without a pause cannot keep instruction refills and
+  // cache-block operations out.  L1D keeps its turn when no other request can
+  // go (a CBO hidden by the lock of another hart does not count)
+  reg  low_turn_q;
+  wire l1d_turn    = any_l1d_req && !(low_turn_q && (any_cbo_req || any_l1i_req));
+
   // Parameterized round-robin selection for Lock, L1D, CBO, and L1I
   reg [1:0] sel_lock_hart, sel_l1d_hart, sel_cbo_hart, sel_l1i_hart;
   reg       found_lock, found_l1d, found_cbo, found_l1i;
@@ -207,12 +215,12 @@ module sukuna_l2_arbiter #(
   wire issue_req = can_grant && any_req;
 
   wire [3:0] next_win_src = ptw_req_valid_i ? SRC_PTW :
-                            any_l1d_req     ? (SRC_L1D_BASE + {2'b00, sel_l1d_hart}) :
+                            l1d_turn        ? (SRC_L1D_BASE + {2'b00, sel_l1d_hart}) :
                             any_cbo_req     ? (SRC_CBO_BASE + {2'b00, sel_cbo_hart}) :
                                               {2'b00, sel_l1i_hart};
 
-  wire       next_req_write = !ptw_req_valid_i && any_l1d_req && sel_l1d_write;
-  wire [1:0] next_cbo_op    = (!ptw_req_valid_i && !any_l1d_req && any_cbo_req) ? sel_cbo_op : `CBO_NONE;
+  wire       next_req_write = !ptw_req_valid_i && l1d_turn && sel_l1d_write;
+  wire [1:0] next_cbo_op    = (!ptw_req_valid_i && !l1d_turn && any_cbo_req) ? sel_cbo_op : `CBO_NONE;
 
   wire [1:0] rr_inc       = (rr_hart_q + 2'd1 >= NUM_HARTS[1:0]) ? 2'd0 : (rr_hart_q + 2'd1);
   wire [1:0] lock_rr_next = (lock_hart_q + 2'd1 >= NUM_HARTS[1:0]) ? 2'd0 : (lock_hart_q + 2'd1);
@@ -256,6 +264,7 @@ module sukuna_l2_arbiter #(
       l1d_grant_q       <= {NUM_HARTS{1'b0}};
       cbo_grant_q       <= {NUM_HARTS{1'b0}};
       ptw_grant_q       <= 1'b0;
+      low_turn_q        <= 1'b0;
       ptw_dw_q          <= 3'd0;
       grant_active_q    <= 1'b0;
       grant_l1d_hart_q  <= 2'd0;
@@ -273,6 +282,7 @@ module sukuna_l2_arbiter #(
       grant_active_q <= issue_req;
 
       if (issue_req) begin
+        if (!ptw_req_valid_i) low_turn_q <= l1d_turn && (any_cbo_req || any_l1i_req);
         l2_req_write_q   <= next_req_write;
         l2_req_cbo_op_q  <= next_cbo_op;
         l2_req_source_q  <= next_win_src;
@@ -280,7 +290,7 @@ module sukuna_l2_arbiter #(
         if (ptw_req_valid_i) begin
           ptw_grant_q <= 1'b1;
           ptw_dw_q    <= ptw_paddr_w_i[5:3];
-        end else if (any_l1d_req) begin
+        end else if (l1d_turn) begin
           for (gh = 0; gh < NUM_HARTS; gh = gh + 1) begin
             if (sel_l1d_hart == gh[1:0]) l1d_grant_q[gh] <= 1'b1;
           end
