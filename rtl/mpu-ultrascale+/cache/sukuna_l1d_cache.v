@@ -211,9 +211,11 @@ module sukuna_l1d_cache #(
       sbuf_mem_q[2] <= 110'd0;
       sbuf_mem_q[3] <= 110'd0;
     end else begin
-      if (sbuf_push) begin
+      if (!sbuf_full) begin
         sbuf_mem_q[sbuf_wptr_q] <= {req_paddr_w_q, req_byte_en_q, req_wdata_q};
-        sbuf_wptr_q             <= sbuf_wptr_q + 2'd1;
+      end
+      if (sbuf_push) begin
+        sbuf_wptr_q <= sbuf_wptr_q + 2'd1;
       end
       if (sbuf_pop) begin
         sbuf_rptr_q <= sbuf_rptr_q + 2'd1;
@@ -827,13 +829,52 @@ module sukuna_l1d_cache #(
   wire eq_orig_demand_miss  = (state_q == S_IDLE) && req_valid_q && !req_write_q &&
                               (!req_is_atomic || atomic_ready) && !eq_orig_any_hit && !req_kill_now;
   reg [63:0] eq_l1d_checks_q;
+  reg [109:0] eq_sbuf_ref_q [0:3];
+  reg [1:0]   eq_sbuf_wptr_q;
+  reg [1:0]   eq_sbuf_rptr_q;
+  reg [2:0]   eq_sbuf_cnt_q;
+  reg [63:0]  eq_sbuf_pop_checks_q;
   integer eq_w;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      eq_l1d_checks_q <= 64'd0;
+      eq_l1d_checks_q      <= 64'd0;
+      eq_sbuf_wptr_q       <= 2'd0;
+      eq_sbuf_rptr_q       <= 2'd0;
+      eq_sbuf_cnt_q        <= 3'd0;
+      eq_sbuf_pop_checks_q <= 64'd0;
+      eq_sbuf_ref_q[0]     <= 110'd0;
+      eq_sbuf_ref_q[1]     <= 110'd0;
+      eq_sbuf_ref_q[2]     <= 110'd0;
+      eq_sbuf_ref_q[3]     <= 110'd0;
     end else begin
       eq_l1d_checks_q <= eq_l1d_checks_q + 64'd1;
+      if (eq_sbuf_cnt_q !== sbuf_count_q) begin
+        $fatal(1, "l1d_cache eq_sbuf_cnt mismatch");
+      end
+      if (!sbuf_empty && (sbuf_head !== eq_sbuf_ref_q[eq_sbuf_rptr_q])) begin
+        $display("ERROR [l1d_cache hart %0d] sbuf_head=%h != eq_sbuf_ref=%h (rptr=%0d cnt=%0d)",
+                 HART_ID, sbuf_head, eq_sbuf_ref_q[eq_sbuf_rptr_q], eq_sbuf_rptr_q, eq_sbuf_cnt_q);
+        $fatal(1, "l1d_cache sbuf_head mismatch");
+      end
+      if (sbuf_push) begin
+        eq_sbuf_ref_q[eq_sbuf_wptr_q] <= {req_paddr_w_q, req_byte_en_q, req_wdata_q};
+        eq_sbuf_wptr_q                <= eq_sbuf_wptr_q + 2'd1;
+      end
+      if (sbuf_pop) begin
+        if (sbuf_head !== eq_sbuf_ref_q[eq_sbuf_rptr_q]) begin
+          $display("ERROR [l1d_cache hart %0d] pop sbuf_head=%h != eq_sbuf_ref=%h (rptr=%0d cnt=%0d)",
+                   HART_ID, sbuf_head, eq_sbuf_ref_q[eq_sbuf_rptr_q], eq_sbuf_rptr_q, eq_sbuf_cnt_q);
+          $fatal(1, "l1d_cache sbuf_head mismatch on pop");
+        end
+        eq_sbuf_rptr_q       <= eq_sbuf_rptr_q + 2'd1;
+        eq_sbuf_pop_checks_q <= eq_sbuf_pop_checks_q + 64'd1;
+      end
+      case ({sbuf_push, sbuf_pop})
+        2'b10: eq_sbuf_cnt_q <= eq_sbuf_cnt_q + 3'd1;
+        2'b01: eq_sbuf_cnt_q <= eq_sbuf_cnt_q - 3'd1;
+        default: ;
+      endcase
       for (eq_w = 0; eq_w < WAYS; eq_w = eq_w + 1) begin
         if (req_paddr_tag_q[eq_w*TAG_WIDTH +: TAG_WIDTH] !== req_tag_s2) begin
           $display("ERROR [l1d_cache hart %0d] req_paddr_tag_q[%0d]=%h != req_tag_s2=%h",
@@ -887,7 +928,8 @@ module sukuna_l1d_cache #(
   end
   final begin
     if (eq_l1d_checks_q != 64'd0) begin
-      $display("EQ_MON [l1d_cache hart %0d]: checks=%0d mismatches=0", HART_ID, eq_l1d_checks_q);
+      $display("EQ_MON [l1d_cache hart %0d]: checks=%0d sbuf_pops=%0d mismatches=0",
+               HART_ID, eq_l1d_checks_q, eq_sbuf_pop_checks_q);
     end
   end
 `endif
