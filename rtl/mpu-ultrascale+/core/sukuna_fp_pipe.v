@@ -339,7 +339,7 @@ module sukuna_fp_pipe #(
   reg                e_ainf_q, e_binf_q, e_cinf_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                e_anan_q, e_bnan_q, e_cnan_q;    /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                e_asnan_q, e_bsnan_q, e_csnan_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  reg [62:0]         e_raw_c_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* shreg_extract = "no" *) reg [62:0] e_raw_c_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]     e_fpr1_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]     e_fpr2_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [XLEN-1:0]     e_gpr1_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
@@ -1252,7 +1252,8 @@ module sukuna_fp_pipe #(
 
   // --------------------------------------------------------------------------
   // The addend that passes through, from E to the last rounding stage.  No
-  // reset, no enable and no register style: it may go into shift registers.
+  // reset, no enable and no register style: it may go into shift registers.  The
+  // E stage itself stays out of them, its input comes late.
   // --------------------------------------------------------------------------
   localparam CD = 15;
   wire [(CD+1)*63-1:0] cd_bus;

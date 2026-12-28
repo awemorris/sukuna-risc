@@ -1135,14 +1135,26 @@ module sukuna_stage_ex #(
   wire       id_wait_entry_any = |id_wait_entry_i;
 
   wire sys_ma_stall      = sys_ma_stall_f;
+  // dyn_exc_fast for the stall only, decided per lane before the older one is
+  // selected.  A faulting or illegal instruction may count here as well: it
+  // stalls through ex_sys_or_id_exc_i in the same cycles
+  (* keep = "true" *) wire l0_dyn_cbo = ((l0_mem_op_i[7:4] == `AMO_CBO_INVAL) && cbo_inval_ill_i) ||
+      (((l0_mem_op_i[7:4] == `AMO_CBO_CLEAN) || (l0_mem_op_i[7:4] == `AMO_CBO_FLUSH)) && cbo_cf_ill_i);
+  (* keep = "true" *) wire l1_dyn_cbo = ((l1_mem_op_i[7:4] == `AMO_CBO_INVAL) && cbo_inval_ill_i) ||
+      (((l1_mem_op_i[7:4] == `AMO_CBO_CLEAN) || (l1_mem_op_i[7:4] == `AMO_CBO_FLUSH)) && cbo_cf_ill_i);
+  (* keep = "true" *) wire l0_dyn_fp  = ((l0_is_fp_i || l0_is_fp_mem_i) && fp_off_i) || (l0_fp_uses_rm_i && frm_bad_i);
+  (* keep = "true" *) wire l1_dyn_fp  = ((l1_is_fp_i || l1_is_fp_mem_i) && fp_off_i) || (l1_fp_uses_rm_i && frm_bad_i);
+  (* keep = "true" *) wire stall_dyn  = ex_valid_i && (slot1_is_older_i ? (l1_dyn_cbo || l1_dyn_fp)
+                                                                        : (l0_dyn_cbo || l0_dyn_fp));
+
   // The stall classes above with the state of the MA pipe taken out: ma_busy
   // comes last, so it meets the other terms in the last LUT only
-  (* keep = "true" *) wire stall_on_busy = ex_waits_ma_i || dyn_exc_fast || br_misal_fast || ex_is_serial_ma_i ||
+  (* keep = "true" *) wire stall_on_busy = ex_waits_ma_i || stall_dyn || br_misal_fast || ex_is_serial_ma_i ||
                                            ex_sys_or_id_exc_i || (ex_valid_i && interrupt_pending_i);
   (* keep = "true" *) wire stall_early =
       lu_wait_any_q || wb_hold || csr_stall_f ||
       (ex_is_serial_ma_i && (ma_out_valid || !l1d_sbuf_empty_i)) ||
-      ((ex_sys_or_id_exc_i || dyn_exc_fast || br_misal_fast) &&
+      ((ex_sys_or_id_exc_i || stall_dyn || br_misal_fast) &&
        (ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q)) ||
       (ex_valid_i && interrupt_pending_i && (ma_out_valid || wb_l0_pending_q || wb_sys_in_flight));
   (* keep = "true" *) wire stall_ma_pipe = ma_pipe_stall_f;
