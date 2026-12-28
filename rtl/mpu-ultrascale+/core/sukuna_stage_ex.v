@@ -1140,8 +1140,8 @@ module sukuna_stage_ex #(
 
   wire sys_ma_stall      = sys_ma_stall_f;
   // dyn_exc_fast for the stall only, decided per lane before the older one is
-  // selected.  A faulting or illegal instruction may count here as well: it
-  // stalls through ex_sys_or_id_exc_i in the same cycles
+  // selected.  A fetch fault whose bits look like a CBO may count here as well:
+  // it stalls through ex_sys_or_id_exc_i in the same cycles
   (* keep = "true" *) wire l0_dyn_cbo = ((l0_mem_op_i[7:4] == `AMO_CBO_INVAL) && cbo_inval_ill_i) ||
       (((l0_mem_op_i[7:4] == `AMO_CBO_CLEAN) || (l0_mem_op_i[7:4] == `AMO_CBO_FLUSH)) && cbo_cf_ill_i);
   (* keep = "true" *) wire l1_dyn_cbo = ((l1_mem_op_i[7:4] == `AMO_CBO_INVAL) && cbo_inval_ill_i) ||
@@ -1552,6 +1552,9 @@ module sukuna_stage_ex #(
   wire trapchk_non_ma_wait = (ex_waits_ma_i || trapchk_dyn_exc || br_misal_fast ||
                            (ex_valid_i && interrupt_pending_i)) && ma_busy;
   wire trapchk_sys_ma_wait = (ex_sys_or_id_exc_i || trapchk_dyn_exc || br_misal_fast) && sys_drain_busy;
+  // The stall as the plain sum of its classes
+  wire stallchk_other      = fp_busy || lu_wait_any_q || wb_hold || non_ma_wait_f || ma_pipe_stall_f ||
+                             ma_serial_stall_f || irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
 
   always @(posedge clk_i) begin
     if (rst_ni) begin
@@ -1568,6 +1571,11 @@ module sukuna_stage_ex #(
         $display("ERROR [stage_ex]: stall terms %b%b exp=%b%b flush=%b pc=%016h",
                  non_ma_wait_f, sys_ma_stall_f, trapchk_non_ma_wait, trapchk_sys_ma_wait, flush_i, m_pc);
         $fatal(1, "stage_ex trap wait equivalence failed");
+      end
+      if ((ex_stall_o !== (int_busy || stallchk_other)) || (other_ex_stall !== stallchk_other)) begin
+        $display("ERROR [stage_ex]: stall %b%b exp=%b%b pc=%016h",
+                 ex_stall_o, other_ex_stall, int_busy || stallchk_other, stallchk_other, m_pc);
+        $fatal(1, "stage_ex stall equivalence failed");
       end
       if ((s1_older_s1_lo_i !== slot1_is_older_i) || (s1_older_s1_hi_i !== slot1_is_older_i) ||
           (s1_older_s2_lo_i !== slot1_is_older_i) || (s1_older_s2_hi_i !== slot1_is_older_i)) begin
