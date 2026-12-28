@@ -67,8 +67,16 @@ module sukuna_l1_tlb #(
   wire                       refill_is_ddr  = (refill_pa_full >= DDR_BASE) && (refill_pa_full < DDR_END);
 
   localparam CAM_ENTRY_WIDTH = 27 + (PADDR_WIDTH-12) + 16 + 7;
+  localparam CAM_S0_W = CAM_ENTRY_WIDTH / 4;
+  localparam CAM_S1_W = (CAM_ENTRY_WIDTH - CAM_S0_W) / 3;
+  localparam CAM_S2_W = (CAM_ENTRY_WIDTH - CAM_S0_W - CAM_S1_W) / 2;
+  localparam CAM_S3_W = CAM_ENTRY_WIDTH - CAM_S0_W - CAM_S1_W - CAM_S2_W;
   wire [CAM_ENTRY_WIDTH-1:0] cam_entry_rdata [0:NUM_ENTRIES-1];
   wire [NUM_ENTRIES-1:0]     cam_entry_wen;
+  wire [NUM_ENTRIES-1:0]     cam_entry_wen_s0;
+  wire [NUM_ENTRIES-1:0]     cam_entry_wen_s1;
+  wire [NUM_ENTRIES-1:0]     cam_entry_wen_s2;
+  wire [NUM_ENTRIES-1:0]     cam_entry_wen_s3;
   wire                       refill_resp_mode_ok = (refill_resp_satp_mode_i != 4'd0) &&
                                                    (refill_resp_satp_mode_i == satp_mode_i);
   // A translation is installed even if satp.ASID has changed since the walk:
@@ -99,23 +107,99 @@ module sukuna_l1_tlb #(
   reg [3:0]                  refill_fault_mode_q;
   reg [15:0]                 refill_fault_asid_q;
   wire                       refill_id_ok = (refill_resp_id_i == refill_id_q);
+  (* keep = "true" *) wire   cam_install_pre_k = refill_busy_q && refill_id_ok && !refill_fault_i && refill_resp_mode_ok;
 
   genvar ge;
   generate
     for (ge = 0; ge < NUM_ENTRIES; ge = ge + 1) begin : gen_cam_entries
+      wire [CAM_S0_W-1:0] cam_q_s0;
+      wire [CAM_S1_W-1:0] cam_q_s1;
+      wire [CAM_S2_W-1:0] cam_q_s2;
+      wire [CAM_S3_W-1:0] cam_q_s3;
+
       // Only install NON-FAULTING Sv39 translations matching the active request ID & grant-captured MODE
-      assign cam_entry_wen[ge] = refill_resp_valid_i && refill_busy_q && refill_id_ok && !refill_fault_i && refill_resp_mode_ok &&
+      assign cam_entry_wen[ge] = refill_resp_valid_i && cam_install_pre_k &&
                                  (repl_ptr_q == ge[PTR_BITS-1:0]);
+
+      (* dont_touch = "true" *) sukuna_l1_tlb_cam_ce_lut #(
+        .PTR_BITS(PTR_BITS),
+        .ENTRY_ID(ge[PTR_BITS-1:0])
+      ) u_cam_ce_s0 (
+        .resp_vld_i(refill_resp_valid_i),
+        .pre_i     (cam_install_pre_k),
+        .ptr_i     (repl_ptr_q),
+        .o         (cam_entry_wen_s0[ge])
+      );
+      (* dont_touch = "true" *) sukuna_l1_tlb_cam_ce_lut #(
+        .PTR_BITS(PTR_BITS),
+        .ENTRY_ID(ge[PTR_BITS-1:0])
+      ) u_cam_ce_s1 (
+        .resp_vld_i(refill_resp_valid_i),
+        .pre_i     (cam_install_pre_k),
+        .ptr_i     (repl_ptr_q),
+        .o         (cam_entry_wen_s1[ge])
+      );
+      (* dont_touch = "true" *) sukuna_l1_tlb_cam_ce_lut #(
+        .PTR_BITS(PTR_BITS),
+        .ENTRY_ID(ge[PTR_BITS-1:0])
+      ) u_cam_ce_s2 (
+        .resp_vld_i(refill_resp_valid_i),
+        .pre_i     (cam_install_pre_k),
+        .ptr_i     (repl_ptr_q),
+        .o         (cam_entry_wen_s2[ge])
+      );
+      (* dont_touch = "true" *) sukuna_l1_tlb_cam_ce_lut #(
+        .PTR_BITS(PTR_BITS),
+        .ENTRY_ID(ge[PTR_BITS-1:0])
+      ) u_cam_ce_s3 (
+        .resp_vld_i(refill_resp_valid_i),
+        .pre_i     (cam_install_pre_k),
+        .ptr_i     (repl_ptr_q),
+        .o         (cam_entry_wen_s3[ge])
+      );
+
       am_reg_wide #(
-        .W       (CAM_ENTRY_WIDTH),
+        .W       (CAM_S0_W),
         .RST_DATA(1)
-      ) u_cam_entry_ram (
+      ) u_cam_entry_s0 (
         .clk  (clk_i),
         .rst_n(rst_ni),
-        .en   (cam_entry_wen[ge]),
-        .d    (cam_entry_wdata),
-        .q    (cam_entry_rdata[ge])
+        .en   (cam_entry_wen_s0[ge]),
+        .d    (cam_entry_wdata[0 +: CAM_S0_W]),
+        .q    (cam_q_s0)
       );
+      am_reg_wide #(
+        .W       (CAM_S1_W),
+        .RST_DATA(1)
+      ) u_cam_entry_s1 (
+        .clk  (clk_i),
+        .rst_n(rst_ni),
+        .en   (cam_entry_wen_s1[ge]),
+        .d    (cam_entry_wdata[CAM_S0_W +: CAM_S1_W]),
+        .q    (cam_q_s1)
+      );
+      am_reg_wide #(
+        .W       (CAM_S2_W),
+        .RST_DATA(1)
+      ) u_cam_entry_s2 (
+        .clk  (clk_i),
+        .rst_n(rst_ni),
+        .en   (cam_entry_wen_s2[ge]),
+        .d    (cam_entry_wdata[CAM_S0_W+CAM_S1_W +: CAM_S2_W]),
+        .q    (cam_q_s2)
+      );
+      am_reg_wide #(
+        .W       (CAM_S3_W),
+        .RST_DATA(1)
+      ) u_cam_entry_s3 (
+        .clk  (clk_i),
+        .rst_n(rst_ni),
+        .en   (cam_entry_wen_s3[ge]),
+        .d    (cam_entry_wdata[CAM_S0_W+CAM_S1_W+CAM_S2_W +: CAM_S3_W]),
+        .q    (cam_q_s3)
+      );
+
+      assign cam_entry_rdata[ge] = {cam_q_s3, cam_q_s2, cam_q_s1, cam_q_s0};
 
       assign entry_vpn_q[ge]   = cam_entry_rdata[ge][CAM_ENTRY_WIDTH-1 : CAM_ENTRY_WIDTH-27];
       assign entry_ppn_q[ge]   = cam_entry_rdata[ge][CAM_ENTRY_WIDTH-28 : 23];
@@ -259,17 +343,21 @@ module sukuna_l1_tlb #(
             end
           end
 
+          if (refill_busy_q) begin
+            refill_acc_fault_hold_q <= refill_acc_fault_i;
+            refill_fault_mode_q     <= refill_resp_satp_mode_i;
+            refill_fault_asid_q     <= refill_resp_asid_i;
+          end
+
           if (flush_i) begin
             entry_valid_q           <= {NUM_ENTRIES{1'b0}};
             entry_asid_match_q      <= {NUM_ENTRIES{1'b0}};
             refill_busy_q           <= 1'b0;
             refill_id_q             <= refill_id_q + 2'd1;
             refill_fault_hold_q     <= 1'b0;
-            refill_acc_fault_hold_q <= 1'b0;
           end else begin
             if (lookup_valid_i && refill_fault_hold_q) begin
               refill_fault_hold_q     <= 1'b0;
-              refill_acc_fault_hold_q <= 1'b0;
             end
 
             if (!refill_busy_q && !refill_fault_hold_q) begin
@@ -288,9 +376,6 @@ module sukuna_l1_tlb #(
               if (refill_fault_i) begin
                 if (refill_resp_satp_ok) begin
                   refill_fault_hold_q     <= 1'b1;
-                  refill_acc_fault_hold_q <= refill_acc_fault_i;
-                  refill_fault_mode_q     <= refill_resp_satp_mode_i;
-                  refill_fault_asid_q     <= refill_resp_asid_i;
                 end
               end else if (refill_resp_mode_ok) begin
                 entry_valid_q[repl_ptr_q] <= 1'b1;
@@ -527,6 +612,12 @@ module sukuna_l1_tlb #(
             end
           end
 
+          if (refill_busy_q) begin
+            refill_acc_fault_hold_q <= refill_acc_fault_i;
+            refill_fault_mode_q     <= refill_resp_satp_mode_i;
+            refill_fault_asid_q     <= refill_resp_asid_i;
+          end
+
           refill_busy_q <= refill_busy_d;
           if (refill_id_en) begin
             refill_id_q <= refill_id_q + 2'd1;
@@ -536,11 +627,9 @@ module sukuna_l1_tlb #(
             entry_valid_q           <= {NUM_ENTRIES{1'b0}};
             entry_asid_match_q      <= {NUM_ENTRIES{1'b0}};
             refill_fault_hold_q     <= 1'b0;
-            refill_acc_fault_hold_q <= 1'b0;
           end else begin
             if (lookup_valid_i && refill_fault_hold_q) begin
               refill_fault_hold_q     <= 1'b0;
-              refill_acc_fault_hold_q <= 1'b0;
             end
 
             if (!refill_busy_q && !refill_fault_hold_q) begin
@@ -552,9 +641,6 @@ module sukuna_l1_tlb #(
               if (refill_fault_i) begin
                 if (refill_resp_satp_ok) begin
                   refill_fault_hold_q     <= 1'b1;
-                  refill_acc_fault_hold_q <= refill_acc_fault_i;
-                  refill_fault_mode_q     <= refill_resp_satp_mode_i;
-                  refill_fault_asid_q     <= refill_resp_asid_i;
                 end
               end else if (refill_resp_mode_ok) begin
                 entry_valid_q[repl_ptr_q] <= 1'b1;
@@ -611,10 +697,16 @@ module sukuna_l1_tlb #(
 
 `ifndef DISABLE_EQ_MON
   reg [NUM_ENTRIES-1:0] eq_orig_asid_match_q;
+  reg                   eq_orig_acc_fault_hold_q;
+  reg [3:0]             eq_orig_fault_mode_q;
+  reg [15:0]            eq_orig_fault_asid_q;
   integer eq_ei;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      eq_orig_asid_match_q <= {NUM_ENTRIES{1'b0}};
+      eq_orig_asid_match_q     <= {NUM_ENTRIES{1'b0}};
+      eq_orig_acc_fault_hold_q <= 1'b0;
+      eq_orig_fault_mode_q     <= 4'd0;
+      eq_orig_fault_asid_q     <= 16'd0;
     end else begin
       for (eq_ei = 0; eq_ei < NUM_ENTRIES; eq_ei = eq_ei + 1) begin
         if (cam_entry_wen[eq_ei]) begin
@@ -624,7 +716,17 @@ module sukuna_l1_tlb #(
         end
       end
       if (flush_i) begin
-        eq_orig_asid_match_q <= {NUM_ENTRIES{1'b0}};
+        eq_orig_asid_match_q     <= {NUM_ENTRIES{1'b0}};
+        eq_orig_acc_fault_hold_q <= 1'b0;
+      end else begin
+        if (lookup_valid_i && refill_fault_hold_q) begin
+          eq_orig_acc_fault_hold_q <= 1'b0;
+        end
+        if (refill_resp_valid_i && refill_busy_q && refill_id_ok && refill_fault_i && refill_resp_satp_ok) begin
+          eq_orig_acc_fault_hold_q <= refill_acc_fault_i;
+          eq_orig_fault_mode_q     <= refill_resp_satp_mode_i;
+          eq_orig_fault_asid_q     <= refill_resp_asid_i;
+        end
       end
     end
   end
@@ -672,6 +774,22 @@ module sukuna_l1_tlb #(
       eq_tlb_mismatches_q <= 64'd0;
     end else begin
       eq_tlb_checks_q <= eq_tlb_checks_q + 64'd1;
+      if (refill_busy_q && refill_fault_hold_q) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb refill_busy_q and refill_fault_hold_q both set");
+      end
+      if ((cam_entry_wen_s0 !== cam_entry_wen) || (cam_entry_wen_s1 !== cam_entry_wen) ||
+          (cam_entry_wen_s2 !== cam_entry_wen) || (cam_entry_wen_s3 !== cam_entry_wen)) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb split cam_entry_wen mismatch");
+      end
+      if (refill_fault_hold_q &&
+          ((refill_acc_fault_hold_q !== eq_orig_acc_fault_hold_q) ||
+           (refill_fault_mode_q     !== eq_orig_fault_mode_q)     ||
+           (refill_fault_asid_q     !== eq_orig_fault_asid_q))) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb fault hold metadata mismatch");
+      end
       if (IS_ITLB == 0) begin
         if (entry_asid_match_q !== (entry_valid_q & eq_orig_asid_match_q)) begin
           eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
@@ -813,4 +931,18 @@ module sukuna_l1_tlb_or_nor4_lut (
 );
   /* verilator inline_module */
   assign o = or_i || (en_i && !m0 && !m1 && !m2 && !m3);
+endmodule
+
+// Per-slice CAM entry write-enable leaf cell
+module sukuna_l1_tlb_cam_ce_lut #(
+  parameter PTR_BITS = 2,
+  parameter [PTR_BITS-1:0] ENTRY_ID = {PTR_BITS{1'b0}}
+) (
+  input  wire                resp_vld_i,
+  input  wire                pre_i,
+  input  wire [PTR_BITS-1:0] ptr_i,
+  output wire                o
+);
+  /* verilator inline_module */
+  assign o = resp_vld_i && pre_i && (ptr_i == ENTRY_ID);
 endmodule

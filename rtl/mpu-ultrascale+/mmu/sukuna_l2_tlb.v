@@ -76,6 +76,7 @@ module sukuna_l2_tlb #(
   reg [VADDR_WIDTH-1:0] vaddr_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [5:0]             set_idx_q;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [TAG_WIDTH-1:0]   vaddr_tag_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  reg [NUM_WAYS-1:0]    way_valid_s_q;
 
   // Flush tracking & replacement policy via library macros (am_reg_wide & am_ram_dist)
   wire [NUM_SETS-1:0] way_valid_out [0:NUM_WAYS-1];
@@ -130,7 +131,7 @@ module sukuna_l2_tlb #(
   reg  [NUM_WAYS-1:0]       ram_wen;   /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg  [5:0]                ram_waddr; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg  [ENTRY_WIDTH-1:0]    ram_wdata; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  wire [5:0]                ram_raddr = (state_q == S_IDLE) ? req_vaddr_i[17:12] : set_idx_q;
+  wire [5:0]                ram_raddr = req_vaddr_i[17:12];
   wire                      ram_ren   = (state_q == S_IDLE && req_valid_i);
   wire [ENTRY_WIDTH-1:0]    ram_rdata [0:NUM_WAYS-1];
 
@@ -166,7 +167,7 @@ module sukuna_l2_tlb #(
 
   generate
     for (w = 0; w < NUM_WAYS; w = w + 1) begin : gen_hit_check
-      wire                 entry_valid = ram_rdata[w][ENTRY_WIDTH-1] && way_valid_out[w][set_idx_q];
+      wire                 entry_valid = ram_rdata[w][ENTRY_WIDTH-1] && way_valid_s_q[w];
       wire [1:0]           entry_hart  = ram_rdata[w][ENTRY_WIDTH-2 -: 2];
       wire [15:0]          entry_asid  = ram_rdata[w][ENTRY_WIDTH-4 -: 16];
       wire [TAG_WIDTH-1:0] entry_tag   = ram_rdata[w][PPN_WIDTH+7 +: TAG_WIDTH];
@@ -201,7 +202,7 @@ module sukuna_l2_tlb #(
   // --------------------------------------------------------------------------
   // Sequential Control
   // --------------------------------------------------------------------------
-  integer s, wy;
+  integer wy;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       state_q           <= S_IDLE;
@@ -211,6 +212,7 @@ module sukuna_l2_tlb #(
       vaddr_q           <= {VADDR_WIDTH{1'b0}};
       set_idx_q         <= 6'd0;
       vaddr_tag_q       <= {TAG_WIDTH{1'b0}};
+      way_valid_s_q     <= {NUM_WAYS{1'b0}};
       resp_valid_o      <= 1'b0;
       resp_hart_id_o    <= 2'd0;
       resp_satp_mode_o  <= 4'd0;
@@ -230,6 +232,26 @@ module sukuna_l2_tlb #(
       resp_valid_o    <= 1'b0;
       ram_wen         <= {NUM_WAYS{1'b0}};
       ptw_req_valid_o <= 1'b0;
+
+      // Capture output payloads unconditionally; valid flags qualify delivery
+      ptw_req_hart_id_o <= hart_id_q;
+      ptw_req_satp_o    <= satp_q;
+      ptw_req_vaddr_o   <= vaddr_q;
+      resp_satp_mode_o  <= satp_mode_q;
+      resp_asid_o       <= asid_q;
+      resp_hart_id_o    <= (state_q == S_PTW_WAIT) ? ptw_resp_hart_id_i   : hart_id_q;
+      resp_paddr_o      <= (state_q == S_PTW_WAIT) ? ptw_resp_paddr_i     : {selected_hit_ppn, vaddr_q[11:0]};
+      resp_perm_o       <= (state_q == S_PTW_WAIT) ? ptw_resp_perm_i      : selected_hit_perm;
+      resp_fault_o      <= (state_q == S_PTW_WAIT) ? ptw_resp_fault_i     : 1'b0;
+      resp_acc_fault_o  <= (state_q == S_PTW_WAIT) ? ptw_resp_acc_fault_i : 1'b0;
+
+      if (flush_i) begin
+        way_valid_s_q <= {NUM_WAYS{1'b0}};
+      end else if ((state_q == S_IDLE) && req_valid_i) begin
+        for (wy = 0; wy < NUM_WAYS; wy = wy + 1) begin
+          way_valid_s_q[wy] <= way_valid_out[wy][req_vaddr_i[17:12]];
+        end
+      end
 
       // On SFENCE.VMA: way_valid_out clears immediately, and any in-flight walk completes
       // cleanly (without deadlocking the other hart!) while suppressing stale L2-TLB install.
@@ -252,23 +274,11 @@ module sukuna_l2_tlb #(
 
         S_TAG_EVAL: begin
           if (l2_hit && (satp_mode_q != 4'd0) && !flush_i && !flush_suppress_q) begin
-            // L2-TLB Hit! Respond immediately with cached PPN + permissions
-            resp_valid_o     <= 1'b1;
-            resp_hart_id_o   <= hart_id_q;
-            resp_satp_mode_o <= satp_mode_q;
-            resp_asid_o      <= asid_q;
-            resp_paddr_o     <= {selected_hit_ppn, vaddr_q[11:0]};
-            resp_perm_o      <= selected_hit_perm;
-            resp_fault_o     <= 1'b0;
-            resp_acc_fault_o <= 1'b0;
-            state_q          <= S_IDLE;
+            resp_valid_o <= 1'b1;
+            state_q      <= S_IDLE;
           end else if (ptw_req_ready_i) begin
-            // L2-TLB Miss: Request Hardware PTW with the exact latched satp
-            ptw_req_valid_o   <= 1'b1;
-            ptw_req_hart_id_o <= hart_id_q;
-            ptw_req_satp_o    <= satp_q;
-            ptw_req_vaddr_o   <= vaddr_q;
-            state_q           <= S_PTW_WAIT;
+            ptw_req_valid_o <= 1'b1;
+            state_q         <= S_PTW_WAIT;
           end
         end
 
@@ -282,15 +292,7 @@ module sukuna_l2_tlb #(
                                           ptw_resp_perm_i, ptw_resp_paddr_i[PADDR_WIDTH-1:12]};
             end
 
-            // Forward response to L1-TLB
             resp_valid_o     <= 1'b1;
-            resp_hart_id_o   <= ptw_resp_hart_id_i;
-            resp_satp_mode_o <= satp_mode_q;
-            resp_asid_o      <= asid_q;
-            resp_paddr_o     <= ptw_resp_paddr_i;
-            resp_perm_o      <= ptw_resp_perm_i;
-            resp_fault_o     <= ptw_resp_fault_i;
-            resp_acc_fault_o <= ptw_resp_acc_fault_i;
             flush_suppress_q <= 1'b0;
             state_q          <= S_IDLE;
           end
@@ -300,5 +302,154 @@ module sukuna_l2_tlb #(
       endcase
     end
   end
+
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  wire [NUM_WAYS-1:0] eq_way_hit_ref;
+  genvar eq_w;
+  generate
+    for (eq_w = 0; eq_w < NUM_WAYS; eq_w = eq_w + 1) begin : gen_eq_l2_hit
+      wire                 eq_ev   = ram_rdata[eq_w][ENTRY_WIDTH-1] && way_valid_out[eq_w][set_idx_q];
+      wire [1:0]           eq_hart = ram_rdata[eq_w][ENTRY_WIDTH-2 -: 2];
+      wire [15:0]          eq_asid = ram_rdata[eq_w][ENTRY_WIDTH-4 -: 16];
+      wire [TAG_WIDTH-1:0] eq_tag  = ram_rdata[eq_w][PPN_WIDTH+7 +: TAG_WIDTH];
+      wire [6:0]           eq_perm = ram_rdata[eq_w][PPN_WIDTH +: 7];
+      assign eq_way_hit_ref[eq_w] = eq_ev && (eq_hart == hart_id_q) &&
+                                    (eq_perm[4] || (eq_asid == asid_q)) &&
+                                    (eq_tag == vaddr_tag_q);
+    end
+  endgenerate
+  wire eq_l2_hit_ref = |eq_way_hit_ref;
+  reg [PPN_WIDTH-1:0] eq_sel_ppn;
+  reg [6:0]           eq_sel_perm;
+  integer eq_k;
+  always @(*) begin
+    eq_sel_ppn  = hit_ppn[0];
+    eq_sel_perm = hit_perm[0];
+    for (eq_k = 0; eq_k < NUM_WAYS; eq_k = eq_k + 1) begin
+      if (eq_way_hit_ref[eq_k]) begin
+        eq_sel_ppn  = hit_ppn[eq_k];
+        eq_sel_perm = hit_perm[eq_k];
+      end
+    end
+  end
+
+  reg                   eq_resp_valid_q;
+  reg [1:0]             eq_resp_hart_id_q;
+  reg [3:0]             eq_resp_satp_mode_q;
+  reg [15:0]            eq_resp_asid_q;
+  reg [PADDR_WIDTH-1:0] eq_resp_paddr_q;
+  reg [6:0]             eq_resp_perm_q;
+  reg                   eq_resp_fault_q;
+  reg                   eq_resp_acc_fault_q;
+  reg                   eq_ptw_valid_q;
+  reg [1:0]             eq_ptw_hart_id_q;
+  reg [XLEN-1:0]        eq_ptw_satp_q;
+  reg [VADDR_WIDTH-1:0] eq_ptw_vaddr_q;
+  reg [63:0]            eq_l2_checks_q;
+  reg [63:0]            eq_l2_resp_checks_q;
+  reg [63:0]            eq_l2_ptw_checks_q;
+  reg [63:0]            eq_l2_mismatches_q;
+  integer eq_wi;
+
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_resp_valid_q     <= 1'b0;
+      eq_resp_hart_id_q   <= 2'd0;
+      eq_resp_satp_mode_q <= 4'd0;
+      eq_resp_asid_q      <= 16'd0;
+      eq_resp_paddr_q     <= {PADDR_WIDTH{1'b0}};
+      eq_resp_perm_q      <= 7'd0;
+      eq_resp_fault_q     <= 1'b0;
+      eq_resp_acc_fault_q <= 1'b0;
+      eq_ptw_valid_q      <= 1'b0;
+      eq_ptw_hart_id_q    <= 2'd0;
+      eq_ptw_satp_q       <= {XLEN{1'b0}};
+      eq_ptw_vaddr_q      <= {VADDR_WIDTH{1'b0}};
+      eq_l2_checks_q      <= 64'd0;
+      eq_l2_resp_checks_q <= 64'd0;
+      eq_l2_ptw_checks_q  <= 64'd0;
+      eq_l2_mismatches_q  <= 64'd0;
+    end else begin
+      eq_l2_checks_q <= eq_l2_checks_q + 64'd1;
+
+      if (state_q == S_TAG_EVAL) begin
+        for (eq_wi = 0; eq_wi < NUM_WAYS; eq_wi = eq_wi + 1) begin
+          if (way_valid_s_q[eq_wi] !== way_valid_out[eq_wi][set_idx_q]) begin
+            eq_l2_mismatches_q <= eq_l2_mismatches_q + 64'd1;
+            $fatal(1, "l2_tlb way_valid_s_q mismatch");
+          end
+        end
+        if (way_hit !== eq_way_hit_ref) begin
+          eq_l2_mismatches_q <= eq_l2_mismatches_q + 64'd1;
+          $fatal(1, "l2_tlb way_hit mismatch");
+        end
+      end
+
+      if (resp_valid_o !== eq_resp_valid_q || ptw_req_valid_o !== eq_ptw_valid_q) begin
+        eq_l2_mismatches_q <= eq_l2_mismatches_q + 64'd1;
+        $fatal(1, "l2_tlb valid output mismatch");
+      end
+      if (resp_valid_o) begin
+        eq_l2_resp_checks_q <= eq_l2_resp_checks_q + 64'd1;
+        if (resp_hart_id_o   !== eq_resp_hart_id_q   ||
+            resp_satp_mode_o !== eq_resp_satp_mode_q ||
+            resp_asid_o      !== eq_resp_asid_q      ||
+            resp_paddr_o     !== eq_resp_paddr_q     ||
+            resp_perm_o      !== eq_resp_perm_q      ||
+            resp_fault_o     !== eq_resp_fault_q     ||
+            resp_acc_fault_o !== eq_resp_acc_fault_q) begin
+          eq_l2_mismatches_q <= eq_l2_mismatches_q + 64'd1;
+          $fatal(1, "l2_tlb resp payload mismatch");
+        end
+      end
+      if (ptw_req_valid_o) begin
+        eq_l2_ptw_checks_q <= eq_l2_ptw_checks_q + 64'd1;
+        if (ptw_req_hart_id_o !== eq_ptw_hart_id_q ||
+            ptw_req_satp_o    !== eq_ptw_satp_q    ||
+            ptw_req_vaddr_o   !== eq_ptw_vaddr_q) begin
+          eq_l2_mismatches_q <= eq_l2_mismatches_q + 64'd1;
+          $fatal(1, "l2_tlb ptw_req payload mismatch");
+        end
+      end
+
+      eq_resp_valid_q <= 1'b0;
+      eq_ptw_valid_q  <= 1'b0;
+      if (state_q == S_TAG_EVAL) begin
+        if (eq_l2_hit_ref && (satp_mode_q != 4'd0) && !flush_i && !flush_suppress_q) begin
+          eq_resp_valid_q     <= 1'b1;
+          eq_resp_hart_id_q   <= hart_id_q;
+          eq_resp_satp_mode_q <= satp_mode_q;
+          eq_resp_asid_q      <= asid_q;
+          eq_resp_paddr_q     <= {eq_sel_ppn, vaddr_q[11:0]};
+          eq_resp_perm_q      <= eq_sel_perm;
+          eq_resp_fault_q     <= 1'b0;
+          eq_resp_acc_fault_q <= 1'b0;
+        end else if (ptw_req_ready_i) begin
+          eq_ptw_valid_q   <= 1'b1;
+          eq_ptw_hart_id_q <= hart_id_q;
+          eq_ptw_satp_q    <= satp_q;
+          eq_ptw_vaddr_q   <= vaddr_q;
+        end
+      end else if (state_q == S_PTW_WAIT && ptw_resp_valid_i) begin
+        eq_resp_valid_q     <= 1'b1;
+        eq_resp_hart_id_q   <= ptw_resp_hart_id_i;
+        eq_resp_satp_mode_q <= satp_mode_q;
+        eq_resp_asid_q      <= asid_q;
+        eq_resp_paddr_q     <= ptw_resp_paddr_i;
+        eq_resp_perm_q      <= ptw_resp_perm_i;
+        eq_resp_fault_q     <= ptw_resp_fault_i;
+        eq_resp_acc_fault_q <= ptw_resp_acc_fault_i;
+      end
+    end
+  end
+  final begin
+    if (eq_l2_checks_q != 64'd0 || eq_l2_mismatches_q != 64'd0) begin
+      $display("EQ_MON [l2_tlb]: checks=%0d resp_checks=%0d ptw_checks=%0d mismatches=%0d",
+               eq_l2_checks_q, eq_l2_resp_checks_q, eq_l2_ptw_checks_q, eq_l2_mismatches_q);
+    end
+  end
+`endif
+`endif
 
 endmodule

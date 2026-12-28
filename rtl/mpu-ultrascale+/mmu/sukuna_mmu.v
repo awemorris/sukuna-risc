@@ -76,14 +76,20 @@ module sukuna_mmu #(
   wire [NUM_CLIENTS-1:0]                    refill_req;
   wire [NUM_CLIENTS*2-1:0]                  refill_req_id_flat;
   wire [NUM_CLIENTS*(VADDR_WIDTH-2)-1:0]    refill_vaddr_flat;
-  reg  [NUM_CLIENTS-1:0]                    refill_resp_valid;
-  reg  [NUM_CLIENTS*2-1:0]                  refill_resp_id_flat;
-  reg  [NUM_CLIENTS*4-1:0]                  refill_resp_satp_mode_flat;
-  reg  [NUM_CLIENTS*16-1:0]                 refill_resp_asid_flat;
-  reg  [NUM_CLIENTS*(PADDR_WIDTH-2)-1:0]    refill_paddr_flat;
-  reg  [NUM_CLIENTS*7-1:0]                  refill_perm_flat;
-  reg  [NUM_CLIENTS-1:0]                    refill_fault;
-  reg  [NUM_CLIENTS-1:0]                    refill_acc_fault;
+  wire [NUM_CLIENTS-1:0]                    refill_resp_valid;
+  reg  [2:0]                                arb_winner_q;
+  reg  [1:0]                                arb_req_id_q;
+  reg  [2:0]                                arb_rr_q;
+  reg                                       arb_busy_q;
+  reg                                       arb_drop_resp_q;
+  wire                                      l2_resp_valid;
+  wire [1:0]                                l2_resp_hart_id;
+  wire [3:0]                                l2_resp_satp_mode;
+  wire [15:0]                               l2_resp_asid;
+  wire [PADDR_WIDTH-1:0]                    l2_resp_paddr;
+  wire [6:0]                                l2_resp_perm;
+  wire                                      l2_resp_fault;
+  wire                                      l2_resp_acc_fault;
 
   // Register sfence_flush_i (SFENCE.VMA flushes IF1 on T+1; TLB clears on T+1 before refetch on T+2!)
   reg  [NUM_HARTS-1:0]                      sfence_flush_q;
@@ -129,13 +135,13 @@ module sukuna_mmu #(
         .refill_req_id_o    (refill_req_id_flat[h*2 +: 2]),
         .refill_vaddr_w_o   (refill_vaddr_flat[h*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .refill_resp_valid_i(refill_resp_valid[h]),
-        .refill_resp_id_i   (refill_resp_id_flat[h*2 +: 2]),
-        .refill_resp_satp_mode_i(refill_resp_satp_mode_flat[h*4 +: 4]),
-        .refill_resp_asid_i (refill_resp_asid_flat[h*16 +: 16]),
-        .refill_paddr_w_i   (refill_paddr_flat[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
-        .refill_perm_i      (refill_perm_flat[h*7 +: 7]),
-        .refill_fault_i     (refill_fault[h]),
-        .refill_acc_fault_i (refill_acc_fault[h]),
+        .refill_resp_id_i   (arb_req_id_q),
+        .refill_resp_satp_mode_i(l2_resp_satp_mode),
+        .refill_resp_asid_i (l2_resp_asid),
+        .refill_paddr_w_i   (l2_resp_paddr[PADDR_WIDTH-1:2]),
+        .refill_perm_i      (l2_resp_perm),
+        .refill_fault_i     (l2_resp_fault),
+        .refill_acc_fault_i (l2_resp_acc_fault),
         .flush_i            (sfence_flush_q[h])
       );
 
@@ -166,13 +172,13 @@ module sukuna_mmu #(
         .refill_req_id_o    (refill_req_id_flat[(NUM_HARTS + h)*2 +: 2]),
         .refill_vaddr_w_o   (refill_vaddr_flat[(NUM_HARTS + h)*(VADDR_WIDTH-2) +: (VADDR_WIDTH-2)]),
         .refill_resp_valid_i(refill_resp_valid[NUM_HARTS + h]),
-        .refill_resp_id_i   (refill_resp_id_flat[(NUM_HARTS + h)*2 +: 2]),
-        .refill_resp_satp_mode_i(refill_resp_satp_mode_flat[(NUM_HARTS + h)*4 +: 4]),
-        .refill_resp_asid_i (refill_resp_asid_flat[(NUM_HARTS + h)*16 +: 16]),
-        .refill_paddr_w_i   (refill_paddr_flat[(NUM_HARTS + h)*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
-        .refill_perm_i      (refill_perm_flat[(NUM_HARTS + h)*7 +: 7]),
-        .refill_fault_i     (refill_fault[NUM_HARTS + h]),
-        .refill_acc_fault_i (refill_acc_fault[NUM_HARTS + h]),
+        .refill_resp_id_i   (arb_req_id_q),
+        .refill_resp_satp_mode_i(l2_resp_satp_mode),
+        .refill_resp_asid_i (l2_resp_asid),
+        .refill_paddr_w_i   (l2_resp_paddr[PADDR_WIDTH-1:2]),
+        .refill_perm_i      (l2_resp_perm),
+        .refill_fault_i     (l2_resp_fault),
+        .refill_acc_fault_i (l2_resp_acc_fault),
         .flush_i            (sfence_flush_q[h])
       );
     end
@@ -181,12 +187,6 @@ module sukuna_mmu #(
   // --------------------------------------------------------------------------
   // Round-Robin Arbiter for 2*NUM_HARTS L1-TLBs requesting Shared L2-TLB
   // --------------------------------------------------------------------------
-  reg [2:0]              arb_winner_q;
-  reg [1:0]              arb_req_id_q;
-  reg [2:0]              arb_rr_q;
-  reg                    arb_busy_q;
-  reg                    arb_drop_resp_q;
-
   wire                   l2_tlb_req_ready;
   reg                    l2_tlb_req_valid_q;
   reg [1:0]              l2_tlb_req_hart_id_q;
@@ -259,15 +259,6 @@ module sukuna_mmu #(
   // --------------------------------------------------------------------------
   // Shared L2-TLB
   // --------------------------------------------------------------------------
-  wire                   l2_resp_valid;
-  wire [1:0]             l2_resp_hart_id;
-  wire [3:0]             l2_resp_satp_mode;
-  wire [15:0]            l2_resp_asid;
-  wire [PADDR_WIDTH-1:0] l2_resp_paddr;
-  wire [6:0]             l2_resp_perm;
-  wire                   l2_resp_fault;
-  wire                   l2_resp_acc_fault;
-
   wire                   l2_ptw_req_valid;
   wire [1:0]             l2_ptw_req_hart_id;
   wire [XLEN-1:0]        l2_ptw_req_satp;
@@ -348,32 +339,16 @@ module sukuna_mmu #(
   // --------------------------------------------------------------------------
   // Arbiter Tracking and Response Demultiplexing
   // --------------------------------------------------------------------------
-  integer ri;
-  always @(*) begin
-    refill_resp_valid          = {NUM_CLIENTS{1'b0}};
-    refill_resp_id_flat        = {NUM_CLIENTS*2{1'b0}};
-    refill_resp_satp_mode_flat = {NUM_CLIENTS*4{1'b0}};
-    refill_resp_asid_flat      = {NUM_CLIENTS*16{1'b0}};
-    refill_paddr_flat          = {NUM_CLIENTS*(PADDR_WIDTH-2){1'b0}};
-    refill_perm_flat           = {NUM_CLIENTS*7{1'b0}};
-    refill_fault               = {NUM_CLIENTS{1'b0}};
-    refill_acc_fault           = {NUM_CLIENTS{1'b0}};
-
-    if (l2_resp_valid && !arb_drop_resp_q && !winner_flushed) begin
-      for (ri = 0; ri < NUM_CLIENTS; ri = ri + 1) begin
-        if (arb_winner_q == ri[2:0]) begin
-          refill_resp_valid[ri]                                    = 1'b1;
-          refill_resp_id_flat[ri*2 +: 2]                           = arb_req_id_q;
-          refill_resp_satp_mode_flat[ri*4 +: 4]                    = l2_resp_satp_mode;
-          refill_resp_asid_flat[ri*16 +: 16]                       = l2_resp_asid;
-          refill_paddr_flat[ri*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)] = l2_resp_paddr[PADDR_WIDTH-1:2];
-          refill_perm_flat[ri*7 +: 7]                              = l2_resp_perm;
-          refill_fault[ri]                                         = l2_resp_fault;
-          refill_acc_fault[ri]                                     = l2_resp_acc_fault;
-        end
-      end
+  generate
+    for (h = 0; h < NUM_HARTS; h = h + 1) begin : gen_resp_vld
+      localparam [2:0] ITLB_CID = h[2:0];
+      localparam [2:0] DTLB_CID = NUM_HARTS[2:0] + h[2:0];
+      assign refill_resp_valid[h]             = l2_resp_valid && !arb_drop_resp_q &&
+                                                !sfence_flush_q[h] && (arb_winner_q == ITLB_CID);
+      assign refill_resp_valid[NUM_HARTS + h] = l2_resp_valid && !arb_drop_resp_q &&
+                                                !sfence_flush_q[h] && (arb_winner_q == DTLB_CID);
     end
-  end
+  endgenerate
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -411,6 +386,26 @@ module sukuna_mmu #(
     end
   end
 
-  wire _unused_mmu = &{1'b0, l2_tlb_req_ready, l2_resp_hart_id, itlb_cached_ok_unused, 1'b0};
+  wire _unused_mmu = &{1'b0, l2_tlb_req_ready, l2_resp_hart_id, l2_resp_paddr[1:0], itlb_cached_ok_unused, 1'b0};
+
+`ifndef SYNTHESIS
+`ifndef DISABLE_EQ_MON
+  reg [NUM_CLIENTS-1:0] eq_refill_resp_vld_ref;
+  integer eq_ri;
+  always @(*) begin
+    eq_refill_resp_vld_ref = {NUM_CLIENTS{1'b0}};
+    if (l2_resp_valid && !arb_drop_resp_q && !winner_flushed) begin
+      for (eq_ri = 0; eq_ri < NUM_CLIENTS; eq_ri = eq_ri + 1) begin
+        if (arb_winner_q == eq_ri[2:0]) eq_refill_resp_vld_ref[eq_ri] = 1'b1;
+      end
+    end
+  end
+  always @(posedge clk_i) begin
+    if (rst_ni && (refill_resp_valid !== eq_refill_resp_vld_ref)) begin
+      $fatal(1, "sukuna_mmu refill_resp_valid mismatch");
+    end
+  end
+`endif
+`endif
 
 endmodule
