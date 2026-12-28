@@ -74,7 +74,8 @@ module sukuna_l1i_cache #(
   reg [2:0]             ref_beat_q;
   reg [447:0]           refill_shift_q;
   reg                   refill_req_valid_q;
-  reg                   discard_refill_q;
+  reg                   discard_refill_q;  // fence.i during the miss: the line is not installed
+  reg                   miss_killed_q;     // flush during the miss: installed, but not delivered
   reg                   fence_i_flush_q;
   reg                   refill_done_q;
   reg                   refill_err_q;
@@ -148,9 +149,11 @@ module sukuna_l1i_cache #(
   wire [TAG_WIDTH-1:0]   miss_tag     = miss_paddr_w_q[PADDR_WIDTH-1:6+INDEX_BITS];
   wire [2:0]             miss_dw      = miss_paddr_w_q[5:3];
 
-  wire refill_start = miss_busy_q && !ref_wr_busy_q && refill_resp_valid_i && !refill_resp_err_i && !discard_refill_q && !flush_i && !fence_i_flush_q;
-  wire refill_wr_en = refill_start || (ref_wr_busy_q && !flush_i && !fence_i_flush_q);
-  wire refill_fin   = ref_wr_busy_q && (ref_beat_q == 3'd7) && !flush_i && !fence_i_flush_q;
+  // A branch that leaves the line still lets it be written: a loop whose backward
+  // branch ends a line would miss on the next line in every round otherwise
+  wire refill_start = miss_busy_q && !ref_wr_busy_q && refill_resp_valid_i && !refill_resp_err_i && !discard_refill_q && !fence_i_flush_q;
+  wire refill_wr_en = refill_start || (ref_wr_busy_q && !fence_i_flush_q);
+  wire refill_fin   = ref_wr_busy_q && (ref_beat_q == 3'd7) && !fence_i_flush_q;
 
   wire [INDEX_BITS+2:0] wr_dw_addr  = {miss_idx, (ref_wr_busy_q ? ref_beat_q : 3'd0)};
   wire [63:0]           wr_dw_data  = ref_wr_busy_q ? refill_shift_q[63:0] : refill_line_data_i[63:0];
@@ -283,6 +286,7 @@ module sukuna_l1i_cache #(
       refill_shift_q      <= 448'd0;
       refill_req_valid_q  <= 1'b0;
       discard_refill_q    <= 1'b0;
+      miss_killed_q       <= 1'b0;
       fence_i_flush_q     <= 1'b0;
       refill_done_q       <= 1'b0;
       refill_err_q        <= 1'b0;
@@ -301,7 +305,7 @@ module sukuna_l1i_cache #(
       if (flush_i || fence_i_flush_q) begin
         refill_done_q <= 1'b0;
         refill_err_q  <= 1'b0;
-      end else if (refill_fin) begin
+      end else if (refill_fin && !miss_killed_q) begin
         refill_done_q <= 1'b1;
         refill_err_q  <= 1'b0;
       end else if (adv_en_i) begin
@@ -320,6 +324,8 @@ module sukuna_l1i_cache #(
         miss_paddr_w_q <= s2_paddr_w_q;
       end
 
+      miss_killed_q <= miss_busy_q && (miss_killed_q || flush_i || fence_i_flush_q);
+
       if (!miss_busy_q) begin
         discard_refill_q    <= 1'b0;
         ref_wr_busy_q       <= 1'b0;
@@ -335,7 +341,7 @@ module sukuna_l1i_cache #(
         end
       end else if (ref_wr_busy_q) begin
         req_valid_q <= 1'b0;
-        if (flush_i || fence_i_flush_q) begin
+        if (fence_i_flush_q) begin
           // Abort incomplete refill write immediately (valid bit was not set yet)
           ref_wr_busy_q    <= 1'b0;
           miss_busy_q      <= 1'b0;
@@ -363,11 +369,12 @@ module sukuna_l1i_cache #(
         if (refill_resp_valid_i) begin
           refill_req_valid_q <= 1'b0;
           discard_refill_q   <= 1'b0;
-          if (!discard_refill_q && !flush_i && !fence_i_flush_q) begin
+          if (!discard_refill_q && !fence_i_flush_q) begin
             if (refill_resp_err_i) begin
-              // Bus error on I-fetch refill: do NOT install into L1I; deliver Instruction Access Fault!
-              refill_done_q <= 1'b1;
-              refill_err_q  <= 1'b1;
+              // Bus error on I-fetch refill: do NOT install into L1I; deliver Instruction Access Fault,
+              // unless the fetch was flushed
+              refill_done_q <= !miss_killed_q && !flush_i;
+              refill_err_q  <= !miss_killed_q && !flush_i;
               miss_busy_q   <= 1'b0;
             end else begin
               // Beat 0 written on this edge; capture if miss_dw==0, shift beats 1..7 on subsequent cycles
@@ -379,10 +386,10 @@ module sukuna_l1i_cache #(
               ref_beat_q      <= 3'd1;
             end
           end else begin
-            // Discarded refill (flush arrived during wait); IF1 holds redirected pc_q and retries next cycle
+            // Discarded refill (fence.i arrived during the wait); IF1 holds redirected pc_q and retries next cycle
             miss_busy_q <= 1'b0;
           end
-        end else if (flush_i || fence_i_flush_q) begin
+        end else if (fence_i_flush_q) begin
           discard_refill_q <= 1'b1;
         end
       end
