@@ -8,7 +8,7 @@
 /*
  * am_add: a W-bit adder with carry in and out, {co, s} = a + b + ci
  * (combinational; one CARRY4/CARRY8 chain on Xilinx FPGAs when USE_DSP = 0).
- * Every signal addition outside rtl/library/arith/ is an instance of this
+ * Every signal addition outside the library's arith/ is an instance of this
  * module, am_sub or am_addsub (docs/style.md, "Arithmetic"); a unit whose
  * additions are not used in the same cycle shares one instance with its
  * operands selected in front of it.
