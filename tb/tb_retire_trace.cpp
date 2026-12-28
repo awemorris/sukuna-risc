@@ -39,9 +39,12 @@
  *   B1. A hart is told that its stores are drained only when every write and
  *       cache-block operation of that hart that the arbiter granted has ended
  *       in the L2 (counted here, apart from the logic of the RTL)
- *   B2. While a CBO or L1I request waits for the arbiter (and is not hidden by
- *       the lock of another hart), L1D requests are not granted twice without
- *       a CBO or L1I request in between
+ *   B2. Turns of the arbiter, for each L1I, L1D and CBO requester on its own,
+ *       while it waits and is not hidden by the lock of another hart: it is
+ *       passed over by at most turn_bound() grants to the other requesters
+ *       (PTW not counted), and a CBO or L1I request is not passed over by two L1D
+ *       grants without a CBO or L1I grant in between.  The most grants each
+ *       requester waited for is printed at the end (TURNMAX)
  */
 
 #include <cstdint>
@@ -340,29 +343,69 @@ struct DrainMon {
   }
 };
 
-// B2: a request of the arbiter below L1D.  Bit r of pend: CBO of hart r, or
-// L1I of hart r - NHARTS, waits and is not hidden by the lock.
+// B2: the turns of the arbiter.  Requester r: L1I of hart r, L1D of hart
+// r - NHARTS or CBO of hart r - 2 * NHARTS.  Bit r of pend: it waits and is not
+// hidden by the lock.  Bit r of grant: it is granted.  A grant is seen one
+// cycle after it was decided, so it is compared with pend of the cycle before.
+constexpr int NREQ = 3 * NHARTS;
+
+// Most grants to others that a waiting requester may see, with two harts.  Each
+// is the largest count seen in the retire tests plus a small margin:
+//   L1D  3 seen: the other L1D once, and a turn of the pair below L1D on each
+//        side of it.  Bound 4.
+//   L1I  7 seen: the pair gets every other turn, and a CBO of either hart and
+//        the other L1I can take those turns first.  Bound 8.
+//   CBO  1 seen: at worst the other CBO once with an L1D turn on each side.
+//        Bound 3.
+constexpr unsigned turn_bound(int r) { return r < NHARTS ? 8 : r < 2 * NHARTS ? 4 : 3; }
+
 struct TurnMon {
-  unsigned cnt[2 * NHARTS] = {0};
+  unsigned passed[NREQ] = {0}, passed_max[NREQ] = {0}, l1d_twice[NREQ] = {0};
   uint32_t pend_q = 0;
   uint64_t fails = 0;
 
-  void cycle(uint64_t c, uint32_t pend, bool l1d_grant, bool low_grant) {
-    for (int r = 0; r < 2 * NHARTS; r++) {
-      if (low_grant) {
-        cnt[r] = 0;
-      } else if (l1d_grant && ((pend_q >> r) & 1U)) {
-        // the grant was decided in the cycle before, with pend_q
-        if (++cnt[r] == 2) {
+  static const char *kind(int r) { return r < NHARTS ? "L1I" : r < 2 * NHARTS ? "L1D" : "CBO"; }
+
+  void cycle(uint64_t c, uint32_t pend, uint32_t grant) {
+    const uint32_t l1d_mask = ((1U << NHARTS) - 1U) << NHARTS;
+    const bool l1d_grant = (grant & l1d_mask) != 0;
+    const bool low_grant = (grant & ~l1d_mask) != 0;
+    for (int r = 0; r < NREQ; r++) {
+      const bool low = r < NHARTS || r >= 2 * NHARTS;
+      if ((grant >> r) & 1U) {
+        passed[r] = 0;
+      } else if (grant != 0 && ((pend_q >> r) & 1U)) {
+        if (++passed[r] > passed_max[r]) passed_max[r] = passed[r];
+        if (passed[r] == turn_bound(r) + 1) {
           if (fails < 5)
-            std::fprintf(stderr, "ASSERT FAIL [B2 L1D twice before a waiting %s of hart %d] cyc=%llu\n",
-                         r < NHARTS ? "CBO" : "L1I", r % NHARTS, (unsigned long long)c);
+            std::fprintf(stderr, "ASSERT FAIL [B2 %s of hart %d passed over %u times] cyc=%llu\n",
+                         kind(r), r % NHARTS, passed[r], (unsigned long long)c);
           fails++;
         }
       }
-      if (!((pend >> r) & 1U)) cnt[r] = 0;
+      if (low_grant) {
+        l1d_twice[r] = 0;
+      } else if (low && l1d_grant && ((pend_q >> r) & 1U)) {
+        if (++l1d_twice[r] == 2) {
+          if (fails < 5)
+            std::fprintf(stderr, "ASSERT FAIL [B2 L1D twice before a waiting %s of hart %d] cyc=%llu\n",
+                         kind(r), r % NHARTS, (unsigned long long)c);
+          fails++;
+        }
+      }
+      if (!((pend >> r) & 1U)) {
+        passed[r] = 0;
+        l1d_twice[r] = 0;
+      }
     }
     pend_q = pend;
+  }
+
+  void report() {
+    std::printf("TURNMAX");
+    for (int r = 0; r < NREQ; r++)
+      std::printf(" %s%d=%u", kind(r), r % NHARTS, passed_max[r]);
+    std::printf("\n");
   }
 };
 
@@ -935,13 +978,15 @@ int main(int argc, char **argv) {
       uint32_t mask   = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__lock_mask_q;
       uint32_t cbo_v  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__cbo_req_valid_i;
       uint32_t l1i_v  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__l1i_req_valid_i;
+      uint32_t l1d_v  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__l1d_req_valid_i;
       drain.cycle(cycles, (is_wr ? l1d_g : 0U) | cbo_g,
                   r->sukuna_top__DOT__u_l2_cache__DOT__state_q,
                   r->sukuna_top__DOT__u_l2_cache__DOT__req_write_q ||
                     r->sukuna_top__DOT__u_l2_cache__DOT__req_cbo_op_q != 0,
                   r->sukuna_top__DOT__u_l2_cache__DOT__req_src_q,
                   r->sukuna_top__DOT__u_core__DOT__l1d_sbuf_all_empty_q);
-      turn.cycle(cycles, (cbo_v & mask) | (l1i_v << NHARTS), l1d_g != 0, (cbo_g | l1i_g) != 0);
+      turn.cycle(cycles, l1i_v | ((l1d_v & mask) << NHARTS) | ((cbo_v & mask) << (2 * NHARTS)),
+                 l1i_g | (l1d_g << NHARTS) | (cbo_g << (2 * NHARTS)));
     }
 
     u->m_axi_arready = arready; u->m_axi_rvalid = rvalid; u->m_axi_rlast = rlast;
@@ -1037,6 +1082,7 @@ int main(int argc, char **argv) {
     irqlat.report();
     assert_fails += irqlat.fails;
   }
+  turn.report();
   assert_fails += drain.fails + turn.fails;
   if (need_port_block) {
     /* FP loads that had to wait for the FP register write port */

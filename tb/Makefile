@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd retire-drain retire-irqlat retire-litmus mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self
+.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd retire-drain retire-irqlat retire-litmus retire-turns mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self
 
 all: run fp-check
 
@@ -438,8 +438,11 @@ retire-irqlat: $(WORK)/obj_retire/Vretire_top
 retire-litmus: $(WORK)/obj_retire/Vretire_top
 	bash livelock/litmus.sh $(WORK)/obj_retire/Vretire_top $(WORK)/litmus
 
+retire-turns: $(WORK)/obj_retire/Vretire_top
+	bash livelock/turns.sh $(WORK)/obj_retire/Vretire_top $(WORK)/turns
+
 LIVE_LIMIT ?= 1000
-retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin retire-drain retire-irqlat retire-litmus
+retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin retire-drain retire-irqlat retire-litmus retire-turns
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=1 +wdelay=1 +max=1000000 +check_harts=3
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=9 +wdelay=5 +max=1000000 +check_harts=3
 	bash livelock/live.sh $(WORK)/obj_retire/Vretire_top $(WORK)/live $(LIVE_LIMIT)
