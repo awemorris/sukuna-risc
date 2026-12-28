@@ -603,11 +603,15 @@ module sukuna_stage_id #(
   (* keep = "true" *) wire next_ex_fp_int          = next_ex_valid && next_m_fp_int;
   wire [11:0] next_m_csr       = if2_slot1_is_older_i ? d1_csr_addr : d0_csr_addr;
   (* keep = "true" *) wire next_ex_fflags_csr      = next_ex_is_csr && ((next_m_csr == 12'h001) || (next_m_csr == 12'h003));
-  wire next_ex_instret_csr     = next_ex_is_csr && ((next_m_csr == 12'hB02) || (next_m_csr == 12'hC02));
+  // Decoded per slot, so that it does not load next_ex_is_csr
+  wire d0_is_instret           = d0_is_csr && ((d0_csr_addr == 12'hB02) || (d0_csr_addr == 12'hC02));
+  wire d1_is_instret           = d1_is_csr && ((d1_csr_addr == 12'hB02) || (d1_csr_addr == 12'hC02));
+  wire next_ex_instret_csr     = next_ex_valid && (if2_slot1_is_older_i ? d1_is_instret : d0_is_instret);
   (* keep = "true" *) wire next_ex_br_or_jal_imm1  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jal_imm1 : d0_br_or_jal_imm1);
   (* keep = "true" *) wire next_ex_is_jalr         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jalr : d0_is_jalr);
   (* keep = "true" *) wire next_ex_is_jump         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jump : d0_is_jump);
-  (* keep = "true" *) wire next_ex_ext_wb          = next_ex_is_csr || next_ex_is_jump;
+  (* keep = "true" *) wire next_ex_ext_wb          = next_ex_valid && (if2_slot1_is_older_i ? (d1_is_csr || d1_is_jump)
+                                                                                             : (d0_is_csr || d0_is_jump));
 
   // Main-pipe ALU result-mux select bits decoded before the EX boundary
   wire [4:0] next_m_alu_op     = if2_slot1_is_older_i ? d1_alu_op  : d0_alu_op;

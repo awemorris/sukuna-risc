@@ -920,6 +920,12 @@ module sukuna_stage_ex #(
   // FMA, which does not use it).  No stall or flush term reaches the enables of
   // the wide registers
   wire       new_conf = ex_fp_int_i || !ma_busy;
+
+  // Next valid bits with fp_push, which follows the EX stall, left to the last step
+  (* keep = "true" *) wire q0_stay = q0_load ? (q1_valid_q && !q1_drop) : !q0_drop;
+  (* keep = "true" *) wire q0_open = q0_load && !q1_valid_q;
+  (* keep = "true" *) wire q1_stay = !q0_load && q1_valid_q && !q1_drop;
+  (* keep = "true" *) wire q1_open = !q0_load && !q1_valid_q;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       q0_len_q    <= 8'd0;          q1_len_q    <= 8'd0;
@@ -973,8 +979,8 @@ module sukuna_stage_ex #(
       q1_cnt_q   <= 1'b0;
     end else begin
       // fp_push never meets a valid q1; q1 is valid only behind a valid q0
-      q0_valid_q <= q0_load ? (q1_valid_q ? !q1_drop : fp_push) : !q0_drop;
-      q1_valid_q <= q0_load ? 1'b0 : ((q1_valid_q && !q1_drop) || (fp_push && !q1_valid_q));
+      q0_valid_q <= q0_stay || (q0_open && fp_push);
+      q1_valid_q <= q1_stay || (q1_open && fp_push);
       q0_conf_q  <= q0_load ? (q1_valid_q ? q1_conf_now : new_conf) : q0_conf_now;
       q1_conf_q  <= q1_valid_q ? q1_conf_now : new_conf;
       q0_cnt_q   <= q0_load ? (q1_valid_q ? (q1_cnt_q || q1_count) : ex_fp_int_i) : (q0_cnt_q || q0_count);
@@ -1171,8 +1177,9 @@ module sukuna_stage_ex #(
       ((ex_sys_or_id_exc_i || br_misal_fast) && stall_sys_drain) ||
       (ex_valid_i && interrupt_pending_i && (ma_out_valid || wb_l0_pending_q || wb_sys_in_flight));
   // The same with the busy units, for the stall itself.  wb_hold is a compare
-  // and joins here, one step later
-  (* keep = "true" *) wire stall_early_eu = stall_early || wb_hold || int_busy || fp_busy;
+  // and joins last, apart from the int_busy || wb_hold of the write-back enables
+  (* keep = "true" *) wire stall_early_busy = stall_early || int_busy || fp_busy;
+  (* keep = "true" *) wire stall_early_eu = stall_early_busy || wb_hold;
   (* keep = "true" *) wire stall_ma_pipe = ma_pipe_stall_f;
   assign non_eu_stall    = stall_early || wb_hold || (stall_on_busy && ma_busy) ||
                            (stall_dyn && (ma_busy || stall_sys_drain)) || stall_ma_pipe;
