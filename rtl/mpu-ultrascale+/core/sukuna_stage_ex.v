@@ -332,6 +332,7 @@ module sukuna_stage_ex #(
 
   wire [XLEN-1:0] int_wb_data;
   wire [XLEN-1:0] ma_wb_data;
+  wire [XLEN-1:0] ma_wb_data_agu;
 
   // Pipe-keyed MA capture state: [0]=m_rs1, [1]=m_rs2, [2]=ma_rs1, [3]=ma_rs2, [6:4]=fpr_rs{3:1}
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_q;
@@ -430,10 +431,10 @@ module sukuna_stage_ex #(
         .s_i(ma_en_l0_wdata_i[SL]), .a_i(l1_src2_i[fb]), .b_i(l0_src2_i[fb]), .y_o(ma_reg_s2[fb])
       );
       sukuna_ex_mux2_lut u_ma_ma_s1 (
-        .s_i(ma_ma_cap_vec[0][SL]), .a_i(ma_wb_data[fb]), .b_i(ma_cap_data_q[2][fb]), .y_o(ma_ma_s1[fb])
+        .s_i(ma_ma_cap_vec[0][SL]), .a_i(ma_wb_data_agu[fb]), .b_i(ma_cap_data_q[2][fb]), .y_o(ma_ma_s1[fb])
       );
       sukuna_ex_mux2_lut u_ma_ma_s2 (
-        .s_i(ma_ma_cap_vec[1][SL]), .a_i(ma_wb_data[fb]), .b_i(ma_cap_data_q[3][fb]), .y_o(ma_ma_s2[fb])
+        .s_i(ma_ma_cap_vec[1][SL]), .a_i(ma_wb_data_agu[fb]), .b_i(ma_cap_data_q[3][fb]), .y_o(ma_ma_s2[fb])
       );
       sukuna_ex_mux2_lut u_ma_int (
         .s_i(wb_hold_cap_ma_q[SL]), .a_i(int_out_result[fb]), .b_i(wb_hold_data_q[fb]), .y_o(ma_int[fb])
@@ -1012,7 +1013,7 @@ module sukuna_stage_ex #(
   wire [2:0]      ma_safe_seq_l1i, ma_safe_seq_ex, ma_safe_seq_id;
 
   wire            ma_out_valid, ma_out_writes_fpr, ma_out_exc;
-  wire [XLEN-1:0] ma_out_pc, ma_out_rdata, ma_out_tval;
+  wire [XLEN-1:0] ma_out_pc, ma_out_rdata, ma_out_rdata_agu, ma_out_tval;
   wire [4:0]      ma_out_rd;
   wire [5:0]      ma_out_cause;
 
@@ -1114,6 +1115,7 @@ module sukuna_stage_ex #(
     .resp_seq_next_o       (ma_out_seq_next),
     .resp_rd_o             (ma_out_rd),
     .resp_rdata_o          (ma_out_rdata),
+    .resp_rdata_agu_o      (ma_out_rdata_agu),
     .resp_writes_fpr_o     (ma_out_writes_fpr),
     .resp_exc_o            (ma_out_exc),
     .resp_cause_o          (ma_out_cause),
@@ -1133,6 +1135,7 @@ module sukuna_stage_ex #(
   assign ma_al_is_fp_o       = ma_al_is_fp;
   assign ma_al_has_gpr_rd_o  = ma_al_has_gpr_rd;
   assign ma_wb_data          = ma_out_rdata;
+  assign ma_wb_data_agu      = ma_out_rdata_agu;
   assign ma_busy_o           = ma_busy;
 
   // --------------------------------------------------------------------------
@@ -1643,8 +1646,8 @@ module sukuna_stage_ex #(
       end
       if (!ma_cap_vld_q[0] && (fwd_sel_m_rs1_ctrl  == FWD_MA_WB)) ma_cap_data_q[0] <= ma_wb_data;
       if (!ma_cap_vld_q[1] && (fwd_sel_m_rs2_ctrl  == FWD_MA_WB)) ma_cap_data_q[1] <= ma_wb_data;
-      if (!ma_cap_vld_q[2] && (fwd_sel_ma_rs1_ctrl == FWD_MA_WB)) ma_cap_data_q[2] <= ma_wb_data;
-      if (!ma_cap_vld_q[3] && (fwd_sel_ma_rs2_ctrl == FWD_MA_WB)) ma_cap_data_q[3] <= ma_wb_data;
+      if (!ma_cap_vld_q[2] && (fwd_sel_ma_rs1_ctrl == FWD_MA_WB)) ma_cap_data_q[2] <= ma_wb_data_agu;
+      if (!ma_cap_vld_q[3] && (fwd_sel_ma_rs2_ctrl == FWD_MA_WB)) ma_cap_data_q[3] <= ma_wb_data_agu;
       if (!ma_cap_vld_q[4] && (fwd_sel_fpr_rs1_i != FWD_NONE))
         ma_cap_data_q[4] <= (fwd_sel_fpr_rs1_i == FWD_MA_WB) ? ma_wb_data : fp_unit_res_q;
       if (!ma_cap_vld_q[5] && (fwd_sel_fpr_rs2_i != FWD_NONE))
@@ -1987,6 +1990,9 @@ module sukuna_stage_ex #(
           (fp_ma_cap_vld_s0_q !== ma_cap_vld_q[6:4]) || (fp_ma_cap_vld_s1_q !== ma_cap_vld_q[6:4]) ||
           (fp_ma_cap_vld_s2_q !== ma_cap_vld_q[6:4]) || (fp_ma_cap_vld_s3_q !== ma_cap_vld_q[6:4])) begin
         $fatal(1, "stage_ex: ma_cap_vld copy mismatch");
+      end
+      if (ma_wb_data_agu !== ma_wb_data) begin
+        $fatal(1, "stage_ex: ma_wb_data_agu mismatch");
       end
       if ((wb_hold_cap_a_q  !== {4{wb_hold_cap_q}}) || (wb_hold_cap_b_q  !== {4{wb_hold_cap_q}}) ||
           (wb_hold_cap_ma_q !== {4{wb_hold_cap_q}})) begin

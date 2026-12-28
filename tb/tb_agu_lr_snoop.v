@@ -102,7 +102,7 @@ module tb_agu_lr_snoop;
     .cbo_req_valid_o (), .cbo_req_op_o (), .cbo_paddr_w_o (),
     .cbo_req_ready_i (1'b0), .cbo_resp_valid_i (1'b0),
     .resp_valid_o (resp_valid_o), .resp_pc_o (), .resp_seq_o (resp_seq_o), .resp_rd_o (),
-    .resp_rdata_o (resp_rdata_o), .resp_writes_fpr_o (), .resp_exc_o (resp_exc_o),
+    .resp_rdata_o (resp_rdata_o), .resp_rdata_agu_o (), .resp_writes_fpr_o (), .resp_exc_o (resp_exc_o),
     .resp_cause_o (), .resp_tval_o ()
   );
 
