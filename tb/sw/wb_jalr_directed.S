@@ -327,6 +327,81 @@ ret_3h_2:
     li      t0, -1
     bne     s5, t0, fail_3
 
+    /* ======================================================================
+     * Group 4: JALR whose rs1 comes from a multi-cycle integer instruction,
+     *          while an older load is still in flight
+     * ====================================================================== */
+
+    /* aligned target: must jump, must not trap */
+.macro jalr_ok op, mk, sh, line
+    li      s5, -1
+    lla     t0, 2f
+    li      t3, \sh
+    \mk     t2, t0, t3
+    li      t4, 0x80090000 + \line * 64
+    .balign 8
+    ld      a1, 0(t4)           /* cold line */
+    \op     t1, t2, t3
+    jalr    zero, t1, 0
+    j       fail_4
+    .balign 4
+2:  li      t0, -1
+    bne     s5, t0, fail_4
+.endm
+
+    /* misaligned target after a load that ends well: the JALR traps */
+.macro jalr_mis op, mk, sh, line
+    li      s5, -1
+    lla     s7, 2f
+    addi    t0, s7, 2
+    li      t3, \sh
+    \mk     t2, t0, t3
+    li      t4, 0x80090000 + \line * 64
+    .balign 8
+    ld      a1, 0(t4)
+    \op     t1, t2, t3
+1:  jalr    zero, t1, 0
+    j       fail_4
+    .balign 4
+2:  lla     t5, 1b
+    bne     s4, t5, fail_4
+    bne     s5, zero, fail_4
+    bne     s6, t0, fail_4
+.endm
+
+    /* misaligned target after a load that faults late: the load traps */
+.macro jalr_err op, mk, sh
+    li      s5, -1
+    lla     s7, 2f
+    addi    t0, s7, 2
+    li      t3, \sh
+    \mk     t2, t0, t3
+    .balign 8
+1:  ld      a1, 0(s9)           /* cause 5 */
+    \op     t1, t2, t3
+    jalr    zero, t1, 0
+    j       fail_4
+    .balign 4
+2:  lla     t5, 1b
+    bne     s4, t5, fail_4
+    li      t5, 5
+    bne     s5, t5, fail_4
+    bne     s6, s9, fail_4
+.endm
+
+    jalr_ok  srl,  sll, 4,  0
+    jalr_ok  sll,  srl, 2,  1
+    jalr_ok  mul,  div, 1,  2
+    jalr_ok  divu, mul, 3,  3
+    jalr_mis srl,  sll, 4,  4
+    jalr_mis sll,  srl, 1,  5
+    jalr_mis mul,  div, 1,  6
+    jalr_mis divu, mul, 3,  7
+    jalr_err srl,  sll, 4
+    jalr_err sll,  srl, 1
+    jalr_err mul,  div, 1
+    jalr_err divu, mul, 3
+
     /* Exit PASS */
     li      t0, 3
     sd      t0, 0(s11)
@@ -343,6 +418,10 @@ fail_2:
     j       park_hart1
 fail_3:
     li      t0, 0x303
+    sd      t0, 8(s11)
+    j       park_hart1
+fail_4:
+    li      t0, 0x304
     sd      t0, 8(s11)
     j       park_hart1
 

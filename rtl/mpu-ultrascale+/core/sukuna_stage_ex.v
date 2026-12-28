@@ -1687,7 +1687,8 @@ module sukuna_stage_ex #(
       if (flush_i || !ex_freeze) begin
         jalr_chk_q <= 1'b0;
         jalr_mis_q <= 1'b0;
-      end else if (ex_is_jalr_i && !lu_wait_any_q && !jalr_chk_q) begin
+      end else if (ex_is_jalr_i && !lu_wait_any_q && !int_busy && !jalr_chk_q) begin
+        // while int_busy is set, a forwarded result of the integer unit is not final
         jalr_chk_q <= 1'b1;
         jalr_mis_q <= br_target_bit1;
       end
