@@ -5,6 +5,9 @@
 //   0 .. NUM_HARTS-1             : L1I[0 .. NUM_HARTS-1]
 //   NUM_HARTS .. 2*NUM_HARTS-1   : L1D[0 .. NUM_HARTS-1]
 //   2*NUM_HARTS                  : PTW
+//   2*NUM_HARTS+1 .. 3*NUM_HARTS : CBO[0 .. NUM_HARTS-1]
+// Priority: PTW first.  L1D goes before CBO, and CBO before L1I, but L1D and
+// the pair below it take turns when both wait
 // ============================================================================
 
 `timescale 1ns / 1ps

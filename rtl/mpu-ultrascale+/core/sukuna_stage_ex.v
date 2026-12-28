@@ -1071,8 +1071,7 @@ module sukuna_stage_ex #(
 
   // Every older instruction has left EX and MA.  The last one may commit in this
   // very cycle, and the counter holds it two cycles later: a read of minstret or
-  // instret waits for those two cycles.  The wait does not start again when a
-  // store of another hart fills the store buffers meanwhile
+  // instret waits for those two cycles.  Once started, the wait runs to its end
   wire csr_drained = is_csr_op && !csr_done_q && !int_busy && !ma_busy && !sys_ma_stall && !lu_wait_any_q &&
                      !fp_csr_wait;
 

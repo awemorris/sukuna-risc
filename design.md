@@ -612,7 +612,7 @@ DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスし�
 - **非キャッシュ／非 DDR 物理アドレス (PMA)**: 変換後 PA が DDR4 ウィンドウ外（`PA < 0x8000_0000` または `PA >= 0xC000_0000`：BootROM/OCM/CLINT/PLIC/MMIO 等）の場合、L2 要求・AXI トラフィックを一切発行せず安全な no-op として即座にリタイアします。
 
 ### 8.4 キャッシュ階層動作と同期完了保証
-1. **ローカルストアバッファ排出**: EX 段で CBO 発行前に当該 Hart の L1D ストアバッファおよび L2 書込パイプライン（`l1d_sbuf_empty_i`）が空になるまで待機し、先行ストアが L2 に反映済みであることを保証します。
+1. **ローカルストアバッファ排出**: EX 段で CBO 発行前に、当該 Hart 自身の L1D ストアバッファが空になり、当該 Hart の L2 への書込（ストアと CBO）が終わるまで待機し（`l1d_sbuf_empty_i`）、先行ストアが L2 に反映済みであることを保証します。他の Hart の書込は待ちません（§10 の「ストアの排出の待ちと L2 の調停」）。
 2. **全 Hart L1D 無効化ブロードキャスト**: `cbo.inval` および `cbo.flush` 実行時、共有 `sukuna_l2_cache` が `back_inv_valid_o` を発行し、`sukuna_l1d_coherence` 経由で**全 Hart の L1D キャッシュ**および LR/SC 予約から対象 64B ラインを無効化します。
 3. **共有 L2 キャッシュ作用と同期完了**:
    - `cbo.clean`: Hit & Dirty 時のみ 4-beat 128-bit AXI4 書き戻しを実行し、`B` 応答完了＋L2 Dirty ビットクリア後に完了応答を返却。
@@ -671,6 +671,11 @@ Sukuna-RISC（UltraScale+ 版）における精密割り込み、キャッシュ
   - EX 割り込みプリエンプト時に委譲判定（`l0_force_irq_deleg_q`）を `l0_force_irq_cause_q` と同期ラッチし、S 委譲割り込みと M 割り込みの競合を防止。
   - AXI4 BIU の 512-bit キャッシュライン応答を常に 4 本のラッチ済みビートバッファ `{rdata_buf3_q..rdata_buf0_q}` から出力（`RVALID=0` 後の `m_axi_rdata` 非依存）。
   - PLIC の Claim 読出しで `pending_q && !claimed_q` を原子的に再検証し、Claim 成立時に同一 ID を保持する全コンテキスト候補と進行中スキャンを無効化（および Complete 時の対象コンテキスト enable 検証）。
+- **ストアの排出の待ちと L2 の調停**:
+  - システム命令（CSR 命令、`ecall`、`ebreak`、`mret`、`sret`、`wfi`、`fence`、`fence.i`、`sfence.vma`）、ID で例外が決まった命令、例外になる FP／CBO 命令、非整列ターゲットの分岐、`LR`／`SC`／AMO／CBO は、EX 段で自 hart の先行ストアが L2 に反映されるまで待ちます。
+  - 待つ物は、自 hart の L1D ストアバッファ、L2 arbiter の段レジスタにある自 hart の書込と CBO、L2 の中にある自 hart の書込と CBO だけです（L2 が処理中の要求の source ID で hart を分ける）。他の hart の書込は待ちません。
+  - 割り込みの受け付けはストアの排出を待ちません（先行する MA 命令と WB の完了を待つ）。
+  - L2 arbiter は PTW を最優先とし、次に L1D、CBO、L1I の順です。ただし L1D を受け付けた時に CBO か L1I の要求が待っていたら、次の回（PTW を除く）は CBO／L1I の番になります（CBO が L1I より先）。ストアを止めずに続ける hart があっても、他の hart の命令の refill と CBO は待たされ続けません。AMO のロックで隠れた CBO は番を取りません。同じ種類の中の hart は round robin で選びます。
 - **フル物理アドレス PMA & バスエラー伝播**:
   - `sukuna_defines.vh` に `SUKUNA_DDR_BASE = 40'h00_8000_0000` / `SUKUNA_DDR_END = 40'h00_C000_0000` を定義し、AGU の `is_uncached` と Zicbom `cbo_line_is_ddr` をフル PA 範囲比較化。オンチップ CLINT/PLIC デコードも `sel_addr[63:32] == 0` を要求し、4 GiB 超 PCIe 64-bit MMIO とのエイリアシング・誤キャッシュを防止。
   - BIU → L2 → L2 Arbiter → L1D/L1I/PTW → AGU/IF2/MMU へキャッシュラインリフィル時の AXI4 `rresp` エラーを完全伝播し、DECERR/SLVERR 時にエラーラインを L2/L1D/L1I/TLB へ未登録としたうえで精密アクセスフォルトを送出：
