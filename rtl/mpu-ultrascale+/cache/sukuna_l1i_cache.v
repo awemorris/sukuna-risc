@@ -27,6 +27,8 @@ module sukuna_l1i_cache #(
   // Pipeline IF Interface (Word-aligned: bits [1:0] omitted)
   input  wire                       fetch_req_valid_i,
   input  wire                       adv_en_i,
+  input  wire [WAYS-1:0]            ram_adv_en_i,
+  input  wire [WAYS-1:0]            tag_adv_en_i,
   input  wire                       flush_i,
   input  wire [PADDR_WIDTH-1:2]     fetch_paddr_w_i,
   output wire                       fetch_resp_valid_o,
@@ -183,7 +185,7 @@ module sukuna_l1i_cache #(
           valid_q      <= {SETS{1'b0}};
           way_vld_s2_q <= 1'b0;
         end else begin
-          if (adv_en_i) begin
+          if (tag_adv_en_i[w]) begin
             way_vld_s2_q <= !fence_i_flush_q && valid_q[look_idx];
           end
           if (fence_i_flush_q) begin
@@ -209,7 +211,7 @@ module sukuna_l1i_cache #(
         .we   (way_tag_wen),
         .waddr(miss_idx),
         .wdata(miss_tag),
-        .re   (adv_en_i),
+        .re   (tag_adv_en_i[w]),
         .raddr(look_idx),
         .rdata(tag_rdata[w])
       );
@@ -224,7 +226,7 @@ module sukuna_l1i_cache #(
         .we   (way_dat_wen),
         .waddr(wr_dw_addr),
         .wdata({wr_dw_meta, wr_dw_data}),
-        .re   (adv_en_i),
+        .re   (ram_adv_en_i[w]),
         .raddr({look_idx, look_dw}),
         .rdata(way_dword[w])
       );
@@ -395,6 +397,19 @@ module sukuna_l1i_cache #(
       end
     end
   end
+
+`ifndef SYNTHESIS
+  always @(posedge clk_i) begin
+    if (rst_ni) begin
+      if (ram_adv_en_i !== {WAYS{adv_en_i}}) begin
+        $fatal(1, "l1i_cache: ram_adv_en_i mismatch");
+      end
+      if (tag_adv_en_i !== {WAYS{adv_en_i}}) begin
+        $fatal(1, "l1i_cache: tag_adv_en_i mismatch");
+      end
+    end
+  end
+`endif
 
   wire [31:0] _unused_hid = HART_ID;
   wire _unused_l1i = &{1'b0, _unused_hid, 1'b0};

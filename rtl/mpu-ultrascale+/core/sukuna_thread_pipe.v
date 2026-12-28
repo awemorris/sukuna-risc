@@ -15,6 +15,7 @@ module sukuna_thread_pipe #(
   parameter XLEN        = `XLEN,
   parameter VADDR_WIDTH = `VADDR_WIDTH,
   parameter PADDR_WIDTH = `PADDR_WIDTH,
+  parameter L1I_WAYS    = `L1I_WAYS,
   parameter RESET_PC    = 64'h0000_0000_8000_0000
 )(
   input  wire                       clk_i,
@@ -47,6 +48,8 @@ module sukuna_thread_pipe #(
   // L1I Cache Interface
   output wire                       l1i_req_valid_o,
   output wire                       l1i_adv_en_o,
+  output wire [L1I_WAYS-1:0]        l1i_ram_en_o,
+  output wire [L1I_WAYS-1:0]        l1i_tag_en_o,
   output wire                       l1i_flush_o,
   output wire [PADDR_WIDTH-1:2]     l1i_paddr_w_o,
   input  wire                       l1i_resp_valid_i,
@@ -134,8 +137,10 @@ module sukuna_thread_pipe #(
   // Hazard & Stall Wires
   // --------------------------------------------------------------------------
   wire l1i_adv_en, stall_if1_n, stall_if2_n, stall_if1, stall_if2, stall_id, stall_ex;
+  wire [L1I_WAYS-1:0] l1i_ram_en, l1i_tag_en;
   wire flush_if1, flush_if2, flush_id, flush_ex;
   wire ex_stall, ex_stall_n;
+  wire l1i_stall_early, l1i_stall_ma_pipe, l1i_ma_busy, l1i_stall_on_busy, l1i_stall_dyn;
   wire [6:0] id_wait_entry;
 
   // FPU bookkeeping between ID, EX, WB and the CSR unit
@@ -166,6 +171,8 @@ module sukuna_thread_pipe #(
 
   // Branch & Mispredict Redirection wires from EX
   wire            branch_mispredict;
+  wire            br_redirect_valid;
+  wire            br_flush_pipe;
   wire [XLEN-1:0] branch_target;
 
   // Synchronous Redirection Pipeline Registers
@@ -177,7 +184,7 @@ module sukuna_thread_pipe #(
       redirect_valid_q <= 1'b0;
       redirect_pc_q    <= {XLEN{1'b0}};
     end else begin
-      redirect_valid_q <= trap_flush || branch_mispredict;
+      redirect_valid_q <= br_redirect_valid;
       redirect_pc_q    <= trap_flush ? trap_target_pc : branch_target;
     end
   end
@@ -187,6 +194,8 @@ module sukuna_thread_pipe #(
   wire            flush_if2_combined = flush_if2 || redirect_valid_q;
 
   assign l1i_adv_en_o = l1i_adv_en;
+  assign l1i_ram_en_o = l1i_ram_en;
+  assign l1i_tag_en_o = l1i_tag_en;
   assign l1i_flush_o = sync_flush_if1;
 
   // --------------------------------------------------------------------------
@@ -259,8 +268,12 @@ module sukuna_thread_pipe #(
   wire            ex_addsub_lo_stat, ex_addsub_hi_stat, ex_addw_hi_stat;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
-  wire [1:0]      fwd_sel_l0_rs1, fwd_sel_l0_rs2;
-  wire [1:0]      fwd_sel_l1_rs1, fwd_sel_l1_rs2;
+  wire [3:0]      fwd_sel_l0_rs1_a,  fwd_sel_l0_rs2_a;
+  wire [3:0]      fwd_sel_l1_rs1_a,  fwd_sel_l1_rs2_a;
+  wire [3:0]      fwd_sel_l0_rs1_b,  fwd_sel_l0_rs2_b;
+  wire [3:0]      fwd_sel_l1_rs1_b,  fwd_sel_l1_rs2_b;
+  wire [7:0]      fwd_sel_l0_rs1_br, fwd_sel_l0_rs2_br;
+  wire [7:0]      fwd_sel_l1_rs1_br, fwd_sel_l1_rs2_br;
   wire [1:0]      fwd_sel_fpr_rs1, fwd_sel_fpr_rs2, fwd_sel_fpr_rs3;
   wire            ma_s1_valid, ma_s1_is_fp, ma_s1_has_gpr_rd;
   wire [4:0]      ma_s1_rd;
@@ -619,13 +632,21 @@ module sukuna_thread_pipe #(
     .ex_fpr_rs1_o         (ex_fpr_rs1),
     .ex_fpr_rs2_o         (ex_fpr_rs2),
     .ex_fpr_rs3_o         (ex_fpr_rs3),
-    .ex_fwd_sel_l0_rs1_o  (fwd_sel_l0_rs1),
-    .ex_fwd_sel_l0_rs2_o  (fwd_sel_l0_rs2),
-    .ex_fwd_sel_l1_rs1_o  (fwd_sel_l1_rs1),
-    .ex_fwd_sel_l1_rs2_o  (fwd_sel_l1_rs2),
-    .ex_fwd_sel_fpr_rs1_o (fwd_sel_fpr_rs1),
-    .ex_fwd_sel_fpr_rs2_o (fwd_sel_fpr_rs2),
-    .ex_fwd_sel_fpr_rs3_o (fwd_sel_fpr_rs3),
+    .ex_fwd_sel_l0_rs1_a_o (fwd_sel_l0_rs1_a),
+    .ex_fwd_sel_l0_rs2_a_o (fwd_sel_l0_rs2_a),
+    .ex_fwd_sel_l1_rs1_a_o (fwd_sel_l1_rs1_a),
+    .ex_fwd_sel_l1_rs2_a_o (fwd_sel_l1_rs2_a),
+    .ex_fwd_sel_l0_rs1_b_o (fwd_sel_l0_rs1_b),
+    .ex_fwd_sel_l0_rs2_b_o (fwd_sel_l0_rs2_b),
+    .ex_fwd_sel_l1_rs1_b_o (fwd_sel_l1_rs1_b),
+    .ex_fwd_sel_l1_rs2_b_o (fwd_sel_l1_rs2_b),
+    .ex_fwd_sel_l0_rs1_br_o(fwd_sel_l0_rs1_br),
+    .ex_fwd_sel_l0_rs2_br_o(fwd_sel_l0_rs2_br),
+    .ex_fwd_sel_l1_rs1_br_o(fwd_sel_l1_rs1_br),
+    .ex_fwd_sel_l1_rs2_br_o(fwd_sel_l1_rs2_br),
+    .ex_fwd_sel_fpr_rs1_o  (fwd_sel_fpr_rs1),
+    .ex_fwd_sel_fpr_rs2_o  (fwd_sel_fpr_rs2),
+    .ex_fwd_sel_fpr_rs3_o  (fwd_sel_fpr_rs3),
     .ex_l0_seq_o          (ex_l0_seq),
     .ex_l1_seq_o          (ex_l1_seq),
     .ex_valid_o           (ex_valid),
@@ -806,9 +827,16 @@ module sukuna_thread_pipe #(
     .interrupt_cause_i     (interrupt_cause),
     .interrupt_deleg_i     (interrupt_deleg),
     .branch_mispredict_o   (branch_mispredict),
+    .br_redirect_valid_o   (br_redirect_valid),
+    .br_flush_pipe_o       (br_flush_pipe),
     .branch_target_o       (branch_target),
     .ex_stall_o            (ex_stall),
     .ex_stall_n_o          (ex_stall_n),
+    .l1i_stall_early_o     (l1i_stall_early),
+    .l1i_stall_ma_pipe_o   (l1i_stall_ma_pipe),
+    .l1i_ma_busy_o         (l1i_ma_busy),
+    .l1i_stall_on_busy_o   (l1i_stall_on_busy),
+    .l1i_stall_dyn_o       (l1i_stall_dyn),
     .dtlb_lookup_valid_o   (dtlb_lookup_valid_o),
     .dtlb_is_store_o       (dtlb_is_store_o),
     .dtlb_vaddr_w_o        (dtlb_vaddr_w_o),
@@ -886,10 +914,18 @@ module sukuna_thread_pipe #(
     .ex_wb_l1_tval_o       (ex_wb_l1_tval),
     .ex_wb_l1_writes_fpr_o (ex_wb_l1_writes_fpr),
     .ex_wb_slot1_older_o   (ex_wb_slot1_older),
-    .fwd_sel_l0_rs1_i      (fwd_sel_l0_rs1),
-    .fwd_sel_l0_rs2_i      (fwd_sel_l0_rs2),
-    .fwd_sel_l1_rs1_i      (fwd_sel_l1_rs1),
-    .fwd_sel_l1_rs2_i      (fwd_sel_l1_rs2),
+    .fwd_sel_l0_rs1_a_i    (fwd_sel_l0_rs1_a),
+    .fwd_sel_l0_rs2_a_i    (fwd_sel_l0_rs2_a),
+    .fwd_sel_l1_rs1_a_i    (fwd_sel_l1_rs1_a),
+    .fwd_sel_l1_rs2_a_i    (fwd_sel_l1_rs2_a),
+    .fwd_sel_l0_rs1_b_i    (fwd_sel_l0_rs1_b),
+    .fwd_sel_l0_rs2_b_i    (fwd_sel_l0_rs2_b),
+    .fwd_sel_l1_rs1_b_i    (fwd_sel_l1_rs1_b),
+    .fwd_sel_l1_rs2_b_i    (fwd_sel_l1_rs2_b),
+    .fwd_sel_l0_rs1_br_i   (fwd_sel_l0_rs1_br),
+    .fwd_sel_l0_rs2_br_i   (fwd_sel_l0_rs2_br),
+    .fwd_sel_l1_rs1_br_i   (fwd_sel_l1_rs1_br),
+    .fwd_sel_l1_rs2_br_i   (fwd_sel_l1_rs2_br),
     .fwd_sel_fpr_rs1_i     (fwd_sel_fpr_rs1),
     .fwd_sel_fpr_rs2_i     (fwd_sel_fpr_rs2),
     .fwd_sel_fpr_rs3_i     (fwd_sel_fpr_rs3),
@@ -991,16 +1027,26 @@ module sukuna_thread_pipe #(
   // --------------------------------------------------------------------------
   // Pipeline Hazard Unit
   // --------------------------------------------------------------------------
-  sukuna_hazard_unit u_hazard (
+  sukuna_hazard_unit #(
+    .L1I_WAYS           (L1I_WAYS)
+  ) u_hazard (
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
     .ex_stall_i         (ex_stall),
     .ex_stall_n_i       (ex_stall_n),
+    .l1i_stall_early_i  (l1i_stall_early),
+    .l1i_stall_ma_pipe_i(l1i_stall_ma_pipe),
+    .l1i_ma_busy_i      (l1i_ma_busy),
+    .l1i_stall_on_busy_i(l1i_stall_on_busy),
+    .l1i_stall_dyn_i    (l1i_stall_dyn),
     .l1i_miss_i         (l1i_miss_i),
     .if2_stall_req_i    (if2_stall_req),
     .branch_mispredict_i(branch_mispredict),
+    .br_flush_pipe_i    (br_flush_pipe),
     .trap_flush_i       (trap_flush),
     .l1i_adv_en_o       (l1i_adv_en),
+    .l1i_ram_en_o       (l1i_ram_en),
+    .l1i_tag_en_o       (l1i_tag_en),
     .stall_if1_n_o      (stall_if1_n),
     .stall_if2_n_o      (stall_if2_n),
     .stall_if1_o        (stall_if1),
@@ -1085,6 +1131,16 @@ module sukuna_thread_pipe #(
     .interrupt_cause_o  (interrupt_cause),
     .interrupt_deleg_o  (interrupt_deleg)
   );
+
+`ifndef SYNTHESIS
+  always @(posedge clk_i) begin
+    if (rst_ni) begin
+      if (br_redirect_valid !== (trap_flush || branch_mispredict)) begin
+        $fatal(1, "thread_pipe: br_redirect_valid mismatch");
+      end
+    end
+  end
+`endif
 
   wire _unused_tp = &{1'b0, flush_if1, 1'b0};
 

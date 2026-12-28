@@ -183,11 +183,19 @@ module sukuna_stage_id #(
   output reg  [4:0]       ex_fpr_rs2_o,
   output reg  [4:0]       ex_fpr_rs3_o,
 
-  // Pre-decoded Forwarding Select Signals to EX MUXes
-  output reg  [1:0]       ex_fwd_sel_l0_rs1_o,
-  output reg  [1:0]       ex_fwd_sel_l0_rs2_o,
-  output reg  [1:0]       ex_fwd_sel_l1_rs1_o,
-  output reg  [1:0]       ex_fwd_sel_l1_rs2_o,
+  // Pre-decoded Forwarding Select Signals to EX MUXes (replicated per operand copy)
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l0_rs1_a_o,
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l0_rs2_a_o,
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l1_rs1_a_o,
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l1_rs2_a_o,
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l0_rs1_b_o,
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l0_rs2_b_o,
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l1_rs1_b_o,
+  (* dont_touch = "true" *) output reg [3:0] ex_fwd_sel_l1_rs2_b_o,
+  (* dont_touch = "true" *) output reg [7:0] ex_fwd_sel_l0_rs1_br_o,
+  (* dont_touch = "true" *) output reg [7:0] ex_fwd_sel_l0_rs2_br_o,
+  (* dont_touch = "true" *) output reg [7:0] ex_fwd_sel_l1_rs1_br_o,
+  (* dont_touch = "true" *) output reg [7:0] ex_fwd_sel_l1_rs2_br_o,
   output reg  [1:0]       ex_fwd_sel_fpr_rs1_o,
   output reg  [1:0]       ex_fwd_sel_fpr_rs2_o,
   output reg  [1:0]       ex_fwd_sel_fpr_rs3_o,
@@ -707,13 +715,21 @@ module sukuna_stage_id #(
       ex_fpr_rs2_o         <= 5'd0;
       ex_fpr_rs3_o         <= 5'd0;
 
-      ex_fwd_sel_l0_rs1_o  <= FWD_NONE;
-      ex_fwd_sel_l0_rs2_o  <= FWD_NONE;
-      ex_fwd_sel_l1_rs1_o  <= FWD_NONE;
-      ex_fwd_sel_l1_rs2_o  <= FWD_NONE;
-      ex_fwd_sel_fpr_rs1_o <= FWD_NONE;
-      ex_fwd_sel_fpr_rs2_o <= FWD_NONE;
-      ex_fwd_sel_fpr_rs3_o <= FWD_NONE;
+      ex_fwd_sel_l0_rs1_a_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l0_rs2_a_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l1_rs1_a_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l1_rs2_a_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l0_rs1_b_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l0_rs2_b_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l1_rs1_b_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l1_rs2_b_o  <= {2{FWD_NONE}};
+      ex_fwd_sel_l0_rs1_br_o <= {4{FWD_NONE}};
+      ex_fwd_sel_l0_rs2_br_o <= {4{FWD_NONE}};
+      ex_fwd_sel_l1_rs1_br_o <= {4{FWD_NONE}};
+      ex_fwd_sel_l1_rs2_br_o <= {4{FWD_NONE}};
+      ex_fwd_sel_fpr_rs1_o   <= FWD_NONE;
+      ex_fwd_sel_fpr_rs2_o   <= FWD_NONE;
+      ex_fwd_sel_fpr_rs3_o   <= FWD_NONE;
       ex_l0_seq_o          <= 5'd0;
       ex_l1_seq_o          <= 5'd0;
       issue_seq_q          <= 5'd0;
@@ -849,14 +865,22 @@ module sukuna_stage_id #(
         ex_l1_is_fp_o        <= d1_is_fp;
         ex_l1_is_sys_o       <= d1_is_sys;
 
-        // Pre-decoded EX Forwarding Selects
-        ex_fwd_sel_l0_rs1_o  <= sel_l0_rs1_comb;
-        ex_fwd_sel_l0_rs2_o  <= sel_l0_rs2_comb;
-        ex_fwd_sel_l1_rs1_o  <= sel_l1_rs1_comb;
-        ex_fwd_sel_l1_rs2_o  <= sel_l1_rs2_comb;
-        ex_fwd_sel_fpr_rs1_o <= sel_fpr_rs1_comb;
-        ex_fwd_sel_fpr_rs2_o <= sel_fpr_rs2_comb;
-        ex_fwd_sel_fpr_rs3_o <= sel_fpr_rs3_comb;
+        // Pre-decoded EX Forwarding Selects (replicated for A, B, and branch compare copies)
+        ex_fwd_sel_l0_rs1_a_o  <= {2{sel_l0_rs1_comb}};
+        ex_fwd_sel_l0_rs2_a_o  <= {2{sel_l0_rs2_comb}};
+        ex_fwd_sel_l1_rs1_a_o  <= {2{sel_l1_rs1_comb}};
+        ex_fwd_sel_l1_rs2_a_o  <= {2{sel_l1_rs2_comb}};
+        ex_fwd_sel_l0_rs1_b_o  <= {2{sel_l0_rs1_comb}};
+        ex_fwd_sel_l0_rs2_b_o  <= {2{sel_l0_rs2_comb}};
+        ex_fwd_sel_l1_rs1_b_o  <= {2{sel_l1_rs1_comb}};
+        ex_fwd_sel_l1_rs2_b_o  <= {2{sel_l1_rs2_comb}};
+        ex_fwd_sel_l0_rs1_br_o <= {4{sel_l0_rs1_comb}};
+        ex_fwd_sel_l0_rs2_br_o <= {4{sel_l0_rs2_comb}};
+        ex_fwd_sel_l1_rs1_br_o <= {4{sel_l1_rs1_comb}};
+        ex_fwd_sel_l1_rs2_br_o <= {4{sel_l1_rs2_comb}};
+        ex_fwd_sel_fpr_rs1_o   <= sel_fpr_rs1_comb;
+        ex_fwd_sel_fpr_rs2_o   <= sel_fpr_rs2_comb;
+        ex_fwd_sel_fpr_rs3_o   <= sel_fpr_rs3_comb;
         ex_fpr_rs1_o         <= fpr_rs1_idx;
         ex_fpr_rs2_o         <= fpr_rs2_idx;
         ex_fpr_rs3_o         <= fpr_rs3_idx;
@@ -970,6 +994,20 @@ module sukuna_stage_id #(
       if ((ex_l0_lu_gpr_q && ex_l0_lu_fpr_q) || (ex_l1_lu_gpr_q && ex_l1_lu_fpr_q) ||
           (ma_s1_has_gpr_rd_i && ma_s1_is_fp_i) || (ma_s2_has_gpr_rd_i && ma_s2_is_fp_i)) begin
         $fatal(1, "stage_id: producer gpr and fpr load both asserted");
+      end
+      if ((ex_fwd_sel_l0_rs1_a_o[3:2] !== ex_fwd_sel_l0_rs1_a_o[1:0]) ||
+          (ex_fwd_sel_l0_rs1_b_o      !== ex_fwd_sel_l0_rs1_a_o)      ||
+          (ex_fwd_sel_l0_rs1_br_o     !== {2{ex_fwd_sel_l0_rs1_a_o}}) ||
+          (ex_fwd_sel_l0_rs2_a_o[3:2] !== ex_fwd_sel_l0_rs2_a_o[1:0]) ||
+          (ex_fwd_sel_l0_rs2_b_o      !== ex_fwd_sel_l0_rs2_a_o)      ||
+          (ex_fwd_sel_l0_rs2_br_o     !== {2{ex_fwd_sel_l0_rs2_a_o}}) ||
+          (ex_fwd_sel_l1_rs1_a_o[3:2] !== ex_fwd_sel_l1_rs1_a_o[1:0]) ||
+          (ex_fwd_sel_l1_rs1_b_o      !== ex_fwd_sel_l1_rs1_a_o)      ||
+          (ex_fwd_sel_l1_rs1_br_o     !== {2{ex_fwd_sel_l1_rs1_a_o}}) ||
+          (ex_fwd_sel_l1_rs2_a_o[3:2] !== ex_fwd_sel_l1_rs2_a_o[1:0]) ||
+          (ex_fwd_sel_l1_rs2_b_o      !== ex_fwd_sel_l1_rs2_a_o)      ||
+          (ex_fwd_sel_l1_rs2_br_o     !== {2{ex_fwd_sel_l1_rs2_a_o}})) begin
+        $fatal(1, "stage_id: replicated ex_fwd_sel mismatch");
       end
       if (issue_s0 && !lu_en_s0) begin
         $fatal(1, "stage_id: slot 0 issued without its load-use wait");
