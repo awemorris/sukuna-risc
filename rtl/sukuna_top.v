@@ -150,7 +150,24 @@ module sukuna_top #(
   wire [CACHE_LINE_BITS-1:0] mem_resp_rdata;
   wire                       mem_resp_err;
 
-  wire l2_write_pending = (l2_req_valid && (l2_req_write || (l2_req_cbo_op != `CBO_NONE))) || l2_cache_write_pending;
+  // Writes and cache-block operations of each hart from the arbiter to their end
+  // in the L2.  A hart waits for its own only: the stores of another hart are
+  // never waited for.  Source IDs of the arbiter: L1D[h] = NUM_HARTS + h,
+  // CBO[h] = 2 * NUM_HARTS + 1 + h
+  wire [3:0]           l2_cache_write_source;
+  wire                 l2_req_is_write = l2_req_valid && (l2_req_write || (l2_req_cbo_op != `CBO_NONE));
+  wire [NUM_HARTS-1:0] l2_write_pending;
+  genvar pw;
+  generate
+    for (pw = 0; pw < NUM_HARTS; pw = pw + 1) begin : gen_write_pending
+      localparam [3:0] SRC_L1D = NUM_HARTS + pw;
+      localparam [3:0] SRC_CBO = 2 * NUM_HARTS + 1 + pw;
+      assign l2_write_pending[pw] =
+          (l2_req_is_write && ((l2_req_source == SRC_L1D) || (l2_req_source == SRC_CBO))) ||
+          (l2_cache_write_pending &&
+           ((l2_cache_write_source == SRC_L1D) || (l2_cache_write_source == SRC_CBO)));
+    end
+  endgenerate
 
   // --------------------------------------------------------------------------
   // Dedicated Uncached & MMIO Controller
@@ -320,6 +337,7 @@ module sukuna_top #(
     .back_inv_valid_o  (l2_back_inv_valid),
     .back_inv_paddr_w_o(l2_back_inv_paddr_w),
     .write_pending_o   (l2_cache_write_pending),
+    .write_source_o    (l2_cache_write_source),
     .mem_req_valid_o (mem_req_valid),
     .mem_req_write_o (mem_req_write),
     .mem_req_paddr_w_o(mem_req_paddr_w),

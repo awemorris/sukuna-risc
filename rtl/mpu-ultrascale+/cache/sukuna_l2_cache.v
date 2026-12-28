@@ -42,6 +42,7 @@ module sukuna_l2_cache #(
   output reg                        back_inv_valid_o,
   output reg  [PADDR_WIDTH-1:2]     back_inv_paddr_w_o,
   output wire                       write_pending_o,
+  output wire [3:0]                 write_source_o,     // requester of write_pending_o
 
   // Interface to External Memory Controller (AXI4 BIU)
   output reg                        mem_req_valid_o,
@@ -115,6 +116,7 @@ module sukuna_l2_cache #(
 
   assign req_ready_o     = (state_q == S_IDLE);
   assign write_pending_o = (state_q != S_IDLE) && (state_q != S_INIT) && (req_write_q || is_cbo);
+  assign write_source_o  = req_src_q;
 
   wire [WAY_BITS-1:0] victim_ptr_next =
     (victim_ptr_q == MAX_WAY_IDX[WAY_BITS-1:0]) ? {WAY_BITS{1'b0}} : (victim_ptr_q + 1'b1);

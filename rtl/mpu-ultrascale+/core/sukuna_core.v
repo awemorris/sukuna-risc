@@ -43,7 +43,7 @@ module sukuna_core #(
   input  wire                                 l2_resp_err_i,
   input  wire                                 l2_back_inv_valid_i,
   input  wire [PADDR_WIDTH-1:2]               l2_back_inv_paddr_w_i,
-  input  wire                                 l2_write_pending_i,
+  input  wire [NUM_HARTS-1:0]                 l2_write_pending_i,  // writes of hart h in the L2
 
   // Dedicated Uncached / MMIO Port
   output wire [NUM_HARTS-1:0]                 uncached_req_valid_o,
@@ -162,7 +162,7 @@ module sukuna_core #(
       l1d_sbuf_all_empty_q <= {NUM_HARTS{1'b1}};
     end else begin
       for (sh = 0; sh < NUM_HARTS; sh = sh + 1) begin
-        l1d_sbuf_all_empty_q[sh] <= l1d_sbuf_empty[sh] && !l2_write_pending_i;
+        l1d_sbuf_all_empty_q[sh] <= l1d_sbuf_empty[sh] && !l2_write_pending_i[sh];
       end
     end
   end
