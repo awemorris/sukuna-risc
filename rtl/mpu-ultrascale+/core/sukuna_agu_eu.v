@@ -498,13 +498,38 @@ module sukuna_agu_eu #(
   wire accept_rdy_l1i = !hold_l1i_q && !(|wq_hold_l1i_q) && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
   wire ex_accept_now = req_valid_i && accept_rdy && !kill_next;
 
+  // Combine internal accept and replay terms before the late req_valid_i arrives
   wire rp_is_serial = rp_pl[PL_W-4];   // the serial flag of the replayed access
+  (* keep = "true" *) wire accept_rdy_nk   = accept_rdy && !kill_next;
+  (* keep = "true" *) wire rp_go_nk        = rp_go && !kill_next;
+  (* keep = "true" *) wire s1_serial_rp_nk = rp_go_nk && rp_is_serial;
+  (* keep = "true" *) wire s1_serial_ex_ok = !rp_go && accept_rdy_nk && req_is_serial;
+  wire s1_valid_next      = rp_go_nk || (req_valid_i && accept_rdy_nk);
+  wire s1_serial_blk_next = s1_serial_rp_nk || (req_valid_i && s1_serial_ex_ok);
+
+  wire [2:0] ma_issue_seq_inc = ma_issue_seq_q + 3'd1;
+  wire [2:0] ma_issue_seq_d;
+  genvar sb;
+  generate
+    for (sb = 0; sb < 3; sb = sb + 1) begin : gen_issue_seq_d
+      sukuna_agu_seq_d_lut u_issue_seq_d (
+        .trap_flush_i(trap_flush_i),
+        .safe_b_i    (ma_safe_seq_q[sb]),
+        .req_valid_i (req_valid_i),
+        .accept_nk_i (accept_rdy_nk),
+        .inc_b_i     (ma_issue_seq_inc[sb]),
+        .cur_b_i     (ma_issue_seq_q[sb]),
+        .d_o         (ma_issue_seq_d[sb])
+      );
+    end
+  endgenerate
+
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       s1_serial_blk_q <= 1'b0;
       s2_blk_q        <= 1'b0;
     end else begin
-      s1_serial_blk_q <= !kill_next && (rp_go ? rp_is_serial : (ex_accept_now && req_is_serial));
+      s1_serial_blk_q <= s1_serial_blk_next;
       s2_blk_q        <= !kill_next && s1_valid_q && (s1_void || s1_is_serial_q);
     end
   end
@@ -910,11 +935,7 @@ module sukuna_agu_eu #(
       end
 
       // 3-bit Age Sequence Counters
-      if (trap_flush_i) begin
-        ma_issue_seq_q <= ma_safe_seq_q;
-      end else if (ex_accept_now) begin
-        ma_issue_seq_q <= ma_issue_seq_q + 3'd1;
-      end
+      ma_issue_seq_q <= ma_issue_seq_d;
       if (al_go && !al_exc_q) begin
         ma_safe_seq_q     <= ma_safe_seq_q + 3'd1;
         ma_safe_seq_l1i_q <= ma_safe_seq_q + 3'd1;
@@ -928,12 +949,12 @@ module sukuna_agu_eu #(
        s1_misaligned_q, s1_pc_q, s1_seq_q, s1_op_q, s1_rd_q,
        s1_rd_gpr_nz_q, s1_vaddr_w_q, s1_addr_lsb_q,
        s1_byte_en_q, s1_wdata_q} <= rp_go ? rp_pl : ex_pl;
-      s1_valid_q     <= !kill_next && (rp_go || ex_accept_now);
-      s1_valid_l1i_q <= !kill_next && (rp_go || ex_accept_now);
-      s1_valid_ex_q  <= !kill_next && (rp_go || ex_accept_now);
-      s1_valid_id_q  <= !kill_next && (rp_go || ex_accept_now);
-      s1_valid_l1d_q <= !kill_next && (rp_go || ex_accept_now);
-      s1_valid_fp_q  <= !kill_next && (rp_go || ex_accept_now);
+      s1_valid_q     <= s1_valid_next;
+      s1_valid_l1i_q <= s1_valid_next;
+      s1_valid_ex_q  <= s1_valid_next;
+      s1_valid_id_q  <= s1_valid_next;
+      s1_valid_l1d_q <= s1_valid_next;
+      s1_valid_fp_q  <= s1_valid_next;
       s1_rep_q       <= rp_go && !kill_next;
       s1_port_q      <= rp_go && !kill_next && rp_fp_load && fpr_slot_i[3];
 
@@ -1236,6 +1257,12 @@ module sukuna_agu_eu #(
           (accept_rdy_ex !== accept_rdy) || (accept_rdy_l1i !== accept_rdy) ||
           (ma_hold_l1i_o !== ma_hold_o) || (busy_l1i_o !== busy_o))
         $fatal(1, "agu_eu: replicated control output mismatch");
+      if (s1_valid_next !== (!kill_next && (rp_go || ex_accept_now)))
+        $fatal(1, "agu_eu: s1_valid_next mismatch");
+      if (s1_serial_blk_next !== (!kill_next && (rp_go ? rp_is_serial : (ex_accept_now && req_is_serial))))
+        $fatal(1, "agu_eu: s1_serial_blk_next mismatch");
+      if (ma_issue_seq_d !== (trap_flush_i ? ma_safe_seq_q : (ex_accept_now ? (ma_issue_seq_q + 3'd1) : ma_issue_seq_q)))
+        $fatal(1, "agu_eu: ma_issue_seq_d mismatch");
       if (hold_next !== (!kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) ||
                                         (hold_q && !((hold_fin || hold_resp_q) && !fp_port_busy)))))
         $fatal(1, "agu_eu: hold_next mismatch");
@@ -1386,6 +1413,21 @@ module sukuna_agu_eu #(
 `endif
 `endif
 
+endmodule
+
+// Single-LUT6 next-state selector for ma_issue_seq_q with no clock enable
+(* dont_touch = "true" *)
+module sukuna_agu_seq_d_lut (
+  input  wire trap_flush_i,
+  input  wire safe_b_i,
+  input  wire req_valid_i,
+  input  wire accept_nk_i,
+  input  wire inc_b_i,
+  input  wire cur_b_i,
+  output wire d_o
+);
+  assign d_o = trap_flush_i ? safe_b_i :
+               (req_valid_i && accept_nk_i) ? inc_b_i : cur_b_i;
 endmodule
 
 `default_nettype wire
