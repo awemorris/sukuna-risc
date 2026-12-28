@@ -154,6 +154,8 @@ module sukuna_top #(
   // in the L2.  A hart waits for its own only: the stores of another hart are
   // never waited for.  Source IDs of the arbiter: L1D[h] = NUM_HARTS + h,
   // CBO[h] = 2 * NUM_HARTS + 1 + h
+  // A CBO does not pass the store buffer, so its bit rises one cycle after the
+  // grant; until the response the AGU holds the hart by itself
   wire [3:0]           l2_cache_write_source;
   wire                 l2_req_is_write = l2_req_valid && (l2_req_write || (l2_req_cbo_op != `CBO_NONE));
   wire [NUM_HARTS-1:0] l2_write_pending;

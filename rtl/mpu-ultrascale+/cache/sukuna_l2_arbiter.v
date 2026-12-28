@@ -7,7 +7,8 @@
 //   2*NUM_HARTS                  : PTW
 //   2*NUM_HARTS+1 .. 3*NUM_HARTS : CBO[0 .. NUM_HARTS-1]
 // Priority: PTW first.  L1D goes before CBO, and CBO before L1I, but L1D and
-// the pair below it take turns when both wait
+// the pair below it take turns when both wait.  CBO may go before L1I each
+// time because a hart has at most one CBO outstanding
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -325,7 +326,9 @@ module sukuna_l2_arbiter #(
             lock_mask_q[gh] <= (sel_lock_hart == gh[1:0]);
           end
           lock_snoop_wait_q <= 1'b1;
-        end else if (issue_req && !ptw_req_valid_i) begin
+        end else if (issue_req && !ptw_req_valid_i && (l1d_turn || !any_l1d_req)) begin
+          // A turn that L1D gives away does not step the hart: with two harts it
+          // would tie each kind of request to the same hart
           rr_hart_q <= rr_inc;
         end
       end else begin
