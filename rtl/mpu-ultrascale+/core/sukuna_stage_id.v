@@ -418,7 +418,9 @@ module sukuna_stage_id #(
   wire [4:0] raw_rs3_0 = if2_inst0_i[31:27];
   wire [4:0] raw_rs3_1 = if2_inst1_i[31:27];
 
-  wire lu_en_s0    = eff_s0_valid;
+  // Slot 0 behind an older slot 1 that can never pair (a branch, for one) is not
+  // issued in this cycle: a wait of its sources would only hold the older one in EX
+  wire lu_en_s0    = eff_s0_valid && (!if2_slot1_is_older_i || d1_dual_alu);
   wire lu_en_s1    = if2_slot1_is_older_i ? eff_s1_valid : (eff_s0_valid && eff_s1_valid && if2_can_pair_even_i);
   wire lu_s0_r1_en = lu_en_s0 && if2_s0_ugpr1_i;
   wire lu_s0_r2_en = lu_en_s0 && if2_s0_ugpr2_i;
@@ -904,7 +906,7 @@ module sukuna_stage_id #(
   wire       uses_fpr1   = if2_slot1_is_older_i ? d1_ufpr1 : d0_ufpr1;
   wire       uses_fpr2   = if2_slot1_is_older_i ? d1_ufpr2 : d0_ufpr2;
   wire       uses_fpr3   = if2_slot1_is_older_i ? d1_ufpr3 : d0_ufpr3;
-  wire       orig_s0_ok = eff_s0_valid && !if2_fault0_i && !if2_acc_fault0_i;
+  wire       orig_s0_ok = lu_en_s0 && !if2_fault0_i && !if2_acc_fault0_i;
   wire       orig_s1_ok = lu_en_s1 && !if2_fault1_i && !if2_acc_fault1_i;
   assign orig_src[0] = orig_s0_ok && l0_rs1_hit_ma && !l0_rs1_hit_int;
   assign orig_src[1] = orig_s0_ok && l0_rs2_hit_ma && !l0_rs2_hit_int;
@@ -963,6 +965,9 @@ module sukuna_stage_id #(
       if ((ex_l0_lu_gpr_q && ex_l0_lu_fpr_q) || (ex_l1_lu_gpr_q && ex_l1_lu_fpr_q) ||
           (ma_s1_has_gpr_rd_i && ma_s1_is_fp_i) || (ma_s2_has_gpr_rd_i && ma_s2_is_fp_i)) begin
         $fatal(1, "stage_id: producer gpr and fpr load both asserted");
+      end
+      if (issue_s0 && !lu_en_s0) begin
+        $fatal(1, "stage_id: slot 0 issued without its load-use wait");
       end
       if ((next_m_fp_f && !wide_fp_f) || (next_fp_load && !wide_fp_load)) begin
         $display("ERROR [stage_id]: fp f=%b wide=%b load=%b wide=%b", next_m_fp_f, wide_fp_f,
