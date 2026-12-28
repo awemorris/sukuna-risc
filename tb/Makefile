@@ -369,7 +369,14 @@ $(WORK)/ex_lu_wait_directed.bin: sw/ex_lu_wait_directed.S sw/link.ld
 	  -Wl,-Tsw/link.ld -o $(WORK)/ex_lu_wait_directed.elf sw/ex_lu_wait_directed.S
 	$(OBJC) -O binary $(WORK)/ex_lu_wait_directed.elf $(WORK)/ex_lu_wait_directed.bin
 
-DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed ma4_directed
+DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed ma4_directed \
+                  fp_overtake_directed
+
+$(WORK)/fp_overtake_2hart.bin: sw/fp_overtake_directed.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -DTWO_HART -march=rv64g_zicbom -Wa,-mno-relax -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/fp_overtake_2hart.elf sw/fp_overtake_directed.S
+	$(OBJC) -O binary $(WORK)/fp_overtake_2hart.elf $@
 
 $(DIRECTED_EXTRA:%=$(WORK)/%.bin): $(WORK)/%.bin: sw/%.S sw/link.ld
 	@mkdir -p $(WORK)
@@ -377,17 +384,23 @@ $(DIRECTED_EXTRA:%=$(WORK)/%.bin): $(WORK)/%.bin: sw/%.S sw/link.ld
 	  -Wl,-Tsw/link.ld -o $(WORK)/$*.elf $<
 	$(OBJC) -O binary $(WORK)/$*.elf $@
 
-retire-directed: $(WORK)/obj_retire/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $(WORK)/l1d_err_follow_directed.bin $(WORK)/ex_lu_wait_directed.bin $(DIRECTED_EXTRA:%=$(WORK)/%.bin)
+retire-directed: $(WORK)/obj_retire/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $(WORK)/l1d_err_follow_directed.bin $(WORK)/ex_lu_wait_directed.bin $(DIRECTED_EXTRA:%=$(WORK)/%.bin) $(WORK)/fp_overtake_2hart.bin
 	@for b in fp_gpr_lu_directed l1d_err_follow_directed ex_lu_wait_directed $(DIRECTED_EXTRA); do \
 	  echo "=== [retire-directed] $$b ==="; \
-	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=0 +max=500000 || exit 1; \
-	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=1 +wdelay=1 +max=500000 || exit 1; \
-	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=7 +wdelay=3 +max=500000 || exit 1; \
-	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=20 +max=500000 || exit 1; \
-	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=1 +max=500000 || exit 1; \
-	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=2 +max=500000 || exit 1; \
-	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=3 +max=500000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=0 +max=4000000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=1 +wdelay=1 +max=4000000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=7 +wdelay=3 +max=4000000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=20 +max=4000000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=1 +max=4000000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=2 +max=4000000 || exit 1; \
+	  $(WORK)/obj_retire/Vretire_top +bin=$(WORK)/$$b.bin +rand_axi=3 +max=4000000 || exit 1; \
 	done
+	# Both harts at once, sharing the FPU
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/fp_overtake_2hart.bin +rdelay=0 +wdelay=0 +max=8000000
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/fp_overtake_2hart.bin +rand_axi=5 +max=8000000
+	# The write port conflicts of loads must have been reached
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/fp_overtake_directed.bin +rdelay=0 +wdelay=0 +need_port_block
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/fp_overtake_directed.bin +rand_axi=1 +need_port_block
 
 RND_FIRST ?= 1
 RND_LAST  ?= 20

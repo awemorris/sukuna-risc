@@ -5,6 +5,10 @@ n = int(sys.argv[2])
 R = random.Random(seed)
 irq = R.random() < 0.6
 hart1 = R.random() < 0.6
+# half of the seeds mix in many FP operations; its own generator keeps the
+# other programs unchanged
+F = random.Random(seed * 7919 + 1)
+fp_dense = F.random() < 0.5
 D = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]   # data registers
 B = [18, 19, 20, 21, 22]                      # bases in the data pages
 o = []
@@ -119,7 +123,48 @@ def own(x):
     # hart 1 writes the dwords whose bits 5:3 are 7
     return x if not hart1 or ((x >> 3) & 7) != 7 else x - 8
 
+def fp_one():
+    f = lambda: F.randrange(8)
+    d = lambda: F.choice(D)
+    p = lambda: F.choice(['s', 'd'])
+    q = F.random()
+    if q < 0.07:
+        return ' fdiv.%s f%d,f%d,f%d' % (p(), f(), f(), f())
+    if q < 0.10:
+        return ' fsqrt.%s f%d,f%d' % (p(), f(), f())
+    if q < 0.24:
+        return ' %s.%s f%d,f%d,f%d' % (F.choice(['fadd', 'fsub', 'fmul']), p(), f(), f(), f())
+    if q < 0.30:
+        return ' %s.%s f%d,f%d,f%d,f%d' % (F.choice(['fmadd', 'fmsub', 'fnmadd', 'fnmsub']), p(), f(), f(), f(), f())
+    if q < 0.38:
+        return ' %s.%s f%d,f%d,f%d' % (F.choice(['fsgnj', 'fsgnjx', 'fmin', 'fmax']), p(), f(), f(), f())
+    if q < 0.43:
+        return F.choice([' fcvt.s.d f%d,f%d', ' fcvt.d.s f%d,f%d']) % (f(), f())
+    if q < 0.47:
+        return ' %s f%d,x%d' % (F.choice(['fcvt.d.l', 'fcvt.s.w', 'fcvt.d.wu', 'fcvt.s.lu']), f(), d())
+    if q < 0.50:
+        return ' %s x%d,f%d' % (F.choice(['fcvt.l.d', 'fcvt.w.s', 'fcvt.wu.d']), d(), f())
+    if q < 0.58:
+        return ' %s f%d,x%d' % (F.choice(['fmv.d.x', 'fmv.w.x']), f(), d())
+    if q < 0.62:
+        return ' %s x%d,f%d' % (F.choice(['fmv.x.d', 'fmv.x.w', 'fclass.d']), d(), f())
+    if q < 0.66:
+        return ' %s.%s x%d,f%d,f%d' % (F.choice(['feq', 'flt', 'fle']), p(), d(), f(), f())
+    if q < 0.82:
+        op = F.choice(['fld', 'flw'])
+        return ' %s f%d,%d(x%d)' % (op, f(), own(F.choice(hot)), F.choice(B))
+    if q < 0.90:
+        op = F.choice(['fsd', 'fsw'])
+        return ' %s f%d,%d(x%d)' % (op, f(), own(F.choice(hot)), F.choice(B))
+    if q < 0.95:
+        return ' csrr x%d,%s' % (d(), F.choice(['fflags', 'frm', 'fcsr']))
+    if q < 0.98:
+        return ' fsrmi %d' % F.randrange(5)
+    return ' csrw fflags,x%d' % d()
+
 def one(pf):
+    if fp_dense and F.random() < 0.4:
+        return fp_one()
     q = R.random()
     d = lambda: R.choice(D)
     f = lambda: R.randrange(8)
