@@ -33,7 +33,7 @@ module sukuna_int_eu #(
   input  wire [XLEN-1:0] src2_b_i,
   input  wire            src1_sh_b31_i, // shifter sign-extension bit (src1_b_i[31])
   input  wire [2:0]      src2_sh_lo_i,  // shifter fine amount (src2_b_i[2:0])
-  input  wire [11:0]     src2_sh_hi_i,  // four copies of coarse amount (src2_b_i[5:3])
+  input  wire [11:0]     src2_sh_hi_i,  // four copies of effective coarse amount {!is_word && src2_b[5], src2_b[4:3]}
   input  wire [4:0]      rd_i,
 
   // Unified Lane-0 external writeback injection (CSR / JAL / Shared FPU -> single result_o FF)
@@ -106,9 +106,9 @@ module sukuna_int_eu #(
   wire sh_fill_en_w = shift_arith &&  is_word_i;
   wire sh_fill_en_d = shift_arith && !is_word_i;
 
-  // Independent fill bit and amt[5] per 16-bit slice of the coarse shifter
+  // Independent fill bit per 16-bit slice; amt[5] is pre-gated with !is_word_i
   wire [3:0] sh_fill_s1_g;
-  wire [3:0] sh_amt5_g;
+  wire [3:0] sh_amt5_g = {src2_sh_hi_i[11], src2_sh_hi_i[8], src2_sh_hi_i[5], src2_sh_hi_i[2]};
   genvar sg;
   generate
     for (sg = 0; sg < 4; sg = sg + 1) begin : gen_sh_ctrl
@@ -118,11 +118,6 @@ module sukuna_int_eu #(
         .b31_i (src1_sh_b31_i),
         .b63_i (src1_b_i[XLEN-1]),
         .y_o   (sh_fill_s1_g[sg])
-      );
-      sukuna_int_sh_amt5_lut u_sh_amt5 (
-        .is_word_i(is_word_i),
-        .amt5_i   (src2_sh_hi_i[3 * sg + 2]),
-        .y_o      (sh_amt5_g[sg])
       );
     end
   endgenerate
@@ -631,10 +626,10 @@ module sukuna_int_eu #(
         $fatal(1, "int_eu result mux select equivalence failed");
       end
       if ((src1_sh_b31_i !== src1_b_i[31]) || (src2_sh_lo_i !== src2_b_i[2:0]) ||
-          (src2_sh_hi_i !== {4{src2_b_i[5:3]}})) begin
+          (src2_sh_hi_i !== {4{orig_effective_shamt[5:3]}})) begin
         $display("ERROR [int_eu]: shifter control input mismatch b31=%b/%b lo=%b/%b hi=%b/%b",
                  src1_sh_b31_i, src1_b_i[31], src2_sh_lo_i, src2_b_i[2:0],
-                 src2_sh_hi_i, {4{src2_b_i[5:3]}});
+                 src2_sh_hi_i, {4{orig_effective_shamt[5:3]}});
         $fatal(1, "int_eu shifter control input equivalence failed");
       end
       if ((sh_fill_s1_g !== {4{orig_sh_fill_s1}}) || (sh_amt5_g !== {4{orig_effective_shamt[5]}}) ||
@@ -662,13 +657,4 @@ module sukuna_int_sh_fill_lut (
   output wire y_o
 );
   assign y_o = (en_w_i && b31_i) || (en_d_i && b63_i);
-endmodule
-
-(* dont_touch = "true" *)
-module sukuna_int_sh_amt5_lut (
-  input  wire is_word_i,
-  input  wire amt5_i,
-  output wire y_o
-);
-  assign y_o = !is_word_i && amt5_i;
 endmodule
