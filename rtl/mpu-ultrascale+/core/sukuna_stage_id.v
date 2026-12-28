@@ -540,6 +540,17 @@ module sukuna_stage_id #(
   wire        next_m_fp_f   = next_m_valid && next_m_is_fp && !next_m_fp_int;
   wire [4:0]  next_m_rd     = if2_slot1_is_older_i ? if2_inst1_i[11:7] : if2_inst0_i[11:7];
   wire        next_fp_load  = next_l0_lu_fpr || next_l1_lu_fpr;
+  // The destination wait and the FP load use the opcode of the older slot
+  // alone, without the decode of exceptions: an FP instruction is never
+  // paired, so it is always there, and the wait of one that traps ends with
+  // the result or the flush
+  wire [31:0] old_inst      = if2_slot1_is_older_i ? if2_inst1_i : if2_inst0_i;
+  wire        old_valid     = if2_slot1_is_older_i ? eff_s1_valid : eff_s0_valid;
+  wire        wide_fp_load  = old_valid && (old_inst[6:0] == 7'b0000111) && (old_inst[14:13] == 2'b01);
+  wire        wide_fp_fma   = (old_inst[6:4] == 3'b100) && (old_inst[1:0] == 2'b11);
+  wire        wide_fp_opfpr = (old_inst[6:0] == 7'b1010011) && (old_inst[31:27] != 5'b11100) &&
+                              (old_inst[31:27] != 5'b10100) && (old_inst[31:27] != 5'b11000);
+  wire        wide_fp_f     = old_valid && (wide_fp_fma || wide_fp_opfpr);
   wire        rd_hit_int    = ex_int_is_fpr && (ex_m_rd == next_m_rd);
   wire        rd_hit_m      = fp_m_i && (fp_m_rd_i == next_m_rd);
   wire        rd_pend       = fpr_pend_i[next_m_rd];
@@ -547,8 +558,8 @@ module sukuna_stage_id #(
   assign id_fp_wait_o[0] = fpr1_use && (fpr1_hit_int || (fpr1_pend && !(fp_m_i && (fp_m_rd_i == fpr_rs1_idx))));
   assign id_fp_wait_o[1] = fpr2_use && (fpr2_hit_int || (fpr2_pend && !(fp_m_i && (fp_m_rd_i == fpr_rs2_idx))));
   assign id_fp_wait_o[2] = fpr3_use && (fpr3_hit_int || (fpr3_pend && !(fp_m_i && (fp_m_rd_i == fpr_rs3_idx))));
-  assign id_fp_wait_o[3] = (next_m_fp_f || next_fp_load) && (rd_hit_int || (rd_pend && !rd_hit_m));
-  assign id_fp_load_o    = next_fp_load;
+  assign id_fp_wait_o[3] = (wide_fp_f || wide_fp_load) && (rd_hit_int || (rd_pend && !rd_hit_m));
+  assign id_fp_load_o    = wide_fp_load;
   assign ex_fp_load_o    = ex_l0_lu_fpr_q || ex_l1_lu_fpr_q;
 
   // Static EX stall-class flags (instruction bits + valid only)
@@ -940,6 +951,11 @@ module sukuna_stage_id #(
       if ((ex_l0_lu_gpr_q && ex_l0_lu_fpr_q) || (ex_l1_lu_gpr_q && ex_l1_lu_fpr_q) ||
           (ma_s1_has_gpr_rd_i && ma_s1_is_fp_i) || (ma_s2_has_gpr_rd_i && ma_s2_is_fp_i)) begin
         $fatal(1, "stage_id: producer gpr and fpr load both asserted");
+      end
+      if ((next_m_fp_f && !wide_fp_f) || (next_fp_load && !wide_fp_load)) begin
+        $display("ERROR [stage_id]: fp f=%b wide=%b load=%b wide=%b", next_m_fp_f, wide_fp_f,
+                 next_fp_load, wide_fp_load);
+        $fatal(1, "stage_id: FP instruction missed by the wide decode");
       end
       if ((((src_int ^ chk_int) | (src_al ^ chk_al)) & ~chk_skip) != 4'd0) begin
         $display("ERROR [stage_id]: bypass match int=%b exp=%b al=%b exp=%b valid=%b%b miss=%b%b",

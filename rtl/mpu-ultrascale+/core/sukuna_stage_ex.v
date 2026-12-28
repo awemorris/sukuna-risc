@@ -418,7 +418,9 @@ module sukuna_stage_ex #(
   // queued; its destination is pending until the result is in the result
   // register.  It is confirmed, and retired, once every older access has
   // passed the point where it can fault; a trap flush drops unconfirmed
-  // entries.  An operation that writes a GPR waits in EX for its result.
+  // entries.  The request to the FPU follows the registered confirmation, so
+  // that the access status does not reach the FPU in the same cycle.  An
+  // operation that writes a GPR waits in EX for its result.
   reg            q0_valid_q, q1_valid_q;
   reg [7:0]      q0_len_q,    q1_len_q;
   reg [4:0]      q0_rd_q,     q1_rd_q;
@@ -885,9 +887,9 @@ module sukuna_stage_ex #(
   // A one-cycle FPR writer (FMV, FSGNJ) writes three cycles after it is taken,
   // as the FP load in S1 does: it waits, and the next FP load gives way once
   wire q0_port_block = q0_len_q[0] && !q0_int_q && ma_s1_is_fp;
-  wire fp_port_refused = q0_valid_q && q0_conf_now && q0_port_block;
+  wire fp_port_refused = q0_valid_q && q0_conf_q && q0_port_block;
 
-  assign fp_req_valid_o = q0_valid_q && q0_conf_now && !q0_port_block;
+  assign fp_req_valid_o = q0_valid_q && q0_conf_q && !q0_port_block;
   wire fp_take = fp_req_valid_o && fp_req_ready_i;
   wire q0_drop = trap_flush_i && !q0_conf_now;
   wire q1_drop = trap_flush_i && !q1_conf_now;
@@ -1665,7 +1667,7 @@ module sukuna_stage_ex #(
       if ((q0_drop && q0_valid_q && (q0_conf_q || q0_cnt_q)) || (q1_drop && q1_valid_q && (q1_conf_q || q1_cnt_q))) begin
         $fatal(1, "stage_ex: confirmed FP entry dropped");
       end
-      if (fp_take && !q0_conf_now) begin
+      if (fp_take && !q0_conf_q) begin
         $fatal(1, "stage_ex: unconfirmed FP entry issued");
       end
       if (!ex_freeze && !flush_i) begin
