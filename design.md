@@ -667,7 +667,7 @@ Sukuna-RISC（UltraScale+ 版）における精密割り込み、キャッシュ
 
 - **精密割り込み & キャッシュ整合**:
   - EX 段 `int_pc_q` を `!int_busy` でゲートし、複数サイクル整数命令（`sll`/`srl`/`sra`/`mul*`/`div*`/`rem*`）の WB 到達サイクルに割り込みが発生しても結果破棄時の `mepc`/`sepc` が常に当該命令を指すことを保証。
-  - L1I `refill_start` 時に victim way の `valid_q[miss_idx]` を即座にクリアし、リダイレクト中断による新タグ＋旧データ混在ヒットを防止。
+  - L1I `refill_start` 時に victim way の `valid_q[miss_idx]` を即座にクリアし、書き込みの途中や `fence.i` による中断での新タグ＋旧データ混在ヒットを防止。
   - EX 割り込みプリエンプト時に委譲判定（`l0_force_irq_deleg_q`）を `l0_force_irq_cause_q` と同期ラッチし、S 委譲割り込みと M 割り込みの競合を防止。
   - AXI4 BIU の 512-bit キャッシュライン応答を常に 4 本のラッチ済みビートバッファ `{rdata_buf3_q..rdata_buf0_q}` から出力（`RVALID=0` 後の `m_axi_rdata` 非依存）。
   - PLIC の Claim 読出しで `pending_q && !claimed_q` を原子的に再検証し、Claim 成立時に同一 ID を保持する全コンテキスト候補と進行中スキャンを無効化（および Complete 時の対象コンテキスト enable 検証）。
