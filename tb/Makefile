@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd retire-drain retire-irqlat retire-litmus retire-turns mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self
+.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd retire-drain retire-irqlat retire-litmus retire-turns mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self run-rand retire-test-rand retire-directed-rand lockstep-top-rand run-rand-base retire-test-rand-base retire-directed-rand-base lockstep-top-rand-base mid-reset-test iverilog-xprop
 
 all: run fp-check
 
@@ -494,3 +494,262 @@ fp-pipe-self: $(WORK)/tb_fp_pipe
 	! $(WORK)/tb_fp_pipe +dut=ref +count=1000 +breakin=500 > $(WORK)/fp_pipe_break.txt
 	! $(WORK)/tb_fp_pipe +dut=ref +count=1000 +break=500 >> $(WORK)/fp_pipe_break.txt
 	@grep -E "^(DIFF|FAIL|dut=)" $(WORK)/fp_pipe_break.txt
+
+# ----------------------------------------------------------------------------
+# Random initial-state verification (--x-initial unique --x-assign unique),
+# mid-run reset test, and 4-state Icarus Verilog X-propagation test.
+# Default targets above remain unchanged (--x-assign 0 --x-initial 0).
+# ----------------------------------------------------------------------------
+RAND_SEEDS ?= 1 2 3 4 5
+
+$(WORK)/obj_audit_rand/Vsukuna_top: tb_sukuna_audit.cpp $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --cc --exe --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique \
+	  -I$(MPU)/include -y $(MPU)/core -y $(MPU)/mmu -y $(MPU)/cache -y $(MPU)/bus -y $(MPU)/interrupt $(LIBY) \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_audit_rand -CFLAGS "-O2" \
+	  $(MPU)/../sukuna_top.v tb_sukuna_audit.cpp
+
+$(WORK)/obj_plic_rand/Vsukuna_plic: tb_plic_atomic.cpp $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --cc --exe --build -j $(JOBS) -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique \
+	  -I$(MPU)/include $(LIBY) \
+	  --top-module sukuna_plic --Mdir $(WORK)/obj_plic_rand \
+	  $(MPU)/interrupt/sukuna_plic.v tb_plic_atomic.cpp
+
+$(WORK)/obj_l2_scrub_rand/Vtb_l2_reset_scrub: tb_l2_reset_scrub.v $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --binary -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique \
+	  -I$(MPU)/include -y $(MPU)/core -y $(MPU)/mmu -y $(MPU)/cache -y $(MPU)/bus -y $(MPU)/interrupt -y $(MPU)/.. $(LIBY) \
+	  --top-module tb_l2_reset_scrub --Mdir $(WORK)/obj_l2_scrub_rand \
+	  tb_l2_reset_scrub.v
+
+run-rand: $(WORK)/obj_audit_rand/Vsukuna_top $(WORK)/obj_plic_rand/Vsukuna_plic $(WORK)/obj_l2_scrub_rand/Vtb_l2_reset_scrub $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [run-rand] seed=$$s ==="; \
+	  rf="+verilator+rand+reset+2 +verilator+seed+$$s"; \
+	  $(WORK)/obj_audit_rand/Vsukuna_top $$rf +bin=$(WORK)/audit_suite.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand/Vsukuna_top $$rf +bin=$(WORK)/audit_suite.bin +scramble +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand/Vsukuna_top $$rf +bin=$(WORK)/uncached_amo.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand/Vsukuna_top $$rf +bin=$(WORK)/sc_spec_test.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand/Vsukuna_top $$rf +bin=$(WORK)/sc_spec_test.bin +scramble +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand/Vsukuna_top $$rf +bin=$(WORK)/lr_fault_reservation.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_plic_rand/Vsukuna_plic $$rf || exit 1; \
+	  $(WORK)/obj_l2_scrub_rand/Vtb_l2_reset_scrub $$rf || exit 1; \
+	done
+
+$(WORK)/obj_retire_rand/Vretire_top: tb_retire_trace.cpp tb_retire_trace.vlt $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	verilator --cc --exe --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique --prefix Vretire_top $(VERILATOR_EXTRA) \
+	  -I$(MPU)/include -y $(MPU)/core -y $(MPU)/mmu -y $(MPU)/cache -y $(MPU)/bus -y $(MPU)/interrupt $(LIBY) \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_retire_rand -CFLAGS "-std=c++17 -O2 -Wall -Wextra -Werror" \
+	  tb_retire_trace.vlt $(MPU)/../sukuna_top.v tb_retire_trace.cpp
+
+retire-test-rand: $(WORK)/obj_retire/Vretire_top $(WORK)/obj_retire_rand/Vretire_top $(WORK)/retire_stress.bin $(WORK)/retire_2hart.bin $(WORK)/min_sc.bin
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +record=$(WORK)/retire_stress_randref.gold
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [retire-test-rand] seed=$$s ==="; \
+	  rf="+verilator+rand+reset+2 +verilator+seed+$$s"; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rdelay=9 +wdelay=5 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rand_axi=42 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rand_axi=99 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/retire_2hart.bin +rdelay=1 +wdelay=1 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/retire_2hart.bin +rand_axi=7 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/retire_2hart.bin +rand_axi=13 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rdelay=1 +wdelay=1 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rdelay=9 +wdelay=5 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rand_axi=42 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rand_axi=99 +check_harts=3 || exit 1; \
+	done
+
+retire-directed-rand: $(WORK)/obj_retire_rand/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $(WORK)/l1d_err_follow_directed.bin $(WORK)/ex_lu_wait_directed.bin $(DIRECTED_EXTRA:%=$(WORK)/%.bin) $(WORK)/fp_overtake_2hart.bin
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [retire-directed-rand] seed=$$s ==="; \
+	  rf="+verilator+rand+reset+2 +verilator+seed+$$s"; \
+	  for b in fp_gpr_lu_directed l1d_err_follow_directed ex_lu_wait_directed $(DIRECTED_EXTRA); do \
+	    $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=0 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=1 +wdelay=1 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=7 +wdelay=3 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=20 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rand_axi=1 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rand_axi=2 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rand_axi=3 +max=4000000 || exit 1; \
+	  done; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/fp_overtake_2hart.bin +rdelay=0 +wdelay=0 +max=8000000 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/fp_overtake_2hart.bin +rand_axi=5 +max=8000000 || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/fp_overtake_directed.bin +rdelay=0 +wdelay=0 +need_port_block || exit 1; \
+	  $(WORK)/obj_retire_rand/Vretire_top $$rf +bin=$(WORK)/fp_overtake_directed.bin +rand_axi=1 +need_port_block || exit 1; \
+	done
+
+$(WORK)/obj_top_dut_rand/Vtop_dut__ALL.a: $(DUT_SRCS)
+	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique --prefix Vtop_dut $(VERILATOR_EXTRA) \
+	  -I$(MPU)/include -y $(MPU)/core -y $(MPU)/mmu -y $(MPU)/cache -y $(MPU)/bus -y $(MPU)/interrupt $(LIBY) \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_top_dut_rand \
+	  $(MPU)/../sukuna_top.v
+
+$(WORK)/lockstep_top_rand_$(BASE_SHA): tb_lockstep_top.cpp $(WORK)/obj_top_gold_$(BASE_SHA)/Vtop_gold__ALL.a $(WORK)/obj_top_dut_rand/Vtop_dut__ALL.a
+	g++ -O2 -std=c++17 -I/usr/share/verilator/include -I/usr/share/verilator/include/vltstd \
+	  -I$(WORK)/obj_top_gold_$(BASE_SHA) -I$(WORK)/obj_top_dut_rand \
+	  tb_lockstep_top.cpp \
+	  $(WORK)/obj_top_gold_$(BASE_SHA)/Vtop_gold__ALL.a $(WORK)/obj_top_dut_rand/Vtop_dut__ALL.a \
+	  /usr/share/verilator/include/verilated.cpp /usr/share/verilator/include/verilated_threads.cpp \
+	  -lpthread -o $@
+
+lockstep-top-rand: $(WORK)/lockstep_top_rand_$(BASE_SHA) $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [lockstep-top-rand] seed=$$s ==="; \
+	  $(WORK)/lockstep_top_rand_$(BASE_SHA) +verilator+rand+reset+2 +verilator+seed+$$s \
+	    +seeds=$(LOCKSTEP_SEEDS) +cycles=$(LOCKSTEP_CYCLES) \
+	    +prog=$(WORK)/audit_suite.bin +prog=$(WORK)/uncached_amo.bin \
+	    +prog=$(WORK)/sc_spec_test.bin +prog=$(WORK)/lr_fault_reservation.bin || exit 1; \
+	done
+
+# Baseline (BASE_REV) random initial-state targets for side-by-side comparison
+$(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top: tb_sukuna_audit.cpp $(BASE_DIR)/.extracted
+	@mkdir -p $(WORK)
+	verilator --cc --exe --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique \
+	  -I$(BASE_MPU)/include -y $(BASE_MPU)/core -y $(BASE_MPU)/mmu -y $(BASE_MPU)/cache -y $(BASE_MPU)/bus -y $(BASE_MPU)/interrupt \
+	  $$(find $(BASE_LIB) -type d | sed 's/^/-y /') \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_audit_rand_base_$(BASE_SHA) -CFLAGS "-O2" \
+	  $(BASE_MPU)/../sukuna_top.v tb_sukuna_audit.cpp
+
+$(WORK)/obj_plic_rand_base_$(BASE_SHA)/Vsukuna_plic: tb_plic_atomic.cpp $(BASE_DIR)/.extracted
+	@mkdir -p $(WORK)
+	verilator --cc --exe --build -j $(JOBS) -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique \
+	  -I$(BASE_MPU)/include $$(find $(BASE_LIB) -type d | sed 's/^/-y /') \
+	  --top-module sukuna_plic --Mdir $(WORK)/obj_plic_rand_base_$(BASE_SHA) \
+	  $(BASE_MPU)/interrupt/sukuna_plic.v tb_plic_atomic.cpp
+
+$(WORK)/obj_l2_scrub_rand_base_$(BASE_SHA)/Vtb_l2_reset_scrub: tb_l2_reset_scrub.v $(BASE_DIR)/.extracted
+	@mkdir -p $(WORK)
+	verilator --binary -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique \
+	  -I$(BASE_MPU)/include -y $(BASE_MPU)/core -y $(BASE_MPU)/mmu -y $(BASE_MPU)/cache -y $(BASE_MPU)/bus -y $(BASE_MPU)/interrupt -y $(BASE_MPU)/.. \
+	  $$(find $(BASE_LIB) -type d | sed 's/^/-y /') \
+	  --top-module tb_l2_reset_scrub --Mdir $(WORK)/obj_l2_scrub_rand_base_$(BASE_SHA) \
+	  tb_l2_reset_scrub.v
+
+run-rand-base: $(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top $(WORK)/obj_plic_rand_base_$(BASE_SHA)/Vsukuna_plic $(WORK)/obj_l2_scrub_rand_base_$(BASE_SHA)/Vtb_l2_reset_scrub $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [run-rand-base $(BASE_SHA)] seed=$$s ==="; \
+	  rf="+verilator+rand+reset+2 +verilator+seed+$$s"; \
+	  $(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top $$rf +bin=$(WORK)/audit_suite.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top $$rf +bin=$(WORK)/audit_suite.bin +scramble +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top $$rf +bin=$(WORK)/uncached_amo.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top $$rf +bin=$(WORK)/sc_spec_test.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top $$rf +bin=$(WORK)/sc_spec_test.bin +scramble +max=4000000 || exit 1; \
+	  $(WORK)/obj_audit_rand_base_$(BASE_SHA)/Vsukuna_top $$rf +bin=$(WORK)/lr_fault_reservation.bin +max=4000000 || exit 1; \
+	  $(WORK)/obj_plic_rand_base_$(BASE_SHA)/Vsukuna_plic $$rf || exit 1; \
+	  $(WORK)/obj_l2_scrub_rand_base_$(BASE_SHA)/Vtb_l2_reset_scrub $$rf || exit 1; \
+	done
+
+$(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top: tb_retire_trace.cpp tb_retire_trace.vlt $(BASE_DIR)/.extracted
+	@mkdir -p $(WORK)
+	verilator --cc --exe --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique --prefix Vretire_top $(VERILATOR_EXTRA) \
+	  -I$(BASE_MPU)/include -y $(BASE_MPU)/core -y $(BASE_MPU)/mmu -y $(BASE_MPU)/cache -y $(BASE_MPU)/bus -y $(BASE_MPU)/interrupt \
+	  $$(find $(BASE_LIB) -type d | sed 's/^/-y /') \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_retire_rand_base_$(BASE_SHA) -CFLAGS "-std=c++17 -O2 -Wall -Wextra -Werror" \
+	  tb_retire_trace.vlt $(BASE_MPU)/../sukuna_top.v tb_retire_trace.cpp
+
+retire-test-rand-base: $(WORK)/obj_retire/Vretire_top $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $(WORK)/retire_stress.bin $(WORK)/retire_2hart.bin $(WORK)/min_sc.bin
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +record=$(WORK)/retire_stress_randref.gold
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [retire-test-rand-base $(BASE_SHA)] seed=$$s ==="; \
+	  rf="+verilator+rand+reset+2 +verilator+seed+$$s"; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rdelay=9 +wdelay=5 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rand_axi=42 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/retire_stress.bin +rand_axi=99 +check=$(WORK)/retire_stress_randref.gold || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/retire_2hart.bin +rdelay=1 +wdelay=1 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/retire_2hart.bin +rand_axi=7 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/retire_2hart.bin +rand_axi=13 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rdelay=1 +wdelay=1 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rdelay=9 +wdelay=5 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rand_axi=42 +check_harts=3 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/min_sc.bin +rand_axi=99 +check_harts=3 || exit 1; \
+	done
+
+retire-directed-rand-base: $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $(WORK)/fp_gpr_lu_directed.bin $(WORK)/l1d_err_follow_directed.bin $(WORK)/ex_lu_wait_directed.bin $(DIRECTED_EXTRA:%=$(WORK)/%.bin) $(WORK)/fp_overtake_2hart.bin
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [retire-directed-rand-base $(BASE_SHA)] seed=$$s ==="; \
+	  rf="+verilator+rand+reset+2 +verilator+seed+$$s"; \
+	  for b in fp_gpr_lu_directed l1d_err_follow_directed ex_lu_wait_directed $(DIRECTED_EXTRA); do \
+	    $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=0 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=1 +wdelay=1 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=7 +wdelay=3 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rdelay=0 +wdelay=20 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rand_axi=1 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rand_axi=2 +max=4000000 || exit 1; \
+	    $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/$$b.bin +rand_axi=3 +max=4000000 || exit 1; \
+	  done; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/fp_overtake_2hart.bin +rdelay=0 +wdelay=0 +max=8000000 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/fp_overtake_2hart.bin +rand_axi=5 +max=8000000 || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/fp_overtake_directed.bin +rdelay=0 +wdelay=0 +need_port_block || exit 1; \
+	  $(WORK)/obj_retire_rand_base_$(BASE_SHA)/Vretire_top $$rf +bin=$(WORK)/fp_overtake_directed.bin +rand_axi=1 +need_port_block || exit 1; \
+	done
+
+$(WORK)/obj_top_dut_rand_base_$(BASE_SHA)/Vtop_dut__ALL.a: $(BASE_DIR)/.extracted
+	verilator --cc --build -j $(JOBS) -O2 -Wno-fatal -Wno-lint -Wno-PINMISSING \
+	  --x-assign unique --x-initial unique --prefix Vtop_dut $(VERILATOR_EXTRA) \
+	  -I$(BASE_MPU)/include -y $(BASE_MPU)/core -y $(BASE_MPU)/mmu -y $(BASE_MPU)/cache -y $(BASE_MPU)/bus -y $(BASE_MPU)/interrupt \
+	  $$(find $(BASE_LIB) -type d | sed 's/^/-y /') \
+	  --top-module sukuna_top --Mdir $(WORK)/obj_top_dut_rand_base_$(BASE_SHA) \
+	  $(BASE_MPU)/../sukuna_top.v
+
+$(WORK)/lockstep_top_rand_base_$(BASE_SHA): tb_lockstep_top.cpp $(WORK)/obj_top_gold_$(BASE_SHA)/Vtop_gold__ALL.a $(WORK)/obj_top_dut_rand_base_$(BASE_SHA)/Vtop_dut__ALL.a
+	g++ -O2 -std=c++17 -I/usr/share/verilator/include -I/usr/share/verilator/include/vltstd \
+	  -I$(WORK)/obj_top_gold_$(BASE_SHA) -I$(WORK)/obj_top_dut_rand_base_$(BASE_SHA) \
+	  tb_lockstep_top.cpp \
+	  $(WORK)/obj_top_gold_$(BASE_SHA)/Vtop_gold__ALL.a $(WORK)/obj_top_dut_rand_base_$(BASE_SHA)/Vtop_dut__ALL.a \
+	  /usr/share/verilator/include/verilated.cpp /usr/share/verilator/include/verilated_threads.cpp \
+	  -lpthread -o $@
+
+lockstep-top-rand-base: $(WORK)/lockstep_top_rand_base_$(BASE_SHA) $(WORK)/audit_suite.bin $(WORK)/uncached_amo.bin $(WORK)/sc_spec_test.bin $(WORK)/lr_fault_reservation.bin
+	@for s in $(RAND_SEEDS); do \
+	  echo "=== [lockstep-top-rand-base $(BASE_SHA)] seed=$$s ==="; \
+	  $(WORK)/lockstep_top_rand_base_$(BASE_SHA) +verilator+rand+reset+2 +verilator+seed+$$s \
+	    +seeds=$(LOCKSTEP_SEEDS) +cycles=$(LOCKSTEP_CYCLES) \
+	    +prog=$(WORK)/audit_suite.bin +prog=$(WORK)/uncached_amo.bin \
+	    +prog=$(WORK)/sc_spec_test.bin +prog=$(WORK)/lr_fault_reservation.bin || exit 1; \
+	done
+
+mid-reset-test: $(WORK)/obj_retire/Vretire_top $(WORK)/obj_retire_rand/Vretire_top $(WORK)/retire_stress.bin $(WORK)/retire_2hart.bin $(WORK)/fp_overtake_2hart.bin
+	@echo "=== [mid-reset-test] Record cold-boot golden trace ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +record=$(WORK)/retire_stress_midrst.gold
+	@echo "=== [mid-reset-test 1/6] retire_stress 0-init mid_reset=5000 ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +mid_reset=5000 +check=$(WORK)/retire_stress_midrst.gold
+	@echo "=== [mid-reset-test 2/6] retire_stress 0-init mid_reset=15000 (+rand_axi=42) ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_stress.bin +rand_axi=42 +mid_reset=15000 +check=$(WORK)/retire_stress_midrst.gold
+	@echo "=== [mid-reset-test 3/6] retire_2hart 0-init mid_reset=6000 ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_2hart.bin +rdelay=1 +wdelay=1 +mid_reset=6000 +check_harts=3
+	@echo "=== [mid-reset-test 4/6] fp_overtake_2hart 0-init mid_reset=3000 ==="
+	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/fp_overtake_2hart.bin +rdelay=0 +wdelay=0 +mid_reset=3000 +max=8000000
+	@echo "=== [mid-reset-test 5/6] retire_stress rand-init seed=1 mid_reset=5000 ==="
+	$(WORK)/obj_retire_rand/Vretire_top +verilator+rand+reset+2 +verilator+seed+1 +bin=$(WORK)/retire_stress.bin +rdelay=1 +wdelay=1 +mid_reset=5000 +check=$(WORK)/retire_stress_midrst.gold
+	@echo "=== [mid-reset-test 6/6] fp_overtake_2hart rand-init seed=2 mid_reset=3000 ==="
+	$(WORK)/obj_retire_rand/Vretire_top +verilator+rand+reset+2 +verilator+seed+2 +bin=$(WORK)/fp_overtake_2hart.bin +rand_axi=5 +mid_reset=3000 +max=8000000
+
+$(WORK)/iverilog_xprop.bin: sw/iverilog_xprop.S sw/link.ld
+	@mkdir -p $(WORK)
+	$(GCC) -march=rv64g -mabi=lp64d -nostdlib -nostartfiles -static -Wl,--build-id=none \
+	  -Wl,-Tsw/link.ld -o $(WORK)/iverilog_xprop.elf sw/iverilog_xprop.S
+	$(OBJC) -O binary $(WORK)/iverilog_xprop.elf $@
+
+$(WORK)/iverilog_xprop.hex: $(WORK)/iverilog_xprop.bin
+	python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(); d+=b"\x00"*((4-len(d)%4)%4); print("\n".join(f"{w:08x}" for (w,) in struct.iter_unpack("<I", d)))' $< > $@
+
+$(WORK)/iverilog_xprop.vvp: tb_iverilog_xprop.v $(DUT_SRCS)
+	@mkdir -p $(WORK)
+	iverilog -g2012 -o $@ -I$(MPU)/include -s tb_iverilog_xprop \
+	  tb_iverilog_xprop.v $(MPU)/../sukuna_top.v $$(find $(MPU) -name '*.v' | sort)
+
+iverilog-xprop: $(WORK)/iverilog_xprop.vvp $(WORK)/iverilog_xprop.hex
+	vvp $(WORK)/iverilog_xprop.vvp +hex=$(WORK)/iverilog_xprop.hex +max=15000

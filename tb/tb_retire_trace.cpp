@@ -473,6 +473,7 @@ int main(int argc, char **argv) {
   bool need_port_block = false;
   uint64_t irq_handler = 0;
   IrqLat irqlat;
+  uint64_t mid_reset = 0;
 
   for (int i = 1; i < argc; i++) {
     if (!std::strncmp(argv[i], "+bin=", 5)) bin = argv[i] + 5;
@@ -497,6 +498,7 @@ int main(int argc, char **argv) {
       }
       irqlat.enabled = true; irqlat.trap_bound = t; irqlat.clear_bound = cl; irqlat.need = n;
     }
+    else if (!std::strncmp(argv[i], "+mid_reset=", 11)) mid_reset = std::strtoull(argv[i] + 11, nullptr, 0);
   }
   g_rng = rand_seed;
 
@@ -509,6 +511,7 @@ int main(int argc, char **argv) {
   size_t n = std::fread(ram.data(), 1, RAM_SIZE, f);
   std::fclose(f);
   (void)n;
+  const std::vector<uint8_t> ram_init = ram;
 
   uint64_t cnt_reads = 0, cnt_writes = 0;
 
@@ -543,8 +546,10 @@ int main(int argc, char **argv) {
   Trace trace;
   trace.main.reserve(65536);
 
-  u->clk_i = 0; u->rst_ni = 0; u->enable_i = 1; u->ext_irq_i = 0;
+  u->clk_i = 0; u->rst_ni = 1; u->enable_i = 1; u->ext_irq_i = 0;
   u->m_axi_arready = 0; u->m_axi_rvalid = 0; u->m_axi_awready = 0; u->m_axi_wready = 0; u->m_axi_bvalid = 0;
+  u->eval();
+  u->rst_ni = 0; u->eval();
   for (int i = 0; i < 8; i++) {
     u->clk_i = 1; u->eval();
     u->clk_i = 0; u->eval();
@@ -864,7 +869,8 @@ int main(int argc, char **argv) {
     }
   };
 
-  while (!done && cycles < maxc) {
+  auto run_until = [&](uint64_t limit) {
+    while (!done && cycles < limit) {
     bool ar_hs = u->m_axi_arvalid && arready;
     bool r_hs  = rvalid && u->m_axi_rready;
     bool aw_hs = u->m_axi_awvalid && awready;
@@ -1005,7 +1011,70 @@ int main(int argc, char **argv) {
     rbeat[0] = n_rbeat[0]; rbeat[1] = n_rbeat[1];
     awready = n_awready; wready = n_wready; bvalid = n_bvalid; bresp = n_bresp;
     cycles++;
+    }
+  };
+
+  if (mid_reset > 0) {
+    run_until(mid_reset);
+    if (done) {
+      std::fprintf(stderr, "FAIL: program exited at cyc=%llu before +mid_reset=%llu\n",
+                   (unsigned long long)cycles, (unsigned long long)mid_reset);
+      u->final();
+      delete u;
+      return 8;
+    }
+    if (obs[0].retired == 0) {
+      std::fprintf(stderr, "FAIL: 0 instructions retired before +mid_reset=%llu\n",
+                   (unsigned long long)mid_reset);
+      u->final();
+      delete u;
+      return 8;
+    }
+    if (assert_fails + drain.fails + turn.fails != 0) {
+      std::fprintf(stderr, "FAIL: %llu pipeline assertion failures before +mid_reset=%llu\n",
+                   (unsigned long long)(assert_fails + drain.fails + turn.fails), (unsigned long long)mid_reset);
+      u->final();
+      delete u;
+      return 4;
+    }
+    std::printf("MID_RESET at cyc=%llu (warmup h0_ret=%llu h1_ret=%llu)\n",
+                (unsigned long long)cycles,
+                (unsigned long long)obs[0].retired,
+                (unsigned long long)obs[1].retired);
+
+    u->rst_ni = 0;
+    u->m_axi_arready = 0; u->m_axi_rvalid = 0; u->m_axi_rlast = 0;
+    u->m_axi_awready = 0; u->m_axi_wready = 0; u->m_axi_bvalid = 0;
+    u->m_axi_rdata[0] = 0xA5A55A5Au; u->m_axi_rdata[1] = 0x5A5AA5A5u;
+    u->m_axi_rdata[2] = 0xDEADBEEFu; u->m_axi_rdata[3] = 0xCAFEBABEu;
+    for (int i = 0; i < 10; i++) {
+      u->clk_i = 1; u->eval();
+      u->clk_i = 0; u->eval();
+    }
+    u->rst_ni = 1;
+
+    ram = ram_init;
+    cnt_reads = 0; cnt_writes = 0;
+    g_rng = rand_seed;
+    arready = true; rvalid = false; rlast = false;
+    awready = true; wready = false; bvalid = false;
+    rresp = 0; bresp = 0; rbeat[0] = 0; rbeat[1] = 0;
+    rstate = 0; rcnt = 0; rlen = 0; rsize = 0; rbeatno = 0; raddr = 0;
+    wstate = 0; wsize = 0; wbeatno = 0; wwait = 0; waddr = 0;
+    done = false; exit_code = 0; cycles = 0; assert_fails = 0;
+    obs[0] = HartObs{}; obs[1] = HartObs{};
+    irq = IrqChk{};
+    drain = DrainMon{};
+    turn = TurnMon{};
+    chk_addr = 0;
+    trace = Trace{};
+    trace.main.reserve(65536);
+    l1d_err_kill_cnt[0] = l1d_err_kill_cnt[1] = 0;
+    l1d_err_kill_younger_cnt[0] = l1d_err_kill_younger_cnt[1] = 0;
+    l1d_err_kill_req_cnt[0] = l1d_err_kill_req_cnt[1] = 0;
   }
+
+  run_until(maxc);
 
   uint8_t exit_inflight[2];
   for (int h = 0; h < 2; h++) {

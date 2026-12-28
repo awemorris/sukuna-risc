@@ -451,9 +451,9 @@ int main(int argc, char **argv) {
     uint64_t waddr = 0;
     uint32_t ext_irq = 0;
 
-    // Reset both models cleanly
+    // Reset both models cleanly (drive a 1->0 async reset edge before first clk)
     g->clk_i = d->clk_i = 0;
-    g->rst_ni = d->rst_ni = 0;
+    g->rst_ni = d->rst_ni = 1;
     g->enable_i = d->enable_i = 1;
     g->ext_irq_i = d->ext_irq_i = 0;
     g->m_axi_arready = d->m_axi_arready = 0;
@@ -467,6 +467,9 @@ int main(int argc, char **argv) {
     g->m_axi_bresp   = d->m_axi_bresp   = 0;
     g->m_axi_bid     = d->m_axi_bid     = 0;
     for (int i = 0; i < 4; i++) { g->m_axi_rdata[i] = d->m_axi_rdata[i] = 0; }
+    g->eval(); d->eval();
+    g->rst_ni = d->rst_ni = 0;
+    g->eval(); d->eval();
     for (int i = 0; i < 8; i++) {
       g->clk_i = d->clk_i = 1; g->eval(); d->eval();
       g->clk_i = d->clk_i = 0; g->eval(); d->eval();

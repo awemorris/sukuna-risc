@@ -767,7 +767,11 @@ module tb_l2_reset_scrub;
   initial begin
     fail_cnt = 0;
 
-    // Initialize DUT A signals
+    // Initialize DUT A and DUT B signals with an explicit 1->0 async reset edge before first clk
+    u_rst_n       = 1'b1;
+    s_rst_n       = 1'b1;
+    s_enable      = 1'b1;
+    #1;
     u_rst_n       = 1'b0;
     u_req_valid   = 1'b0;
     u_req_write   = 1'b0;

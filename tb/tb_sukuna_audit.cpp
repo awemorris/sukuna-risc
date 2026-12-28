@@ -67,8 +67,10 @@ int main(int argc, char **argv) {
   uint32_t ext_ar_cnt = 0, ext_aw_cnt = 0;
   uint64_t cycles = 0;
 
-  u->clk_i = 0; u->rst_ni = 0; u->enable_i = 1; u->ext_irq_i = 0;
+  u->clk_i = 0; u->rst_ni = 1; u->enable_i = 1; u->ext_irq_i = 0;
   u->m_axi_arready = 0; u->m_axi_rvalid = 0; u->m_axi_awready = 0; u->m_axi_wready = 0; u->m_axi_bvalid = 0;
+  u->eval();
+  u->rst_ni = 0; u->eval();
   for (int i = 0; i < 8; i++) { u->clk_i = 1; u->eval(); u->clk_i = 0; u->eval(); }
   u->rst_ni = 1;
 
