@@ -371,7 +371,7 @@ $(WORK)/ex_lu_wait_directed.bin: sw/ex_lu_wait_directed.S sw/link.ld
 
 DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed ma4_directed \
                   fp_overtake_directed instret_directed l1i_flush_refill_directed branch_lu_directed \
-                  instret_2hart_directed
+                  instret_2hart_directed branch_l1i_directed
 
 $(WORK)/fp_overtake_2hart.bin: sw/fp_overtake_directed.S sw/link.ld
 	@mkdir -p $(WORK)

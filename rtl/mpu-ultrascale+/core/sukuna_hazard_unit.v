@@ -23,6 +23,7 @@ module sukuna_hazard_unit #(
 
   // Trap / Branch Flush inputs
   input  wire                branch_mispredict_i,
+  input  wire                br_flush_pipe_i,
   input  wire                trap_flush_i,
 
   // Active-HIGH advance enables and Stall outputs to pipeline stages
@@ -102,17 +103,14 @@ module sukuna_hazard_unit #(
   assign stall_id_o    = ex_stall_i;
   assign stall_ex_o    = ex_stall_i;
 
-  // Register global_flush into flush_pipe_q to break EX branch -> ID/IF2/IF1 path!
-  // On Cycle T+1, flush_pipe_q flushes IF1/IF2/ID and squashes the wrong-path
-  // instruction that entered EX on T+1 via flush_ex_o (0 extra branch penalty cycles).
-  wire global_flush = branch_mispredict_i || trap_flush_i;
+  // Register pipeline flush into flush_pipe_q from the dedicated EX flush LUT
   reg  flush_pipe_q;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       flush_pipe_q <= 1'b0;
     end else begin
-      flush_pipe_q <= global_flush;
+      flush_pipe_q <= br_flush_pipe_i;
     end
   end
 
@@ -122,7 +120,20 @@ module sukuna_hazard_unit #(
   assign flush_ex_o  = trap_flush_i || flush_pipe_q;
 
 `ifndef SYNTHESIS
-  wire orig_l1i_adv_en = !(ex_stall_i || if2_stall_req_i);
+  wire orig_l1i_adv_en   = !(ex_stall_i || if2_stall_req_i);
+  wire orig_global_flush = branch_mispredict_i || trap_flush_i;
+  reg [31:0] cov_if2_ex_q, cov_miss_ex_q, cov_miss_if2_q;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      cov_if2_ex_q   <= 32'd0;
+      cov_miss_ex_q  <= 32'd0;
+      cov_miss_if2_q <= 32'd0;
+    end else begin
+      if (if2_stall_req_i && ex_stall_i)     cov_if2_ex_q   <= cov_if2_ex_q   + 32'd1;
+      if (l1i_miss_i && ex_stall_i)          cov_miss_ex_q  <= cov_miss_ex_q  + 32'd1;
+      if (l1i_miss_i && if2_stall_req_i)     cov_miss_if2_q <= cov_miss_if2_q + 32'd1;
+    end
+  end
   always @(posedge clk_i) begin
     if (rst_ni) begin
       if (l1i_adv_en_o !== orig_l1i_adv_en) begin
@@ -134,6 +145,9 @@ module sukuna_hazard_unit #(
       if (l1i_tag_en_o !== {L1I_WAYS{orig_l1i_adv_en}}) begin
         $fatal(1, "hazard_unit: l1i_tag_en_o mismatch");
       end
+      if (br_flush_pipe_i !== orig_global_flush) begin
+        $fatal(1, "hazard_unit: br_flush_pipe_i mismatch");
+      end
       if (stall_if1_n_o !== !stall_if1_o) begin
         $fatal(1, "hazard_unit: stall_if1_n_o mismatch");
       end
@@ -142,7 +156,15 @@ module sukuna_hazard_unit #(
       end
     end
   end
+  final begin
+    if ((cov_if2_ex_q != 32'd0) || (cov_miss_ex_q != 32'd0) || (cov_miss_if2_q != 32'd0)) begin
+      $display("EQ_MON [l1i_stall_cov]: if2_and_ex=%0d miss_and_ex=%0d miss_and_if2=%0d",
+               cov_if2_ex_q, cov_miss_ex_q, cov_miss_if2_q);
+    end
+  end
 `endif
+
+  wire _unused_haz = &{1'b0, branch_mispredict_i, 1'b0};
 
 endmodule
 
