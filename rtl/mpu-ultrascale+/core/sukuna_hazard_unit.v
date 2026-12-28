@@ -34,9 +34,24 @@ module sukuna_hazard_unit (
   output wire flush_ex_o
 );
 
-  wire l1i_adv_en_int  = ex_stall_n_i && !if2_stall_req_i;
-  wire stall_if1_n_int = ex_stall_n_i && !if2_stall_req_i && !l1i_miss_i;
+  wire l1i_adv_en_int;
+  wire stall_if1_n_int;
   wire stall_if2_n_int = ex_stall_n_i;
+
+  // Keep L1I advance and IF1 advance in separate single-LUT leaf cells so
+  // L1I enable is not merged with IF2 slot-1 enable.
+  sukuna_hazard_and2_lut u_l1i_adv_en (
+    .a_i (ex_stall_n_i),
+    .b_ni(if2_stall_req_i),
+    .y_o (l1i_adv_en_int)
+  );
+
+  sukuna_hazard_and3_lut u_stall_if1_n (
+    .a_i (ex_stall_n_i),
+    .b_ni(if2_stall_req_i),
+    .c_ni(l1i_miss_i),
+    .y_o (stall_if1_n_int)
+  );
 
   assign l1i_adv_en_o  = l1i_adv_en_int;
   assign stall_if1_n_o = stall_if1_n_int;
@@ -82,4 +97,23 @@ module sukuna_hazard_unit (
   end
 `endif
 
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_hazard_and2_lut (
+  input  wire a_i,
+  input  wire b_ni,
+  output wire y_o
+);
+  assign y_o = a_i && !b_ni;
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_hazard_and3_lut (
+  input  wire a_i,
+  input  wire b_ni,
+  input  wire c_ni,
+  output wire y_o
+);
+  assign y_o = a_i && !b_ni && !c_ni;
 endmodule

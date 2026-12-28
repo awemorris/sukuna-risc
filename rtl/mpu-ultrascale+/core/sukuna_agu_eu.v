@@ -39,8 +39,11 @@ module sukuna_agu_eu #(
   input  wire [XLEN-1:0]        req_offset_i,
   input  wire [XLEN-1:0]        req_wdata_i,
   output wire                   busy_o,
+  output wire                   busy_l1i_o,
   output wire                   ma_accept_rdy_o,
+  output wire                   ma_accept_rdy_l1i_o,
   output wire                   ma_hold_o,
+  output wire                   ma_hold_l1i_o,
   output wire                   l1d_cancel_req_o,
 
   // In-Flight Destination Specifiers to ID (S1, S2 and ALN)
@@ -48,18 +51,28 @@ module sukuna_agu_eu #(
   output wire [4:0]             s1_rd_o,
   output wire                   s1_is_fp_o,
   output wire                   s1_has_gpr_rd_o,
+  output wire                   s1_is_fp_ex_o,
+  output wire                   s1_has_gpr_rd_ex_o,
+  output wire                   s1_is_fp_fp_o,
   output wire                   s2_valid_o,
   output wire [4:0]             s2_rd_o,
   output wire                   s2_is_fp_o,
   output wire                   s2_has_gpr_rd_o,
+  output wire                   s2_is_fp_ex_o,
+  output wire                   s2_has_gpr_rd_ex_o,
   output wire                   al_valid_o,
   output wire [4:0]             al_rd_o,
   output wire                   al_is_fp_o,
   output wire                   al_has_gpr_rd_o,
+  output wire                   al_is_fp_ex_o,
+  output wire                   al_has_gpr_rd_ex_o,
 
   // 3-bit program-order sequence numbers: next issued and completed
   output wire [2:0]             ma_issue_seq_o,
   output wire [2:0]             ma_safe_seq_o,
+  output wire [2:0]             ma_safe_seq_l1i_o,
+  output wire [2:0]             ma_safe_seq_ex_o,
+  output wire [2:0]             ma_safe_seq_id_o,
   // The access in the ALN registers completes without an exception this cycle
   output wire                   al_safe_o,
 
@@ -200,7 +213,12 @@ module sukuna_agu_eu #(
   localparam PL_W = 5 + 2 + 2 + XLEN + 5 + 8 + 5 + 1 + (VADDR_WIDTH-2) + 3 + 8 + XLEN;
 
   // Stage 1 (MA1: DTLB lookup and speculative L1D request). Written every cycle.
-  reg                     s1_valid_q;
+  (* dont_touch = "true" *) reg s1_valid_q;
+  (* dont_touch = "true" *) reg s1_valid_l1i_q;
+  (* dont_touch = "true" *) reg s1_valid_ex_q;
+  (* dont_touch = "true" *) reg s1_valid_id_q;
+  (* dont_touch = "true" *) reg s1_valid_l1d_q;
+  (* dont_touch = "true" *) reg s1_valid_fp_q;
   reg                     s1_rep_q;          // came from the replay ring
   reg                     s1_is_sc_q;
   reg                     s1_is_amo_any_q;
@@ -221,7 +239,11 @@ module sukuna_agu_eu #(
   reg [XLEN-1:0]          s1_wdata_q;
 
   // Stage 2 (MA2: resolve hit, exception or miss). Written every cycle.
-  reg                     s2_valid_q;
+  (* dont_touch = "true" *) reg s2_valid_q;
+  (* dont_touch = "true" *) reg s2_valid_l1i_q;
+  (* dont_touch = "true" *) reg s2_valid_ex_q;
+  (* dont_touch = "true" *) reg s2_valid_id_q;
+  (* dont_touch = "true" *) reg s2_valid_l1d_q;
   reg                     s2_rep_q;
   reg                     s2_void_q;         // discarded in S1; goes to the ring
   reg                     s2_acc_q;          // the L1D accepted the S1 request
@@ -256,13 +278,18 @@ module sukuna_agu_eu #(
 
   // Replay order, waiting stage (M) and two-entry replay ring
   reg                     rnew_q;            // an older replayed access was replayed again
-  reg                     hold_q;            // M: the instruction in the ALN registers is waiting
+  (* dont_touch = "true" *) reg hold_q;      // M: the instruction in the ALN registers is waiting
+  (* dont_touch = "true" *) reg hold_l1i_q;
+  (* dont_touch = "true" *) reg hold_ex_q;
+  (* dont_touch = "true" *) reg hold_id_q;
+  (* dont_touch = "true" *) reg hold_l1d_q;
   reg                     hold_resp_q;       // M: the response of an FP load waits for the write port
   reg                     s1_port_q;         // replayed FP load that would collide with an FPU write
   reg [1:0]               wq_valid_q;
   // The same value as wq_valid_q, for the hold, busy and accept outputs: their
   // cones reach the enables of the instruction cache
   (* dont_touch = "true" *) reg [1:0] wq_hold_q;
+  (* dont_touch = "true" *) reg [1:0] wq_hold_l1i_q;
   wire [1:0]              wq_valid_next;
   reg                     wq_wptr_q;
   reg                     wq_rptr_q;
@@ -324,7 +351,10 @@ module sukuna_agu_eu #(
   (* max_fanout = 16 *) reg agu_idle_q;
   reg                     agu_kill_hold_q;
   reg [2:0]               ma_issue_seq_q;
-  reg [2:0]               ma_safe_seq_q;
+  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_q;
+  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_l1i_q;
+  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_ex_q;
+  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_id_q;
 
   reg                     res_valid_q;
   reg [PADDR_WIDTH-1:2]   res_paddr_w_q;
@@ -393,7 +423,15 @@ module sukuna_agu_eu #(
   wire s1_go     = s1_valid_q && !s1_void && !s2_block;
   wire s1_l1d_go = s1_go && s1_l1d_elig_q && !s1_port_q;
 
-  assign dtlb_lookup_valid_o = s1_go && !s1_misaligned_q;
+  // Dedicated L1D/DTLB copies of S1/S2 gating
+  wire s2_void_l1d   = s2_void_q || hold_l1d_q || (s2_rep_q ? rnew_q : (|wq_valid_q));
+  wire s2_act_l1d    = s2_valid_l1d_q && !s2_void_l1d;
+  wire s2_block_l1d  = s2_act_l1d && (s2_misaligned_q || !s2_tlb_ok_q || (s2_l1d_elig_q && !s2_acc_q));
+  wire s1_void_l1d   = hold_l1d_q || (s1_rep_q ? rnew_q : (|wq_valid_q));
+  wire s1_go_l1d     = s1_valid_l1d_q && !s1_void_l1d && !s2_block_l1d;
+  wire s1_l1d_go_l1d = s1_go_l1d && s1_l1d_elig_q && !s1_port_q;
+
+  assign dtlb_lookup_valid_o = s1_go_l1d && !s1_misaligned_q;
   assign dtlb_is_store_o     = s1_is_store_amo_q;
   assign dtlb_vaddr_w_o      = s1_vaddr_w_q;
 
@@ -455,7 +493,9 @@ module sukuna_agu_eu #(
   // --------------------------------------------------------------------------
   (* dont_touch = "true" *) reg s1_serial_blk_q;  // S1 holds a serial access
   (* dont_touch = "true" *) reg s2_blk_q;         // S2 holds a discarded or serial access
-  wire accept_rdy = !hold_q && !(|wq_hold_q) && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
+  wire accept_rdy     = !hold_q     && !(|wq_hold_q)     && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
+  wire accept_rdy_ex  = !hold_ex_q  && !(|wq_hold_q)     && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
+  wire accept_rdy_l1i = !hold_l1i_q && !(|wq_hold_l1i_q) && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
   wire ex_accept_now = req_valid_i && accept_rdy && !kill_next;
 
   wire rp_is_serial = rp_pl[PL_W-4];   // the serial flag of the replayed access
@@ -468,24 +508,27 @@ module sukuna_agu_eu #(
       s2_blk_q        <= !kill_next && s1_valid_q && (s1_void || s1_is_serial_q);
     end
   end
-  assign ma_accept_rdy_o = accept_rdy;
-  assign ma_hold_o       = hold_q || (|wq_hold_q);
+  assign ma_accept_rdy_o     = accept_rdy_ex;
+  assign ma_accept_rdy_l1i_o = accept_rdy_l1i;
+  assign ma_hold_o           = hold_ex_q  || (|wq_hold_q);
+  assign ma_hold_l1i_o       = hold_l1i_q || (|wq_hold_l1i_q);
   // An access still aligning has not advanced ma_safe_seq yet; BUF is seen
   // through resp_valid_o
-  assign busy_o          = s1_valid_q || s2_valid_q || al_valid_q || (|wq_hold_q) || agu_kill_hold_q;
+  assign busy_o              = s1_valid_ex_q  || s2_valid_ex_q  || al_valid_q || (|wq_hold_q)     || agu_kill_hold_q;
+  assign busy_l1i_o          = s1_valid_l1i_q || s2_valid_l1i_q || al_valid_q || (|wq_hold_l1i_q) || agu_kill_hold_q;
 
   // --------------------------------------------------------------------------
   // L1D Request Driving (S1 issues without a DTLB gate)
   // --------------------------------------------------------------------------
   wire non_s1 = (agu_state_q == S_AGU_SC) || (agu_state_q == S_AGU_STORE);
-  assign l1d_req_valid_o   = s1_l1d_go || ((agu_state_q == S_AGU_SC) && sc_match && !sc_wait_q) ||
+  assign l1d_req_valid_o   = s1_l1d_go_l1d || ((agu_state_q == S_AGU_SC) && sc_match && !sc_wait_q) ||
                              ((agu_state_q == S_AGU_STORE) && !amo_req_sent_q);
   assign l1d_req_write_o   = non_s1 || (!s1_is_alu_amo && !s1_is_sc_q && s1_op_q[3]);
-  assign l1d_req_op_o      = non_s1 ? hd_op_q[7:4] : s1_valid_q ? s1_op_q[7:4] : 4'd0;
+  assign l1d_req_op_o      = non_s1 ? hd_op_q[7:4] : s1_valid_l1d_q ? s1_op_q[7:4] : 4'd0;
   assign l1d_paddr_w_o     = non_s1 ? store_paddr_w_q : dtlb_paddr_w_i;
   assign l1d_req_byte_en_o = non_s1 ? hd_byte_en_q : s1_byte_en_q;
   assign l1d_wdata_o       = non_s1 ? amo_wdata_q : s1_wdata_q;
-  assign l1d_cancel_req_o  = s2_act && s2_acc_q && !s2_tlb_ok_q;
+  assign l1d_cancel_req_o  = s2_act_l1d && s2_acc_q && !s2_tlb_ok_q;
 
   // Dedicated Uncached Request Driving (from the waiting stage, once)
   assign uncached_req_valid_o   = hold_q && hd_is_uncached_q && !unc_sent_q;
@@ -685,26 +728,39 @@ module sukuna_agu_eu #(
                     : s2_exc_cause;
 
   // --------------------------------------------------------------------------
-  // Status Outputs to ID
+  // Status Outputs to ID and EX
   // --------------------------------------------------------------------------
-  assign s1_valid_o      = s1_valid_q;
-  assign s1_rd_o         = s1_rd_q;
-  assign s1_is_fp_o      = s1_valid_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
-  assign s1_has_gpr_rd_o = s1_valid_q && s1_rd_gpr_nz_q;
+  wire al_go_id = al_valid_q && !hold_id_q;
+  wire al_go_ex = al_valid_q && !hold_ex_q;
 
-  assign s2_valid_o      = s2_valid_q;
-  assign s2_rd_o         = s2_rd_q;
-  assign s2_is_fp_o      = s2_valid_q && s2_writes_fpr_q;
-  assign s2_has_gpr_rd_o = s2_valid_q && s2_rd_gpr_nz_q;
+  assign s1_valid_o         = s1_valid_id_q;
+  assign s1_rd_o            = s1_rd_q;
+  assign s1_is_fp_o         = s1_valid_id_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
+  assign s1_has_gpr_rd_o    = s1_valid_id_q && s1_rd_gpr_nz_q;
+  assign s1_is_fp_ex_o      = s1_valid_ex_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
+  assign s1_has_gpr_rd_ex_o = s1_valid_ex_q && s1_rd_gpr_nz_q;
+  assign s1_is_fp_fp_o      = s1_valid_fp_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
 
-  assign al_valid_o      = al_go;
-  assign al_rd_o         = al_rd_q;
-  assign al_is_fp_o      = al_go && al_writes_fpr_q;
-  assign al_has_gpr_rd_o = al_go && al_rd_gpr_nz_q;
+  assign s2_valid_o         = s2_valid_id_q;
+  assign s2_rd_o            = s2_rd_q;
+  assign s2_is_fp_o         = s2_valid_id_q && s2_writes_fpr_q;
+  assign s2_has_gpr_rd_o    = s2_valid_id_q && s2_rd_gpr_nz_q;
+  assign s2_is_fp_ex_o      = s2_valid_ex_q && s2_writes_fpr_q;
+  assign s2_has_gpr_rd_ex_o = s2_valid_ex_q && s2_rd_gpr_nz_q;
 
-  assign ma_issue_seq_o  = ma_issue_seq_q;
-  assign ma_safe_seq_o   = ma_safe_seq_q;
-  assign al_safe_o       = al_go && !al_exc_q;
+  assign al_valid_o         = al_go_id;
+  assign al_rd_o            = al_rd_q;
+  assign al_is_fp_o         = al_go_id && al_writes_fpr_q;
+  assign al_has_gpr_rd_o    = al_go_id && al_rd_gpr_nz_q;
+  assign al_is_fp_ex_o      = al_go_ex && al_writes_fpr_q;
+  assign al_has_gpr_rd_ex_o = al_go_ex && al_rd_gpr_nz_q;
+
+  assign ma_issue_seq_o     = ma_issue_seq_q;
+  assign ma_safe_seq_o      = ma_safe_seq_q;
+  assign ma_safe_seq_l1i_o  = ma_safe_seq_l1i_q;
+  assign ma_safe_seq_ex_o   = ma_safe_seq_ex_q;
+  assign ma_safe_seq_id_o   = ma_safe_seq_id_q;
+  assign al_safe_o          = al_go && !al_exc_q;
 
   // Reservation update terms
   wire res_keep = res_valid_q && !snoop_res_hit;
@@ -729,6 +785,11 @@ module sukuna_agu_eu #(
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       s1_valid_q          <= 1'b0;
+      s1_valid_l1i_q      <= 1'b0;
+      s1_valid_ex_q       <= 1'b0;
+      s1_valid_id_q       <= 1'b0;
+      s1_valid_l1d_q      <= 1'b0;
+      s1_valid_fp_q       <= 1'b0;
       s1_rep_q            <= 1'b0;
       {s1_is_sc_q, s1_is_amo_any_q, s1_is_cbo_q, s1_is_serial_q,
        s1_l1d_elig_q, s1_cbo_op_q, s1_is_store_amo_q,
@@ -737,6 +798,10 @@ module sukuna_agu_eu #(
        s1_byte_en_q, s1_wdata_q} <= {PL_W{1'b0}};
 
       s2_valid_q          <= 1'b0;
+      s2_valid_l1i_q      <= 1'b0;
+      s2_valid_ex_q       <= 1'b0;
+      s2_valid_id_q       <= 1'b0;
+      s2_valid_l1d_q      <= 1'b0;
       s1_port_q           <= 1'b0;
       s2_rep_q            <= 1'b0;
       s2_void_q           <= 1'b0;
@@ -760,9 +825,14 @@ module sukuna_agu_eu #(
 
       rnew_q              <= 1'b0;
       hold_q              <= 1'b0;
+      hold_l1i_q          <= 1'b0;
+      hold_ex_q           <= 1'b0;
+      hold_id_q           <= 1'b0;
+      hold_l1d_q          <= 1'b0;
       hold_resp_q         <= 1'b0;
       wq_valid_q          <= 2'b00;
       wq_hold_q           <= 2'b00;
+      wq_hold_l1i_q       <= 2'b00;
       wq_wptr_q           <= 1'b0;
       wq_rptr_q           <= 1'b0;
       wq_pl_q[0]          <= {PL_W{1'b0}};
@@ -814,6 +884,9 @@ module sukuna_agu_eu #(
       agu_kill_hold_q     <= 1'b0;
       ma_issue_seq_q      <= 3'd0;
       ma_safe_seq_q       <= 3'd0;
+      ma_safe_seq_l1i_q   <= 3'd0;
+      ma_safe_seq_ex_q    <= 3'd0;
+      ma_safe_seq_id_q    <= 3'd0;
 
       res_valid_q         <= 1'b0;
       res_paddr_w_q       <= {(PADDR_WIDTH-2){1'b0}};
@@ -843,7 +916,10 @@ module sukuna_agu_eu #(
         ma_issue_seq_q <= ma_issue_seq_q + 3'd1;
       end
       if (al_go && !al_exc_q) begin
-        ma_safe_seq_q <= ma_safe_seq_q + 3'd1;
+        ma_safe_seq_q     <= ma_safe_seq_q + 3'd1;
+        ma_safe_seq_l1i_q <= ma_safe_seq_q + 3'd1;
+        ma_safe_seq_ex_q  <= ma_safe_seq_q + 3'd1;
+        ma_safe_seq_id_q  <= ma_safe_seq_q + 3'd1;
       end
 
       // S1: from the replay ring or from EX
@@ -852,9 +928,14 @@ module sukuna_agu_eu #(
        s1_misaligned_q, s1_pc_q, s1_seq_q, s1_op_q, s1_rd_q,
        s1_rd_gpr_nz_q, s1_vaddr_w_q, s1_addr_lsb_q,
        s1_byte_en_q, s1_wdata_q} <= rp_go ? rp_pl : ex_pl;
-      s1_valid_q <= !kill_next && (rp_go || ex_accept_now);
-      s1_rep_q   <= rp_go && !kill_next;
-      s1_port_q  <= rp_go && !kill_next && rp_fp_load && fpr_slot_i[3];
+      s1_valid_q     <= !kill_next && (rp_go || ex_accept_now);
+      s1_valid_l1i_q <= !kill_next && (rp_go || ex_accept_now);
+      s1_valid_ex_q  <= !kill_next && (rp_go || ex_accept_now);
+      s1_valid_id_q  <= !kill_next && (rp_go || ex_accept_now);
+      s1_valid_l1d_q <= !kill_next && (rp_go || ex_accept_now);
+      s1_valid_fp_q  <= !kill_next && (rp_go || ex_accept_now);
+      s1_rep_q       <= rp_go && !kill_next;
+      s1_port_q      <= rp_go && !kill_next && rp_fp_load && fpr_slot_i[3];
 
       // S2
       {s2_is_sc_q, s2_is_amo_any_q, s2_is_cbo_q, s2_is_serial_q,
@@ -863,6 +944,10 @@ module sukuna_agu_eu #(
        s2_rd_gpr_nz_q, s2_vaddr_w_q, s2_addr_lsb_q,
        s2_byte_en_q, s2_wdata_q} <= s1_pl;
       s2_valid_q         <= !kill_next && s1_valid_q;
+      s2_valid_l1i_q     <= !kill_next && s1_valid_q;
+      s2_valid_ex_q      <= !kill_next && s1_valid_q;
+      s2_valid_id_q      <= !kill_next && s1_valid_q;
+      s2_valid_l1d_q     <= !kill_next && s1_valid_q;
       s2_rep_q           <= s1_rep_q;
       s2_void_q          <= s1_valid_q && s1_void;
       s2_acc_q           <= s1_l1d_go && l1d_req_ready_i;
@@ -879,9 +964,10 @@ module sukuna_agu_eu #(
       s2_is_uncached_q   <= dtlb_hit_i && !dtlb_fault_i && dtlb_is_uncached_i && !s1_is_amo_any_q && !s1_is_cbo_q;
 
       // Replay order and ring
-      rnew_q <= !kill_next && s2_rep_q && s2_replay;
-      wq_valid_q <= wq_valid_next;
-      wq_hold_q  <= wq_valid_next;
+      rnew_q        <= !kill_next && s2_rep_q && s2_replay;
+      wq_valid_q    <= wq_valid_next;
+      wq_hold_q     <= wq_valid_next;
+      wq_hold_l1i_q <= wq_valid_next;
       if (!wq_valid_q[0]) begin
         wq_pl_q[0] <= s2_pl;
       end
@@ -892,7 +978,11 @@ module sukuna_agu_eu #(
       wq_rptr_q <= kill_next ? 1'b0 : (wq_rptr_q ^ rp_go);
 
       // Waiting stage
-      hold_q <= hold_next;
+      hold_q      <= hold_next;
+      hold_l1i_q  <= hold_next;
+      hold_ex_q   <= hold_next;
+      hold_id_q   <= hold_next;
+      hold_l1d_q  <= hold_next;
       hold_resp_q <= !kill_next && hold_q && fp_port_busy && (hold_resp_q || l1d_done_i || unc_fin);
 
       // MA2/ALN information
@@ -1127,8 +1217,25 @@ module sukuna_agu_eu #(
       if (accept_rdy !== (!hold_q && !(|wq_valid_q) && !(s2_valid_q && s2_void_q) && !agu_kill_hold_q &&
                           !(s1_valid_q && s1_is_serial_q) && !(s2_valid_q && s2_is_serial_q)))
         $fatal(1, "agu_eu: accept_rdy mismatch");
-      if (wq_hold_q !== wq_valid_q)
-        $fatal(1, "agu_eu: wq_hold_q differs from wq_valid_q");
+      if (wq_hold_q !== wq_valid_q || wq_hold_l1i_q !== wq_valid_q)
+        $fatal(1, "agu_eu: wq_hold copy differs from wq_valid_q");
+      if ((hold_l1i_q !== hold_q) || (hold_ex_q !== hold_q) ||
+          (hold_id_q !== hold_q)  || (hold_l1d_q !== hold_q))
+        $fatal(1, "agu_eu: hold_q copy mismatch");
+      if ((s1_valid_l1i_q !== s1_valid_q) || (s1_valid_ex_q !== s1_valid_q) ||
+          (s1_valid_id_q !== s1_valid_q)  || (s1_valid_l1d_q !== s1_valid_q) ||
+          (s1_valid_fp_q !== s1_valid_q))
+        $fatal(1, "agu_eu: s1_valid_q copy mismatch");
+      if ((s2_valid_l1i_q !== s2_valid_q) || (s2_valid_ex_q !== s2_valid_q) ||
+          (s2_valid_id_q !== s2_valid_q)  || (s2_valid_l1d_q !== s2_valid_q))
+        $fatal(1, "agu_eu: s2_valid_q copy mismatch");
+      if ((ma_safe_seq_l1i_q !== ma_safe_seq_q) || (ma_safe_seq_ex_q !== ma_safe_seq_q) ||
+          (ma_safe_seq_id_q !== ma_safe_seq_q))
+        $fatal(1, "agu_eu: ma_safe_seq_q copy mismatch");
+      if ((s1_go_l1d !== s1_go) || (s1_l1d_go_l1d !== s1_l1d_go) || (s2_act_l1d !== s2_act) ||
+          (accept_rdy_ex !== accept_rdy) || (accept_rdy_l1i !== accept_rdy) ||
+          (ma_hold_l1i_o !== ma_hold_o) || (busy_l1i_o !== busy_o))
+        $fatal(1, "agu_eu: replicated control output mismatch");
       if (hold_next !== (!kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) ||
                                         (hold_q && !((hold_fin || hold_resp_q) && !fp_port_busy)))))
         $fatal(1, "agu_eu: hold_next mismatch");
