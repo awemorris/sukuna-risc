@@ -1176,10 +1176,11 @@ module sukuna_stage_ex #(
       (ex_is_serial_ma_i && (ma_out_valid || !l1d_sbuf_empty_i)) ||
       ((ex_sys_or_id_exc_i || br_misal_fast) && stall_sys_drain) ||
       (ex_valid_i && interrupt_pending_i && (ma_out_valid || wb_l0_pending_q || wb_sys_in_flight));
-  // The same with the busy units, for the stall itself.  wb_hold is a compare
-  // and joins last, apart from the int_busy || wb_hold of the write-back enables
-  (* keep = "true" *) wire stall_early_busy = stall_early || int_busy || fp_busy;
-  (* keep = "true" *) wire stall_early_eu = stall_early_busy || wb_hold;
+  // The same with the busy units, for the stall itself.  wb_hold is a compare: it
+  // and stall_early join in one step, and the busy units are gathered apart from
+  // the int_busy || wb_hold of the write-back enables
+  (* keep = "true" *) wire stall_unit_busy = int_busy || fp_busy;
+  (* keep = "true" *) wire stall_early_eu = stall_early || wb_hold || stall_unit_busy;
   (* keep = "true" *) wire stall_ma_pipe = ma_pipe_stall_f;
   assign non_eu_stall    = stall_early || wb_hold || (stall_on_busy && ma_busy) ||
                            (stall_dyn && (ma_busy || stall_sys_drain)) || stall_ma_pipe;
