@@ -10,8 +10,10 @@
  *          6 store, LR/SC on the same doubleword
  *          7 SB with fences     8 MP
  *          9 AMO counter       10 LR/SC counter
+ *         11 hart 1 writes code and raises a flag, hart 0 runs FENCE.I only
+ *         12 hart 1 writes a PTE and raises a flag, hart 0 runs SFENCE.VMA only
  *          (1, 2, 4..6: hart 0 checks, hart 1 is a store loop; 3: hart 1 sends;
- *           7..10: both harts take part and store between their steps)
+ *           7..12: both harts take part and store between their steps)
  * -DA=<n>  the other stores: 0 none, 1 the same doubleword again and again,
  *          2 many lines, 3 the lines under test, 4 AMO and stores (K = 1, 2,
  *          4..6)
@@ -68,6 +70,38 @@ _start:
     add  s7, s7, t1
     li   s5, 1                     /* round */
     li   s6, ROUNDS
+#if K == 11
+    lla  s1, slot
+#elif K == 12
+    li   s9, 0x80121050            /* entry 10: VA 0x81400000 */
+    li   s10, 0x81400000
+    li   a5, (0x80400000 >> 2) | 0xcf
+    li   a6, (0x80600000 >> 2) | 0xcf
+    bnez a0, 2f
+    li   a1, 0x80120000            /* root table */
+    li   a2, 0x80121000            /* level 1 */
+    srli t1, a2, 2
+    ori  t1, t1, 1
+    sd   t1, 16(a1)                /* VA 0x80000000..0xbfffffff */
+    li   a3, 0x80400000
+    sd   a3, 0(a3)
+    li   a4, 0x80600000
+    sd   a4, 0(a4)
+    sd   a5, 0(s9)
+    li   t1, 0x1800
+    csrc mstatus, t1
+    li   t1, 0x0800                /* MPP = S */
+    csrs mstatus, t1
+    li   t1, 8 << 60 | 0x80120
+    csrw satp, t1
+    sfence.vma
+    fence rw, rw
+    sd   t0, 512(s4)               /* the tables are ready */
+    j    3f
+2:  ld   t1, 512(s4)
+    beqz t1, 2b
+3:
+#endif
 round:
 #if K == 7
     /* barrier */
@@ -124,6 +158,53 @@ round:
     fence r, rw
     ld   a3, 256(s4)
     bne  a3, s5, bad
+    DENSE
+    fence rw, w
+    sd   s5, 960(s4)
+8:
+#elif K == 11 || K == 12
+    beqz a0, 4f
+    DENSE                          /* writer: hart 1 */
+#if K == 11
+    andi a1, s5, 0x7ff
+    slli a1, a1, 20
+    li   a2, 0x00000693            /* addi a3, x0, imm */
+    or   a1, a1, a2
+    sw   a1, 0(s1)
+#else
+    andi a1, s5, 1
+    mv   a2, a5
+    beqz a1, 1f
+    mv   a2, a6
+1:  sd   a2, 0(s9)
+#endif
+    fence w, w
+    sd   s5, 320(s4)               /* flag */
+3:  DENSE
+    ld   t1, 960(s4)
+    blt  t1, s5, 3b
+    j    8f
+4:  DENSE                          /* reader: hart 0 */
+2:  ld   t1, 320(s4)
+    blt  t1, s5, 2b
+    fence r, rw
+#if K == 11
+    fence.i
+    jalr ra, 0(s1)
+    andi a4, s5, 0x7ff
+    bne  a3, a4, bad
+#else
+    sfence.vma
+    li   t2, 0x20000               /* MPRV */
+    csrs mstatus, t2
+    ld   a3, 0(s10)
+    csrc mstatus, t2
+    andi a1, s5, 1
+    li   a4, 0x80400000
+    beqz a1, 1f
+    li   a4, 0x80600000
+1:  bne  a3, a4, bad
+#endif
     DENSE
     fence rw, w
     sd   s5, 960(s4)
@@ -395,3 +476,10 @@ bad:
     sd   t0, 8(s11)
 halt:
     j    halt
+
+#if K == 11
+    .balign 64
+slot:
+    .word 0x00000693
+    ret
+#endif

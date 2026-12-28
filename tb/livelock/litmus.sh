@@ -2,7 +2,7 @@
 # litmus.sh VRETIRE_TOP WORK: the value checks of litmus.S, with each load of
 # the other hart and fixed and random AXI latencies.
 top=$1; w=$2; top=$(readlink -f "$top"); here=$(cd "$(dirname "$0")" && pwd); bad=0; n=0
-names=(- fence.i sfence.vma ipi cbo amo lrsc SB MP amo-counter lrsc-counter)
+names=(- fence.i sfence.vma ipi cbo amo lrsc SB MP amo-counter lrsc-counter remote-fence.i remote-sfence.vma)
 mkdir -p "$w"
 for k in $(seq 1 $((${#names[@]} - 1))); do
  case $k in 1|2|4|5|6) loads="0 1 2 3 4" ;; *) loads="0 1 2 3" ;; esac
