@@ -15,6 +15,7 @@ module sukuna_thread_pipe #(
   parameter XLEN        = `XLEN,
   parameter VADDR_WIDTH = `VADDR_WIDTH,
   parameter PADDR_WIDTH = `PADDR_WIDTH,
+  parameter L1I_WAYS    = `L1I_WAYS,
   parameter RESET_PC    = 64'h0000_0000_8000_0000
 )(
   input  wire                       clk_i,
@@ -47,6 +48,8 @@ module sukuna_thread_pipe #(
   // L1I Cache Interface
   output wire                       l1i_req_valid_o,
   output wire                       l1i_adv_en_o,
+  output wire [L1I_WAYS-1:0]        l1i_ram_en_o,
+  output wire [L1I_WAYS-1:0]        l1i_tag_en_o,
   output wire                       l1i_flush_o,
   output wire [PADDR_WIDTH-1:2]     l1i_paddr_w_o,
   input  wire                       l1i_resp_valid_i,
@@ -134,8 +137,10 @@ module sukuna_thread_pipe #(
   // Hazard & Stall Wires
   // --------------------------------------------------------------------------
   wire l1i_adv_en, stall_if1_n, stall_if2_n, stall_if1, stall_if2, stall_id, stall_ex;
+  wire [L1I_WAYS-1:0] l1i_ram_en, l1i_tag_en;
   wire flush_if1, flush_if2, flush_id, flush_ex;
   wire ex_stall, ex_stall_n;
+  wire l1i_stall_early, l1i_stall_ma_pipe, l1i_ma_busy, l1i_stall_on_busy, l1i_stall_dyn;
   wire [6:0] id_wait_entry;
 
   // FPU bookkeeping between ID, EX, WB and the CSR unit
@@ -187,6 +192,8 @@ module sukuna_thread_pipe #(
   wire            flush_if2_combined = flush_if2 || redirect_valid_q;
 
   assign l1i_adv_en_o = l1i_adv_en;
+  assign l1i_ram_en_o = l1i_ram_en;
+  assign l1i_tag_en_o = l1i_tag_en;
   assign l1i_flush_o = sync_flush_if1;
 
   // --------------------------------------------------------------------------
@@ -809,6 +816,11 @@ module sukuna_thread_pipe #(
     .branch_target_o       (branch_target),
     .ex_stall_o            (ex_stall),
     .ex_stall_n_o          (ex_stall_n),
+    .l1i_stall_early_o     (l1i_stall_early),
+    .l1i_stall_ma_pipe_o   (l1i_stall_ma_pipe),
+    .l1i_ma_busy_o         (l1i_ma_busy),
+    .l1i_stall_on_busy_o   (l1i_stall_on_busy),
+    .l1i_stall_dyn_o       (l1i_stall_dyn),
     .dtlb_lookup_valid_o   (dtlb_lookup_valid_o),
     .dtlb_is_store_o       (dtlb_is_store_o),
     .dtlb_vaddr_w_o        (dtlb_vaddr_w_o),
@@ -991,16 +1003,25 @@ module sukuna_thread_pipe #(
   // --------------------------------------------------------------------------
   // Pipeline Hazard Unit
   // --------------------------------------------------------------------------
-  sukuna_hazard_unit u_hazard (
+  sukuna_hazard_unit #(
+    .L1I_WAYS           (L1I_WAYS)
+  ) u_hazard (
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
     .ex_stall_i         (ex_stall),
     .ex_stall_n_i       (ex_stall_n),
+    .l1i_stall_early_i  (l1i_stall_early),
+    .l1i_stall_ma_pipe_i(l1i_stall_ma_pipe),
+    .l1i_ma_busy_i      (l1i_ma_busy),
+    .l1i_stall_on_busy_i(l1i_stall_on_busy),
+    .l1i_stall_dyn_i    (l1i_stall_dyn),
     .l1i_miss_i         (l1i_miss_i),
     .if2_stall_req_i    (if2_stall_req),
     .branch_mispredict_i(branch_mispredict),
     .trap_flush_i       (trap_flush),
     .l1i_adv_en_o       (l1i_adv_en),
+    .l1i_ram_en_o       (l1i_ram_en),
+    .l1i_tag_en_o       (l1i_tag_en),
     .stall_if1_n_o      (stall_if1_n),
     .stall_if2_n_o      (stall_if2_n),
     .stall_if1_o        (stall_if1),

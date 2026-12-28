@@ -23,6 +23,8 @@ module sukuna_l1_subsys #(
   // Fetch Interfaces from 3 Harts (Word-aligned: bits [1:0] omitted, 64-bit pair)
   input  wire [NUM_HARTS-1:0]                   fetch_req_valid_i,
   input  wire [NUM_HARTS-1:0]                   fetch_adv_en_i,
+  input  wire [NUM_HARTS*L1I_WAYS-1:0]          fetch_ram_en_i,
+  input  wire [NUM_HARTS*L1I_WAYS-1:0]          fetch_tag_en_i,
   input  wire [NUM_HARTS-1:0]                   fetch_flush_i,
   input  wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0]   fetch_paddr_w_i,
   output wire [NUM_HARTS-1:0]                   fetch_resp_valid_o,
@@ -127,6 +129,8 @@ module sukuna_l1_subsys #(
         .clk_i                (clk_i),
         .rst_ni               (l1i_rst_ni[h]),
         .adv_en_i             (fetch_adv_en_i[h]),
+        .ram_adv_en_i         (fetch_ram_en_i[h*L1I_WAYS +: L1I_WAYS]),
+        .tag_adv_en_i         (fetch_tag_en_i[h*L1I_WAYS +: L1I_WAYS]),
         .flush_i              (fetch_flush_i[h]),
         .fetch_req_valid_i    (fetch_req_valid_i[h]),
         .fetch_paddr_w_i      (fetch_paddr_w_i[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),

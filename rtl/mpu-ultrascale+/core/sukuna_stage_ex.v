@@ -194,6 +194,11 @@ module sukuna_stage_ex #(
   // Stall Output to Hazard Unit
   output wire                   ex_stall_o,
   output wire                   ex_stall_n_o,
+  output wire                   l1i_stall_early_o,
+  output wire                   l1i_stall_ma_pipe_o,
+  output wire                   l1i_ma_busy_o,
+  output wire                   l1i_stall_on_busy_o,
+  output wire                   l1i_stall_dyn_o,
 
   // DTLB Interface
   output wire                   dtlb_lookup_valid_o,
@@ -600,9 +605,9 @@ module sukuna_stage_ex #(
   wire fp_fs_exc   = m_valid && (m_is_fp || m_is_fp_mem) && fp_fs_off;
   wire [2:0] eff_fp_rm = m_fp_uses_rm ? fcsr_frm_i : m_mem_op[2:0];
   wire fp_rm_exc   = m_valid && m_fp_uses_rm && (fcsr_frm_i >= 3'd5);
-  (* keep = "true" *) wire l0_fp_go = l0_is_fp_i && !fp_off_i && !(l0_fp_uses_rm_i && frm_bad_i);
-  (* keep = "true" *) wire l1_fp_go = l1_is_fp_i && !fp_off_i && !(l1_fp_uses_rm_i && frm_bad_i);
-  wire is_fp_op    = m_valid && (slot1_is_older_i ? l1_fp_go : l0_fp_go);
+  (* keep = "true" *) wire l0_fp_go = l0_valid_i && l0_is_fp_i && !fp_off_i && !(l0_fp_uses_rm_i && frm_bad_i);
+  (* keep = "true" *) wire l1_fp_go = l1_valid_i && l1_is_fp_i && !fp_off_i && !(l1_fp_uses_rm_i && frm_bad_i);
+  wire is_fp_op    = slot1_is_older_i ? l1_fp_go : l0_fp_go;
 
   // FPU requests wait in a two-entry queue, q0 first; q1 moves up when q0 is
   // taken.  An operation that writes an FP register (F) leaves EX when it is
@@ -613,6 +618,7 @@ module sukuna_stage_ex #(
   // that the access status does not reach the FPU in the same cycle.  An
   // operation that writes a GPR waits in EX for its result.
   reg            q0_valid_q, q1_valid_q;
+  (* dont_touch = "true" *) reg q1_valid_stall_q;
   reg [7:0]      q0_len_q,    q1_len_q;
   reg [4:0]      q0_rd_q,     q1_rd_q;
   reg [6:0]      q0_funct7_q, q1_funct7_q;
@@ -679,7 +685,8 @@ module sukuna_stage_ex #(
   wire fp_f          = is_fp_op && !ex_fp_int_i;
   wire fp_g          = is_fp_op &&  ex_fp_int_i;
   wire fp_commit_now = fp_int_done_q && !int_busy && !non_eu_stall;
-  wire fp_busy       = is_fp_op && (ex_fp_int_i ? !fp_int_done_q : q1_valid_q);
+  (* keep = "true" *) wire fp_wait_res = ex_fp_int_i ? !fp_int_done_q : q1_valid_stall_q;
+  wire fp_busy       = is_fp_op && fp_wait_res;
   wire fp_push_f     = fp_f && !ex_freeze && !flush_i;
   wire fp_push_g     = fp_g && !fp_sent_q && !q1_valid_q && !flush_i && !int_busy && !non_eu_stall;
   wire fp_push       = fp_push_f || fp_push_g;
@@ -943,8 +950,8 @@ module sukuna_stage_ex #(
   // Preempt eligible EX instructions when async IRQ is pending (drain in-flight MA & WB CSR/sys first!)
   // Moves IRQ acceptance to l0_force_irq_q so WB irq_taken is 1 FF (breaks ma_busy -> u_wb -> trap_flush!)
   wire ex_irq_elig        = m_valid && !priv_has_exc && !is_priv_op && !is_csr_op && !is_fp_op;
-  wire wb_sys_in_flight   = sys_csr_wen_q || sys_mret_q || sys_sret_q || sys_wfi_q ||
-                            sys_sfence_q || sys_fence_i_q || sys_exc_q || br_misal_q || l0_force_irq_q;
+  reg  wb_sys_no_misal_q;
+  wire wb_sys_in_flight   = wb_sys_no_misal_q || br_misal_q;
   wire ex_irq_wait        = ma_busy || ma_out_valid || wb_l0_pending_q || wb_sys_in_flight;
   wire irq_ma_drain_stall = interrupt_pending_i && ex_irq_elig && ex_irq_wait;
   assign ma_irq_preempt   = ex_irq_elig && !ex_freeze && !flush_i && interrupt_pending_i && !ex_irq_wait;
@@ -1182,16 +1189,18 @@ module sukuna_stage_ex #(
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      q0_valid_q <= 1'b0;
-      q1_valid_q <= 1'b0;
-      q0_conf_q  <= 1'b0;
-      q1_conf_q  <= 1'b0;
-      q0_cnt_q   <= 1'b0;
-      q1_cnt_q   <= 1'b0;
+      q0_valid_q       <= 1'b0;
+      q1_valid_q       <= 1'b0;
+      q1_valid_stall_q <= 1'b0;
+      q0_conf_q        <= 1'b0;
+      q1_conf_q        <= 1'b0;
+      q0_cnt_q         <= 1'b0;
+      q1_cnt_q         <= 1'b0;
     end else begin
       // fp_push never meets a valid q1; q1 is valid only behind a valid q0
-      q0_valid_q <= q0_stay || (q0_open && fp_push);
-      q1_valid_q <= q1_stay || (q1_open && fp_push);
+      q0_valid_q       <= q0_stay || (q0_open && fp_push);
+      q1_valid_q       <= q1_stay || (q1_open && fp_push);
+      q1_valid_stall_q <= q1_stay || (q1_open && fp_push);
       q0_conf_q  <= q0_load ? (q1_valid_q ? q1_conf_now : new_conf) : q0_conf_now;
       q1_conf_q  <= q1_valid_q ? q1_conf_now : new_conf;
       q0_cnt_q   <= q0_load ? (q1_valid_q ? (q1_cnt_q || q1_count) : ex_fp_int_i) : (q0_cnt_q || q0_count);
@@ -1390,23 +1399,44 @@ module sukuna_stage_ex #(
   // The same with the busy units, for the stall itself.  wb_hold is a compare: it
   // and stall_early join in one step, and the busy units are gathered apart from
   // the int_busy || wb_hold of the write-back enables
-  (* keep = "true" *) wire stall_unit_busy = int_busy || fp_busy;
-  (* keep = "true" *) wire stall_early_eu = stall_early || wb_hold || stall_unit_busy;
+  (* keep = "true" *) wire stall_unit_busy = int_busy || ((slot1_is_older_i ? l1_fp_go : l0_fp_go) && fp_wait_res);
+  (* keep = "true" *) wire stall_early_eu = stall_early || wb_hold || stall_unit_busy || (stall_dyn && stall_sys_drain);
   (* keep = "true" *) wire stall_ma_pipe = ma_pipe_stall_f;
   assign non_eu_stall    = stall_early || wb_hold || (stall_on_busy && ma_busy) ||
                            (stall_dyn && (ma_busy || stall_sys_drain)) || stall_ma_pipe;
   wire other_ex_stall    = fp_busy || non_eu_stall;
 
   wire ma_pipe_stall_l1i = ma_hold_l1i || (ex_has_ma_i && !ma_accept_rdy_l1i);
-  (* keep = "true" *) wire stall_early_eu_l1i = stall_early || wb_hold_l1i || stall_unit_busy;
+  (* keep = "true" *) wire stall_early_eu_l1i = stall_early || wb_hold_l1i || stall_unit_busy || (stall_dyn && stall_sys_drain);
   (* keep = "true" *) wire stall_ma_pipe_l1i  = ma_pipe_stall_l1i;
   (* keep = "true", max_fanout = 64 *) wire ex_stall_n_int =
-      !(stall_early_eu_l1i || (stall_on_busy && ma_busy_l1i) ||
-        (stall_dyn && (ma_busy_l1i || stall_sys_drain)) || stall_ma_pipe_l1i);
+      !(stall_early_eu_l1i || ((stall_on_busy || stall_dyn) && ma_busy_l1i) || stall_ma_pipe_l1i);
 
-  assign ex_stall_o   = stall_early_eu || (stall_on_busy && ma_busy) ||
-                        (stall_dyn && (ma_busy || stall_sys_drain)) || stall_ma_pipe;
-  assign ex_stall_n_o = ex_stall_n_int;
+  // Isolated stall pre-terms for the L1I enable leaf LUTs
+  wire l1i_stall_early_int;
+  wire l1i_stall_ma_pipe_int;
+  sukuna_ex_stall_early_lut u_l1i_stall_early (
+    .a_i(stall_early),
+    .b_i(wb_hold_l1i),
+    .c_i(stall_unit_busy),
+    .d_i(stall_dyn),
+    .e_i(stall_sys_drain),
+    .y_o(l1i_stall_early_int)
+  );
+  sukuna_ex_stall_mapipe_lut u_l1i_stall_mapipe (
+    .hold_i  (ma_hold_l1i),
+    .has_ma_i(ex_has_ma_i),
+    .rdy_i   (ma_accept_rdy_l1i),
+    .y_o     (l1i_stall_ma_pipe_int)
+  );
+
+  assign ex_stall_o          = stall_early_eu || ((stall_on_busy || stall_dyn) && ma_busy) || stall_ma_pipe;
+  assign ex_stall_n_o        = ex_stall_n_int;
+  assign l1i_stall_early_o   = l1i_stall_early_int;
+  assign l1i_stall_ma_pipe_o = l1i_stall_ma_pipe_int;
+  assign l1i_ma_busy_o       = ma_busy_l1i;
+  assign l1i_stall_on_busy_o = stall_on_busy;
+  assign l1i_stall_dyn_o     = stall_dyn;
   assign int_freeze   = !int_busy && other_ex_stall;
   assign ex_freeze    = ex_stall_o;
 
@@ -1486,6 +1516,7 @@ module sukuna_stage_ex #(
       sys_wfi_q            <= 1'b0;
       sys_sfence_q         <= 1'b0;
       sys_fence_i_q        <= 1'b0;
+      wb_sys_no_misal_q    <= 1'b0;
       is_fp_op_q           <= 1'b0;
       jalr_chk_q           <= 1'b0;
       jalr_mis_q           <= 1'b0;
@@ -1615,32 +1646,36 @@ module sukuna_stage_ex #(
         sys_mret_q     <= 1'b0;
         sys_sret_q     <= 1'b0;
         sys_wfi_q      <= 1'b0;
-        sys_sfence_q   <= 1'b0;
-        sys_fence_i_q  <= 1'b0;
-        is_fp_op_q     <= 1'b0;
-        l0_force_irq_q <= 1'b0;
+        sys_sfence_q      <= 1'b0;
+        sys_fence_i_q     <= 1'b0;
+        wb_sys_no_misal_q <= 1'b0;
+        is_fp_op_q        <= 1'b0;
+        l0_force_irq_q    <= 1'b0;
       end else if (!ex_freeze) begin
-        sys_was_l0_q   <= is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
-        sys_valid_q    <= m_valid && (is_csr_op || is_priv_op || priv_has_exc || ma_irq_preempt);
-        sys_exc_q      <= priv_has_exc;
-        sys_csr_wen_q  <= is_csr_op && csr_intends_write && !priv_has_exc;
-        sys_mret_q     <= is_mret && !illegal_mret;
-        sys_sret_q     <= is_sret && !illegal_sret;
-        sys_wfi_q      <= is_wfi;
-        sys_sfence_q   <= is_sfence && !illegal_sfence;
-        sys_fence_i_q  <= is_fence_i;
-        is_fp_op_q     <= is_fp_op;
-        l0_force_irq_q <= ma_irq_preempt;
+        sys_was_l0_q      <= is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
+        sys_valid_q       <= m_valid && (is_csr_op || is_priv_op || priv_has_exc || ma_irq_preempt);
+        sys_exc_q         <= priv_has_exc;
+        sys_csr_wen_q     <= is_csr_op && csr_intends_write && !priv_has_exc;
+        sys_mret_q        <= is_mret && !illegal_mret;
+        sys_sret_q        <= is_sret && !illegal_sret;
+        sys_wfi_q         <= is_wfi;
+        sys_sfence_q      <= is_sfence && !illegal_sfence;
+        sys_fence_i_q     <= is_fence_i;
+        wb_sys_no_misal_q <= (is_csr_op && csr_intends_write) || is_mret || is_sret ||
+                             is_wfi || is_sfence || is_fence_i || priv_has_exc || ma_irq_preempt;
+        is_fp_op_q        <= is_fp_op;
+        l0_force_irq_q    <= ma_irq_preempt;
       end else begin
-        sys_valid_q    <= 1'b0;
-        sys_exc_q      <= 1'b0;
-        sys_csr_wen_q  <= 1'b0;
-        sys_mret_q     <= 1'b0;
-        sys_sret_q     <= 1'b0;
-        sys_wfi_q      <= 1'b0;
-        sys_sfence_q   <= 1'b0;
-        sys_fence_i_q  <= 1'b0;
-        l0_force_irq_q <= 1'b0;
+        sys_valid_q       <= 1'b0;
+        sys_exc_q         <= 1'b0;
+        sys_csr_wen_q     <= 1'b0;
+        sys_mret_q        <= 1'b0;
+        sys_sret_q        <= 1'b0;
+        sys_wfi_q         <= 1'b0;
+        sys_sfence_q      <= 1'b0;
+        sys_fence_i_q     <= 1'b0;
+        wb_sys_no_misal_q <= 1'b0;
+        l0_force_irq_q    <= 1'b0;
       end
     end
   end
@@ -1830,12 +1865,30 @@ module sukuna_stage_ex #(
                                      (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? orig_eff_ma_wb3 : l1_src2_i;
   wire [2:0]      orig_sh_amt_hi   = {!m_is_word && m_src2[5], m_src2[4:3]};
   wire            orig_is_fp_op    = m_valid && m_is_fp && !fp_fs_off && !fp_rm_exc;
+  wire            orig_fp_busy     = orig_is_fp_op && (ex_fp_int_i ? !fp_int_done_q : q1_valid_q);
+  wire            orig_wb_sys_flt  = sys_csr_wen_q || sys_mret_q || sys_sret_q || sys_wfi_q ||
+                                     sys_sfence_q || sys_fence_i_q || sys_exc_q || br_misal_q || l0_force_irq_q;
 
   always @(posedge clk_i) begin
     if (rst_ni) begin
       if (is_fp_op !== orig_is_fp_op) begin
         $display("ERROR [stage_ex]: is_fp_op=%b exp=%b", is_fp_op, orig_is_fp_op);
         $fatal(1, "stage_ex is_fp_op equivalence failed");
+      end
+      if ((q1_valid_stall_q !== q1_valid_q) || (fp_busy !== orig_fp_busy) ||
+          (stall_unit_busy !== (int_busy || orig_fp_busy))) begin
+        $display("ERROR [stage_ex]: fp_busy=%b/%b q1=%b/%b unit=%b",
+                 fp_busy, orig_fp_busy, q1_valid_stall_q, q1_valid_q, stall_unit_busy);
+        $fatal(1, "stage_ex fp_busy equivalence failed");
+      end
+      if (wb_sys_in_flight !== orig_wb_sys_flt) begin
+        $display("ERROR [stage_ex]: wb_sys_in_flight=%b exp=%b", wb_sys_in_flight, orig_wb_sys_flt);
+        $fatal(1, "stage_ex wb_sys_in_flight equivalence failed");
+      end
+      if ((l1i_stall_early_o !== stall_early_eu_l1i) || (l1i_stall_ma_pipe_o !== stall_ma_pipe_l1i)) begin
+        $display("ERROR [stage_ex]: l1i stall pre-term mismatch early=%b/%b mapipe=%b/%b",
+                 l1i_stall_early_o, stall_early_eu_l1i, l1i_stall_ma_pipe_o, stall_ma_pipe_l1i);
+        $fatal(1, "stage_ex l1i stall pre-term equivalence failed");
       end
       if ((ma_cap_vld_s0_q !== ma_cap_vld_q) || (ma_cap_vld_s1_q !== ma_cap_vld_q) ||
           (ma_cap_vld_s2_q !== ma_cap_vld_q) || (ma_cap_vld_s3_q !== ma_cap_vld_q) ||
@@ -2342,4 +2395,26 @@ module sukuna_ex_mux2_andn_lut (
   output wire y_o
 );
   assign y_o = !en_ni && (s_i ? b_i : a_i);
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_ex_stall_early_lut (
+  input  wire a_i,
+  input  wire b_i,
+  input  wire c_i,
+  input  wire d_i,
+  input  wire e_i,
+  output wire y_o
+);
+  assign y_o = a_i || b_i || c_i || (d_i && e_i);
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_ex_stall_mapipe_lut (
+  input  wire hold_i,
+  input  wire has_ma_i,
+  input  wire rdy_i,
+  output wire y_o
+);
+  assign y_o = hold_i || (has_ma_i && !rdy_i);
 endmodule

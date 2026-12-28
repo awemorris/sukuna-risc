@@ -86,6 +86,8 @@ module sukuna_core #(
   // L1I lines (word-aligned)
   wire [NUM_HARTS-1:0]                 l1i_req_valid;
   wire [NUM_HARTS-1:0]                 l1i_adv_en;
+  wire [NUM_HARTS*`L1I_WAYS-1:0]       l1i_ram_en;
+  wire [NUM_HARTS*`L1I_WAYS-1:0]       l1i_tag_en;
   wire [NUM_HARTS-1:0]                 l1i_flush;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] l1i_paddr_w;
   wire [NUM_HARTS-1:0]                 l1i_resp_valid;
@@ -261,6 +263,8 @@ module sukuna_core #(
 
         .l1i_req_valid_o       (l1i_req_valid[h]),
         .l1i_adv_en_o          (l1i_adv_en[h]),
+        .l1i_ram_en_o          (l1i_ram_en[h*`L1I_WAYS +: `L1I_WAYS]),
+        .l1i_tag_en_o          (l1i_tag_en[h*`L1I_WAYS +: `L1I_WAYS]),
         .l1i_flush_o           (l1i_flush[h]),
         .l1i_paddr_w_o         (l1i_paddr_w[h*(PADDR_WIDTH-2) +: (PADDR_WIDTH-2)]),
         .l1i_resp_valid_i      (l1i_resp_valid[h]),
@@ -396,6 +400,8 @@ module sukuna_core #(
     .l1d_rst_ni           (l1d_rst_ni),
     .fetch_req_valid_i    (l1i_req_valid),
     .fetch_adv_en_i       (l1i_adv_en),
+    .fetch_ram_en_i       (l1i_ram_en),
+    .fetch_tag_en_i       (l1i_tag_en),
     .fetch_flush_i        (l1i_flush),
     .fetch_paddr_w_i      (l1i_paddr_w),
     .fetch_resp_valid_o   (l1i_resp_valid),
