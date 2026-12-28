@@ -755,7 +755,9 @@ module sukuna_stage_ex #(
   wire ex_irq_wait        = ma_busy || ma_out_valid || wb_l0_pending_q || wb_sys_in_flight;
   wire irq_ma_drain_stall = interrupt_pending_i && ex_irq_elig && ex_irq_wait;
   assign ma_irq_preempt   = ex_irq_elig && !ex_freeze && !flush_i && interrupt_pending_i && !ex_irq_wait;
-  wire ma_req_valid       = ma_valid && !ex_freeze && !flush_i && !interrupt_pending_i;
+  // The flush and the stall arrive last
+  (* keep = "true" *) wire ma_req_pre   = ma_valid && !interrupt_pending_i;
+  (* keep = "true" *) wire ma_req_valid = ma_req_pre && !ex_freeze && !flush_i;
 
   wire            ma_accept_rdy;
   wire            ma_hold;
@@ -981,7 +983,8 @@ module sukuna_stage_ex #(
   // Pending destinations: set when an F is queued, cleared with its result or
   // when a trap flush drops it
   wire        fp_m = fp_fpr_slot_i[0];   // this response writes an FP register
-  wire [31:0] pend_set  = fp_push_f ? (32'd1 << m_rd) : 32'd0;
+  (* keep = "true" *) wire [31:0] m_rd_dec = 32'd1 << m_rd;   // decoded before the late push
+  wire [31:0] pend_set  = {32{fp_push_f}} & m_rd_dec;
   wire [31:0] pend_done = fp_m ? (32'd1 << fp_resp_rd_i) : 32'd0;
   wire [31:0] pend_drop = ((q0_valid_q && q0_drop && !q0_int_q) ? (32'd1 << q0_rd_q) : 32'd0) |
                           ((q1_valid_q && q1_drop && !q1_int_q) ? (32'd1 << q1_rd_q) : 32'd0);
@@ -1073,7 +1076,8 @@ module sukuna_stage_ex #(
                        (m_alu_op == `ALU_SLL) || (m_alu_op == `ALU_SRL) || (m_alu_op == `ALU_SRA);
   wire l0_overlap_ok = m_valid && m_int_en && !l0_op_is_fp && !l0_op_is_sys &&
                        !priv_has_exc && !br_misal_pre && !is_slow_int && !interrupt_pending_i;
-  wire l0_overlap_fire = !ex_freeze && !flush_i && l0_overlap_ok && ma_busy;
+  (* keep = "true" *) wire l0_overlap_pre = l0_overlap_ok && ma_busy;
+  wire l0_overlap_fire = l0_overlap_pre && !ex_freeze && !flush_i;
 
   // Pre-computed static stall classes combined with dynamic EX state
   reg            is_fp_op_q;
@@ -1149,24 +1153,31 @@ module sukuna_stage_ex #(
 
   // The stall classes above with the state of the MA pipe taken out: ma_busy
   // comes last, so it meets the other terms in the last LUT only
-  (* keep = "true" *) wire stall_on_busy = ex_waits_ma_i || stall_dyn || br_misal_fast || ex_is_serial_ma_i ||
+  (* keep = "true" *) wire stall_on_busy = ex_waits_ma_i || br_misal_fast || ex_is_serial_ma_i ||
                                            ex_sys_or_id_exc_i || (ex_valid_i && interrupt_pending_i);
+  (* keep = "true" *) wire stall_sys_drain = ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) ||
+                                             sys_csr_wen_q;
   (* keep = "true" *) wire stall_early =
-      lu_wait_any_q || wb_hold || csr_stall_f ||
+      lu_wait_any_q || csr_stall_f ||
       (ex_is_serial_ma_i && (ma_out_valid || !l1d_sbuf_empty_i)) ||
-      ((ex_sys_or_id_exc_i || stall_dyn || br_misal_fast) &&
-       (ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q)) ||
+      ((ex_sys_or_id_exc_i || br_misal_fast) && stall_sys_drain) ||
       (ex_valid_i && interrupt_pending_i && (ma_out_valid || wb_l0_pending_q || wb_sys_in_flight));
+  // The same with the busy units, for the stall itself.  wb_hold is a compare
+  // and joins here, one step later
+  (* keep = "true" *) wire stall_early_eu = stall_early || wb_hold || int_busy || fp_busy;
   (* keep = "true" *) wire stall_ma_pipe = ma_pipe_stall_f;
-  assign non_eu_stall    = stall_early || (stall_on_busy && ma_busy) || stall_ma_pipe;
+  assign non_eu_stall    = stall_early || wb_hold || (stall_on_busy && ma_busy) ||
+                           (stall_dyn && (ma_busy || stall_sys_drain)) || stall_ma_pipe;
   wire other_ex_stall    = fp_busy || non_eu_stall;
 
-  (* keep = "true", max_fanout = 64 *) wire ex_stall_n_int = !(int_busy || other_ex_stall);
+  (* keep = "true", max_fanout = 64 *) wire ex_stall_n_int =
+      !(stall_early_eu || (stall_on_busy && ma_busy) || (stall_dyn && (ma_busy || stall_sys_drain)) || stall_ma_pipe);
 
-  assign ex_stall_o   = int_busy || other_ex_stall;
+  assign ex_stall_o   = stall_early_eu || (stall_on_busy && ma_busy) ||
+                        (stall_dyn && (ma_busy || stall_sys_drain)) || stall_ma_pipe;
   assign ex_stall_n_o = ex_stall_n_int;
   assign int_freeze   = !int_busy && other_ex_stall;
-  assign ex_freeze    = int_busy || other_ex_stall;
+  assign ex_freeze    = ex_stall_o;
 
   // --------------------------------------------------------------------------
   // Pipeline Registers to WB Stage (Lane 0: INT/CSR/FP, Lane 1: MA)
