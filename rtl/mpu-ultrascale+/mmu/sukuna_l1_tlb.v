@@ -59,7 +59,7 @@ module sukuna_l1_tlb #(
   // CAM Entry Storage (4 Entries; faults are NEVER cached in CAM!)
   // --------------------------------------------------------------------------
   reg [NUM_ENTRIES-1:0]      entry_valid_q;     /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
-  // Pre-registered per-entry ASID/Global match & DDR PMA attribute (cuts 3 LUT6 levels off DTLB->AGU @ 400 MHz!)
+  // Pre-registered per-entry ASID/Global match (DTLB includes entry_valid_q) & DDR PMA attribute
   reg [NUM_ENTRIES-1:0]      entry_asid_match_q;
   reg [NUM_ENTRIES-1:0]      entry_is_ddr_q;
 
@@ -125,210 +125,468 @@ module sukuna_l1_tlb #(
   endgenerate
 
   // --------------------------------------------------------------------------
-  // Address & Mode Decode
+  // Common Address & Mode Signals
   // --------------------------------------------------------------------------
   // Sv39 requires virtual address bits [63:38] to be sign-extended from bit 38
   wire [63:0] vaddr_full = {vaddr_w_i, 2'b00};
   wire        canonical_ok = (vaddr_full[63:38] == {26{vaddr_full[38]}});
-  (* max_fanout = 16 *) wire is_bare = (satp_mode_i == 4'd0) || (priv_mode_i == 2'b11); // Bare or M-mode bypass
-
-  // Uncached PTW fault delivery (consumed on matching VPN, MODE, and ASID)
-  wire fh_vpn_lo_eq  = (vaddr_w_i[25:12] == pending_vaddr_w_q[25:12]);
-  wire fh_vpn_hi_eq  = (vaddr_w_i[38:26] == pending_vaddr_w_q[38:26]);
   wire fh_asid_lo_eq = (satp_asid_i[7:0]  == refill_fault_asid_q[7:0]);
   wire fh_asid_hi_eq = (satp_asid_i[15:8] == refill_fault_asid_q[15:8]);
   wire fh_satp_eq    = (satp_mode_i == refill_fault_mode_q) && fh_asid_lo_eq && fh_asid_hi_eq;
-  wire fault_hold_match = refill_fault_hold_q && fh_vpn_lo_eq && fh_vpn_hi_eq && fh_satp_eq;
 
-  // --------------------------------------------------------------------------
-  // Parallel Matching (CAM): 24-bit lower VPN compare + parallel 3-bit upper VPN
-  // Per-entry Sv39 permission check runs in parallel with VPN compare.
-  // --------------------------------------------------------------------------
-  (* max_fanout = 8 *) wire [NUM_ENTRIES-1:0] match_vec;
-  wire [NUM_ENTRIES-1:0]  match_fault_vec;
-  wire [NUM_ENTRIES-1:0]  vpn_lo_eq_vec;
-  wire [NUM_ENTRIES-1:0]  entry_ddr_pre;
-  wire [NUM_ENTRIES-1:0]  entry_flt_pre;
+  wire [PADDR_WIDTH-1:0] bare_pa_full = {vaddr_w_i[PADDR_WIDTH-1:2], 2'b00};
+  wire                   bare_is_ddr  = (bare_pa_full >= DDR_BASE) && (bare_pa_full < DDR_END);
+
+  wire                   is_bare;
+  wire                   fault_hold_match;
+  wire [NUM_ENTRIES-1:0] match_vec;
+  wire [NUM_ENTRIES-1:0] match_fault_vec;
   wire [PADDR_WIDTH-13:0] entry_paddr_hi [0:NUM_ENTRIES-1];
-  genvar i;
+  wire [PADDR_WIDTH-13:0] final_paddr_hi;
+  wire                   hit_core;
+  wire                   hit_w;
+  wire                   cached_ok_w;
+  wire                   dtlb_refill_id_en;
+  wire                   dtlb_refill_busy_d;
+
+  genvar i, s, pb;
   generate
-    for (i = 0; i < NUM_ENTRIES; i = i + 1) begin : gen_cam
-      wire vpn_lo_eq     = (entry_vpn_q[i][23:0]  == vaddr_full[35:12]);
-      wire vpn_hi_eq     = (entry_vpn_q[i][26:24] == vaddr_full[38:36]);
-      wire entry_base_ok = entry_valid_q[i] && entry_asid_match_q[i] && vpn_hi_eq;
-
-      // Parallel per-entry permission check: entry_perm_q[i] = {D(6), A(5), G(4), U(3), X(2), W(1), R(0)}
-      wire e_perm_fault;
-      if (IS_ITLB != 0) begin : gen_e_itlb_perm
-        wire e_priv_bad = (priv_mode_i == 2'b00) ? !entry_perm_q[i][3] : entry_perm_q[i][3];
-        assign e_perm_fault = !entry_perm_q[i][5] || !entry_perm_q[i][2] || e_priv_bad;
-      end else begin : gen_e_dtlb_perm
-        wire e_priv_bad = (priv_mode_i == 2'b00) ? !entry_perm_q[i][3] : (entry_perm_q[i][3] && !mstatus_sum_i);
-        wire e_acc_bad  = is_store_i ? (!entry_perm_q[i][1] || !entry_perm_q[i][6])
-                                     : !(entry_perm_q[i][0] || (mstatus_mxr_i && entry_perm_q[i][2]));
-        assign e_perm_fault = !entry_perm_q[i][5] || e_priv_bad || e_acc_bad;
-      end
-
-      assign vpn_lo_eq_vec[i]   = vpn_lo_eq;
-      assign entry_ddr_pre[i]   = entry_base_ok && entry_is_ddr_q[i];
-      assign entry_flt_pre[i]   = entry_base_ok && e_perm_fault;
-      assign match_vec[i]       = entry_base_ok && vpn_lo_eq;
-      assign match_fault_vec[i] = match_vec[i] && e_perm_fault;
-      assign entry_paddr_hi[i]  = entry_ppn_q[i];
+    for (i = 0; i < NUM_ENTRIES; i = i + 1) begin : gen_entry_ppn
+      assign entry_paddr_hi[i] = entry_ppn_q[i];
     end
   endgenerate
 
-  wire tlb_hit = |match_vec;
-
-  // Parallel 2-level tree + is_bare merge for 4-entry CAM
-  wire [PADDR_WIDTH-13:0] final_paddr_hi;
+  // --------------------------------------------------------------------------
+  // CAM Compare, PPN Mux, & Sequential Refill Control
+  // ITLB keeps the compact 24+3 VPN compare; DTLB splits the 3-bit-group
+  // compare per PPN slice and pre-reduces refill control into one LUT6.
+  // --------------------------------------------------------------------------
   generate
-    if (NUM_ENTRIES == 4) begin : gen_ppn_4e
-      wire [PADDR_WIDTH-13:0] ppn_pair01  = ({(PADDR_WIDTH-12){match_vec[0]}} & entry_paddr_hi[0]) |
-                                            ({(PADDR_WIDTH-12){match_vec[1]}} & entry_paddr_hi[1]);
-      wire [PADDR_WIDTH-13:0] ppn_pair23  = ({(PADDR_WIDTH-12){match_vec[2]}} & entry_paddr_hi[2]) |
-                                            ({(PADDR_WIDTH-12){match_vec[3]}} & entry_paddr_hi[3]);
-      assign final_paddr_hi = is_bare ? vaddr_w_i[PADDR_WIDTH-1:12] : (ppn_pair01 | ppn_pair23);
-    end else begin : gen_ppn_ne
-      reg [PADDR_WIDTH-13:0] hit_paddr_hi_r;
-      integer k;
-      always @(*) begin
-        hit_paddr_hi_r = {(PADDR_WIDTH-12){1'b0}};
-        for (k = 0; k < NUM_ENTRIES; k = k + 1) begin
-          if (match_vec[k]) begin
-            hit_paddr_hi_r = hit_paddr_hi_r | entry_paddr_hi[k];
+    if (IS_ITLB != 0) begin : gen_itlb
+      (* max_fanout = 16 *) wire is_bare_i = (satp_mode_i == 4'd0) || (priv_mode_i == 2'b11);
+      assign is_bare = is_bare_i;
+
+      wire fh_vpn_lo_eq = (vaddr_w_i[25:12] == pending_vaddr_w_q[25:12]);
+      wire fh_vpn_hi_eq = (vaddr_w_i[38:26] == pending_vaddr_w_q[38:26]);
+      assign fault_hold_match = refill_fault_hold_q && fh_vpn_lo_eq && fh_vpn_hi_eq && fh_satp_eq;
+
+      (* max_fanout = 8 *) wire [NUM_ENTRIES-1:0] match_vec_i;
+      wire [NUM_ENTRIES-1:0] vpn_lo_eq_vec;
+      wire [NUM_ENTRIES-1:0] entry_ddr_pre;
+      wire [NUM_ENTRIES-1:0] entry_flt_pre;
+
+      for (i = 0; i < NUM_ENTRIES; i = i + 1) begin : gen_cam
+        wire vpn_lo_eq     = (entry_vpn_q[i][23:0]  == vaddr_full[35:12]);
+        wire vpn_hi_eq     = (entry_vpn_q[i][26:24] == vaddr_full[38:36]);
+        wire entry_base_ok = entry_valid_q[i] && entry_asid_match_q[i] && vpn_hi_eq;
+
+        // Parallel per-entry ITLB permission check: {D(6), A(5), G(4), U(3), X(2), W(1), R(0)}
+        wire e_priv_bad   = (priv_mode_i == 2'b00) ? !entry_perm_q[i][3] : entry_perm_q[i][3];
+        wire e_perm_fault = !entry_perm_q[i][5] || !entry_perm_q[i][2] || e_priv_bad;
+
+        assign vpn_lo_eq_vec[i]   = vpn_lo_eq;
+        assign entry_ddr_pre[i]   = entry_base_ok && entry_is_ddr_q[i];
+        assign entry_flt_pre[i]   = entry_base_ok && e_perm_fault;
+        assign match_vec_i[i]     = entry_base_ok && vpn_lo_eq;
+        assign match_fault_vec[i] = match_vec_i[i] && e_perm_fault;
+      end
+
+      assign match_vec = match_vec_i;
+      wire tlb_hit_i = |match_vec_i;
+
+      if (NUM_ENTRIES == 4) begin : gen_ppn_4e
+        wire [PADDR_WIDTH-13:0] ppn_pair01 = ({(PADDR_WIDTH-12){match_vec_i[0]}} & entry_paddr_hi[0]) |
+                                             ({(PADDR_WIDTH-12){match_vec_i[1]}} & entry_paddr_hi[1]);
+        wire [PADDR_WIDTH-13:0] ppn_pair23 = ({(PADDR_WIDTH-12){match_vec_i[2]}} & entry_paddr_hi[2]) |
+                                             ({(PADDR_WIDTH-12){match_vec_i[3]}} & entry_paddr_hi[3]);
+        assign final_paddr_hi = is_bare_i ? vaddr_w_i[PADDR_WIDTH-1:12] : (ppn_pair01 | ppn_pair23);
+      end else begin : gen_ppn_ne
+        reg [PADDR_WIDTH-13:0] hit_paddr_hi_r;
+        integer k;
+        always @(*) begin
+          hit_paddr_hi_r = {(PADDR_WIDTH-12){1'b0}};
+          for (k = 0; k < NUM_ENTRIES; k = k + 1) begin
+            if (match_vec_i[k]) begin
+              hit_paddr_hi_r = hit_paddr_hi_r | entry_paddr_hi[k];
+            end
+          end
+        end
+        assign final_paddr_hi = is_bare_i ? vaddr_w_i[PADDR_WIDTH-1:12] : hit_paddr_hi_r;
+      end
+
+      assign hit_core = is_bare_i || tlb_hit_i || !canonical_ok || fault_hold_match;
+      assign hit_w    = lookup_valid_nostall_i && hit_core;
+
+      wire bare_ok_i = is_bare_i && bare_is_ddr;
+      wire sv39_en_i = !is_bare_i && canonical_ok && !fault_hold_match;
+      if (NUM_ENTRIES == 4) begin : gen_cached_ok_4e
+        wire c_ddr_01 = (entry_ddr_pre[0] && vpn_lo_eq_vec[0]) || (entry_ddr_pre[1] && vpn_lo_eq_vec[1]);
+        wire c_ddr_23 = (entry_ddr_pre[2] && vpn_lo_eq_vec[2]) || (entry_ddr_pre[3] && vpn_lo_eq_vec[3]);
+        wire c_flt_01 = (entry_flt_pre[0] && vpn_lo_eq_vec[0]) || (entry_flt_pre[1] && vpn_lo_eq_vec[1]);
+        wire c_flt_23 = (entry_flt_pre[2] && vpn_lo_eq_vec[2]) || (entry_flt_pre[3] && vpn_lo_eq_vec[3]);
+        assign cached_ok_w = bare_ok_i || (sv39_en_i && (c_ddr_01 || c_ddr_23) && !(c_flt_01 || c_flt_23));
+      end else begin : gen_cached_ok_ne
+        wire c_ddr = |(entry_ddr_pre & vpn_lo_eq_vec);
+        wire c_flt = |(entry_flt_pre & vpn_lo_eq_vec);
+        assign cached_ok_w = bare_ok_i || (sv39_en_i && c_ddr && !c_flt);
+      end
+
+      assign dtlb_refill_id_en  = 1'b0;
+      assign dtlb_refill_busy_d = 1'b0;
+
+      integer ei_i;
+      always @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          entry_valid_q           <= {NUM_ENTRIES{1'b0}};
+          entry_asid_match_q      <= {NUM_ENTRIES{1'b0}};
+          entry_is_ddr_q          <= {NUM_ENTRIES{1'b0}};
+          repl_ptr_q              <= {PTR_BITS{1'b0}};
+          pending_vaddr_w_q       <= {(VADDR_WIDTH-2){1'b0}};
+          refill_busy_q           <= 1'b0;
+          refill_id_q             <= 2'd0;
+          refill_vaddr_w_q        <= {(VADDR_WIDTH-2){1'b0}};
+          refill_fault_hold_q     <= 1'b0;
+          refill_acc_fault_hold_q <= 1'b0;
+          refill_fault_mode_q     <= 4'd0;
+          refill_fault_asid_q     <= 16'd0;
+        end else begin
+          for (ei_i = 0; ei_i < NUM_ENTRIES; ei_i = ei_i + 1) begin
+            if (cam_entry_wen[ei_i]) begin
+              entry_asid_match_q[ei_i] <= refill_perm_i[4] || refill_resp_asid_cur;
+              entry_is_ddr_q[ei_i]     <= refill_is_ddr;
+            end else begin
+              entry_asid_match_q[ei_i] <= entry_perm_q[ei_i][4] || (entry_asid_q[ei_i] == satp_asid_i);
+            end
+          end
+
+          if (flush_i) begin
+            entry_valid_q           <= {NUM_ENTRIES{1'b0}};
+            entry_asid_match_q      <= {NUM_ENTRIES{1'b0}};
+            refill_busy_q           <= 1'b0;
+            refill_id_q             <= refill_id_q + 2'd1;
+            refill_fault_hold_q     <= 1'b0;
+            refill_acc_fault_hold_q <= 1'b0;
+          end else begin
+            if (lookup_valid_i && refill_fault_hold_q) begin
+              refill_fault_hold_q     <= 1'b0;
+              refill_acc_fault_hold_q <= 1'b0;
+            end
+
+            if (!refill_busy_q && !refill_fault_hold_q) begin
+              pending_vaddr_w_q <= vaddr_w_i;
+              refill_vaddr_w_q  <= vaddr_w_i;
+            end
+
+            if (lookup_valid_i && !is_bare_i && !tlb_hit_i && canonical_ok && !refill_fault_hold_q && !refill_busy_q) begin
+              refill_busy_q       <= 1'b1;
+              refill_id_q         <= refill_id_q + 2'd1;
+              refill_fault_hold_q <= 1'b0;
+            end
+
+            if (refill_resp_valid_i && refill_busy_q && refill_id_ok) begin
+              refill_busy_q <= 1'b0;
+              if (refill_fault_i) begin
+                if (refill_resp_satp_ok) begin
+                  refill_fault_hold_q     <= 1'b1;
+                  refill_acc_fault_hold_q <= refill_acc_fault_i;
+                  refill_fault_mode_q     <= refill_resp_satp_mode_i;
+                  refill_fault_asid_q     <= refill_resp_asid_i;
+                end
+              end else if (refill_resp_mode_ok) begin
+                entry_valid_q[repl_ptr_q] <= 1'b1;
+                repl_ptr_q                <= repl_ptr_q + 1'b1;
+              end
+            end
           end
         end
       end
-      assign final_paddr_hi = is_bare ? vaddr_w_i[PADDR_WIDTH-1:12] : hit_paddr_hi_r;
+    end else begin : gen_dtlb
+      (* max_fanout = 8 *) wire is_bare_d = (satp_mode_i == 4'd0) || (priv_mode_i == 2'b11);
+      assign is_bare = is_bare_d;
+
+      // Uncached PTW fault delivery (3-level 3-bit-group VPN compare)
+      (* keep = "true" *) wire fh_g0 = (vaddr_w_i[14:12] == pending_vaddr_w_q[14:12]);
+      (* keep = "true" *) wire fh_g1 = (vaddr_w_i[17:15] == pending_vaddr_w_q[17:15]);
+      (* keep = "true" *) wire fh_g2 = (vaddr_w_i[20:18] == pending_vaddr_w_q[20:18]);
+      (* keep = "true" *) wire fh_g3 = (vaddr_w_i[23:21] == pending_vaddr_w_q[23:21]);
+      (* keep = "true" *) wire fh_g4 = (vaddr_w_i[26:24] == pending_vaddr_w_q[26:24]);
+      (* keep = "true" *) wire fh_g5 = (vaddr_w_i[29:27] == pending_vaddr_w_q[29:27]);
+      (* keep = "true" *) wire fh_g6 = (vaddr_w_i[32:30] == pending_vaddr_w_q[32:30]);
+      (* keep = "true" *) wire fh_g7 = (vaddr_w_i[35:33] == pending_vaddr_w_q[35:33]);
+      (* keep = "true" *) wire fh_g8 = (vaddr_w_i[38:36] == pending_vaddr_w_q[38:36]);
+      (* keep = "true" *) wire fh_vpn_a = fh_g0 && fh_g1 && fh_g2 && fh_g3 && fh_g4;
+      (* keep = "true" *) wire fh_vpn_b = fh_g5 && fh_g6 && fh_g7 && fh_g8;
+      assign fault_hold_match = refill_fault_hold_q && fh_vpn_a && fh_vpn_b && fh_satp_eq;
+
+      localparam PPN_W  = PADDR_WIDTH - 12;
+      localparam PPN_S0 = PPN_W / 4;
+      localparam PPN_S1 = (PPN_W - PPN_S0) / 3;
+      localparam PPN_S2 = (PPN_W - PPN_S0 - PPN_S1) / 2;
+
+      wire [NUM_ENTRIES-1:0] vpn_a_s [0:3];
+      wire [NUM_ENTRIES-1:0] vpn_b_s [0:3];
+      wire [NUM_ENTRIES-1:0] vpn_a_ctrl;
+      wire [NUM_ENTRIES-1:0] vpn_b_ctrl;
+      (* keep = "true" *) wire [NUM_ENTRIES-1:0] match_vec_d;
+      wire [NUM_ENTRIES-1:0] e_perm_fault_vec;
+
+      for (i = 0; i < NUM_ENTRIES; i = i + 1) begin : gen_cam
+        (* keep = "true" *) wire vpn_g0 = (entry_vpn_q[i][ 2: 0] == vaddr_full[14:12]);
+        (* keep = "true" *) wire vpn_g1 = (entry_vpn_q[i][ 5: 3] == vaddr_full[17:15]);
+        (* keep = "true" *) wire vpn_g2 = (entry_vpn_q[i][ 8: 6] == vaddr_full[20:18]);
+        (* keep = "true" *) wire vpn_g3 = (entry_vpn_q[i][11: 9] == vaddr_full[23:21]);
+        (* keep = "true" *) wire vpn_g4 = (entry_vpn_q[i][14:12] == vaddr_full[26:24]);
+        (* keep = "true" *) wire vpn_g5 = (entry_vpn_q[i][17:15] == vaddr_full[29:27]);
+        (* keep = "true" *) wire vpn_g6 = (entry_vpn_q[i][20:18] == vaddr_full[32:30]);
+        (* keep = "true" *) wire vpn_g7 = (entry_vpn_q[i][23:21] == vaddr_full[35:33]);
+        (* keep = "true" *) wire vpn_g8 = (entry_vpn_q[i][26:24] == vaddr_full[38:36]);
+
+        for (s = 0; s < 4; s = s + 1) begin : gen_slice
+          (* dont_touch = "true" *) sukuna_l1_tlb_and6_lut u_vpn_a (
+            .i0(vpn_g0),
+            .i1(vpn_g1),
+            .i2(vpn_g2),
+            .i3(vpn_g3),
+            .i4(vpn_g4),
+            .i5(entry_asid_match_q[i]),
+            .o (vpn_a_s[s][i])
+          );
+          (* dont_touch = "true" *) sukuna_l1_tlb_and4_lut u_vpn_b (
+            .i0(vpn_g5),
+            .i1(vpn_g6),
+            .i2(vpn_g7),
+            .i3(vpn_g8),
+            .o (vpn_b_s[s][i])
+          );
+        end
+
+        (* dont_touch = "true" *) sukuna_l1_tlb_and6_lut u_vpn_a_ctrl (
+          .i0(vpn_g0),
+          .i1(vpn_g1),
+          .i2(vpn_g2),
+          .i3(vpn_g3),
+          .i4(vpn_g4),
+          .i5(entry_asid_match_q[i]),
+          .o (vpn_a_ctrl[i])
+        );
+        (* dont_touch = "true" *) sukuna_l1_tlb_and4_lut u_vpn_b_ctrl (
+          .i0(vpn_g5),
+          .i1(vpn_g6),
+          .i2(vpn_g7),
+          .i3(vpn_g8),
+          .o (vpn_b_ctrl[i])
+        );
+        assign match_vec_d[i] = vpn_a_ctrl[i] && vpn_b_ctrl[i];
+
+        // Parallel per-entry DTLB permission check: {D(6), A(5), G(4), U(3), X(2), W(1), R(0)}
+        wire e_priv_bad   = (priv_mode_i == 2'b00) ? !entry_perm_q[i][3] : (entry_perm_q[i][3] && !mstatus_sum_i);
+        wire e_acc_bad    = is_store_i ? (!entry_perm_q[i][1] || !entry_perm_q[i][6])
+                                       : !(entry_perm_q[i][0] || (mstatus_mxr_i && entry_perm_q[i][2]));
+        wire e_perm_fault = !entry_perm_q[i][5] || e_priv_bad || e_acc_bad;
+
+        assign e_perm_fault_vec[i] = e_perm_fault;
+        assign match_fault_vec[i]  = match_vec_d[i] && e_perm_fault;
+      end
+
+      assign match_vec = match_vec_d;
+      wire tlb_hit_d = |match_vec_d;
+
+      // Direct 6-input PPN pair LUTs per slice + is_bare merge
+      if (NUM_ENTRIES == 4) begin : gen_ppn_4e
+        wire [PPN_W-1:0] ppn_pair01;
+        wire [PPN_W-1:0] ppn_pair23;
+
+        for (pb = 0; pb < PPN_W; pb = pb + 1) begin : gen_ppn_bit
+          localparam integer S_IDX = (pb < PPN_S0) ? 0 :
+                                     (pb < PPN_S0 + PPN_S1) ? 1 :
+                                     (pb < PPN_S0 + PPN_S1 + PPN_S2) ? 2 : 3;
+          (* dont_touch = "true" *) sukuna_l1_tlb_ppn_pair_lut u_pair01 (
+            .a0_i(vpn_a_s[S_IDX][0]),
+            .b0_i(vpn_b_s[S_IDX][0]),
+            .d0_i(entry_paddr_hi[0][pb]),
+            .a1_i(vpn_a_s[S_IDX][1]),
+            .b1_i(vpn_b_s[S_IDX][1]),
+            .d1_i(entry_paddr_hi[1][pb]),
+            .o   (ppn_pair01[pb])
+          );
+          (* dont_touch = "true" *) sukuna_l1_tlb_ppn_pair_lut u_pair23 (
+            .a0_i(vpn_a_s[S_IDX][2]),
+            .b0_i(vpn_b_s[S_IDX][2]),
+            .d0_i(entry_paddr_hi[2][pb]),
+            .a1_i(vpn_a_s[S_IDX][3]),
+            .b1_i(vpn_b_s[S_IDX][3]),
+            .d1_i(entry_paddr_hi[3][pb]),
+            .o   (ppn_pair23[pb])
+          );
+        end
+
+        assign final_paddr_hi = is_bare_d ? vaddr_w_i[PADDR_WIDTH-1:12] : (ppn_pair01 | ppn_pair23);
+      end else begin : gen_ppn_ne
+        reg [PADDR_WIDTH-13:0] hit_paddr_hi_r;
+        integer k;
+        always @(*) begin
+          hit_paddr_hi_r = {(PADDR_WIDTH-12){1'b0}};
+          for (k = 0; k < NUM_ENTRIES; k = k + 1) begin
+            if (match_vec_d[k]) begin
+              hit_paddr_hi_r = hit_paddr_hi_r | entry_paddr_hi[k];
+            end
+          end
+        end
+        assign final_paddr_hi = is_bare_d ? vaddr_w_i[PADDR_WIDTH-1:12] : hit_paddr_hi_r;
+      end
+
+      (* keep = "true" *) wire hit_other_k = is_bare_d || !canonical_ok || fault_hold_match;
+      assign hit_core = hit_other_k || tlb_hit_d;
+      if (NUM_ENTRIES == 4) begin : gen_hit_4e
+        (* dont_touch = "true" *) sukuna_l1_tlb_hit_lut u_hit_o (
+          .en_i   (lookup_valid_nostall_i),
+          .other_i(hit_other_k),
+          .m0     (match_vec_d[0]),
+          .m1     (match_vec_d[1]),
+          .m2     (match_vec_d[2]),
+          .m3     (match_vec_d[3]),
+          .o      (hit_w)
+        );
+      end else begin : gen_hit_ne
+        assign hit_w = lookup_valid_nostall_i && hit_core;
+      end
+
+      wire bare_ok_d = is_bare_d && bare_is_ddr;
+      wire sv39_en_d = !is_bare_d && canonical_ok && !fault_hold_match;
+      if (NUM_ENTRIES == 4) begin : gen_cached_ok_4e
+        wire c_ddr_01 = (match_vec_d[0] && entry_is_ddr_q[0]) || (match_vec_d[1] && entry_is_ddr_q[1]);
+        wire c_ddr_23 = (match_vec_d[2] && entry_is_ddr_q[2]) || (match_vec_d[3] && entry_is_ddr_q[3]);
+        wire c_flt_01 = (match_vec_d[0] && e_perm_fault_vec[0]) || (match_vec_d[1] && e_perm_fault_vec[1]);
+        wire c_flt_23 = (match_vec_d[2] && e_perm_fault_vec[2]) || (match_vec_d[3] && e_perm_fault_vec[3]);
+        assign cached_ok_w = bare_ok_d || (sv39_en_d && (c_ddr_01 || c_ddr_23) && !(c_flt_01 || c_flt_23));
+      end else begin : gen_cached_ok_ne
+        wire c_ddr = |(match_vec_d & entry_is_ddr_q);
+        wire c_flt = |match_fault_vec;
+        assign cached_ok_w = bare_ok_d || (sv39_en_d && c_ddr && !c_flt);
+      end
+
+      // Pre-reduced refill trigger conditions combined with match_vec in one LUT6
+      (* keep = "true" *) wire refill_pre_k       = lookup_valid_i && !is_bare_d && canonical_ok &&
+                                                    !refill_fault_hold_q && !refill_busy_q;
+      (* keep = "true" *) wire refill_start_pre_k = !flush_i && refill_pre_k;
+      (* keep = "true" *) wire refill_busy_keep_k = !flush_i && refill_busy_q &&
+                                                    !(refill_resp_valid_i && refill_id_ok);
+
+      wire refill_id_en;
+      wire refill_busy_d;
+      if (NUM_ENTRIES == 4) begin : gen_refill_4e
+        (* dont_touch = "true" *) sukuna_l1_tlb_or_nor4_lut u_refill_id_en (
+          .or_i(flush_i),
+          .en_i(refill_pre_k),
+          .m0  (match_vec_d[0]),
+          .m1  (match_vec_d[1]),
+          .m2  (match_vec_d[2]),
+          .m3  (match_vec_d[3]),
+          .o   (refill_id_en)
+        );
+        (* dont_touch = "true" *) sukuna_l1_tlb_or_nor4_lut u_refill_busy_d (
+          .or_i(refill_busy_keep_k),
+          .en_i(refill_start_pre_k),
+          .m0  (match_vec_d[0]),
+          .m1  (match_vec_d[1]),
+          .m2  (match_vec_d[2]),
+          .m3  (match_vec_d[3]),
+          .o   (refill_busy_d)
+        );
+      end else begin : gen_refill_ne
+        assign refill_id_en  = flush_i || (refill_pre_k && !tlb_hit_d);
+        assign refill_busy_d = refill_busy_keep_k || (refill_start_pre_k && !tlb_hit_d);
+      end
+
+      assign dtlb_refill_id_en  = refill_id_en;
+      assign dtlb_refill_busy_d = refill_busy_d;
+
+      integer ei_d;
+      always @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          entry_valid_q           <= {NUM_ENTRIES{1'b0}};
+          entry_asid_match_q      <= {NUM_ENTRIES{1'b0}};
+          entry_is_ddr_q          <= {NUM_ENTRIES{1'b0}};
+          repl_ptr_q              <= {PTR_BITS{1'b0}};
+          pending_vaddr_w_q       <= {(VADDR_WIDTH-2){1'b0}};
+          refill_busy_q           <= 1'b0;
+          refill_id_q             <= 2'd0;
+          refill_vaddr_w_q        <= {(VADDR_WIDTH-2){1'b0}};
+          refill_fault_hold_q     <= 1'b0;
+          refill_acc_fault_hold_q <= 1'b0;
+          refill_fault_mode_q     <= 4'd0;
+          refill_fault_asid_q     <= 16'd0;
+        end else begin
+          // Update pre-registered per-entry valid-and-ASID/Global match
+          for (ei_d = 0; ei_d < NUM_ENTRIES; ei_d = ei_d + 1) begin
+            if (cam_entry_wen[ei_d]) begin
+              entry_asid_match_q[ei_d] <= refill_perm_i[4] || refill_resp_asid_cur;
+              entry_is_ddr_q[ei_d]     <= refill_is_ddr;
+            end else begin
+              entry_asid_match_q[ei_d] <= entry_valid_q[ei_d] && (entry_perm_q[ei_d][4] || (entry_asid_q[ei_d] == satp_asid_i));
+            end
+          end
+
+          refill_busy_q <= refill_busy_d;
+          if (refill_id_en) begin
+            refill_id_q <= refill_id_q + 2'd1;
+          end
+
+          if (flush_i) begin
+            entry_valid_q           <= {NUM_ENTRIES{1'b0}};
+            entry_asid_match_q      <= {NUM_ENTRIES{1'b0}};
+            refill_fault_hold_q     <= 1'b0;
+            refill_acc_fault_hold_q <= 1'b0;
+          end else begin
+            if (lookup_valid_i && refill_fault_hold_q) begin
+              refill_fault_hold_q     <= 1'b0;
+              refill_acc_fault_hold_q <= 1'b0;
+            end
+
+            if (!refill_busy_q && !refill_fault_hold_q) begin
+              pending_vaddr_w_q <= vaddr_w_i;
+              refill_vaddr_w_q  <= vaddr_w_i;
+            end
+
+            if (refill_resp_valid_i && refill_busy_q && refill_id_ok) begin
+              if (refill_fault_i) begin
+                if (refill_resp_satp_ok) begin
+                  refill_fault_hold_q     <= 1'b1;
+                  refill_acc_fault_hold_q <= refill_acc_fault_i;
+                  refill_fault_mode_q     <= refill_resp_satp_mode_i;
+                  refill_fault_asid_q     <= refill_resp_asid_i;
+                end
+              end else if (refill_resp_mode_ok) begin
+                entry_valid_q[repl_ptr_q] <= 1'b1;
+                repl_ptr_q                <= repl_ptr_q + 1'b1;
+              end
+            end
+          end
+        end
+      end
+
+      wire _unused_dtlb = &{1'b0, vpn_a_s[0], vpn_a_s[1], vpn_a_s[2], vpn_a_s[3],
+                            vpn_b_s[0], vpn_b_s[1], vpn_b_s[2], vpn_b_s[3], 1'b0};
     end
   endgenerate
 
   // --------------------------------------------------------------------------
   // Output Assignments
   // --------------------------------------------------------------------------
-  // Hit: bare mode, CAM hit, canonical fault, or transient PTW fault hold
-  wire hit_core = is_bare || tlb_hit || !canonical_ok || fault_hold_match;
-  assign hit_o = lookup_valid_nostall_i && hit_core;
-
-  // PADDR: Page offset [11:2] is always vaddr_w_i[11:2]
-  assign paddr_w_o = {final_paddr_hi, vaddr_w_i[11:2]};
-
-  // Pre-computed PMA is_uncached
-  wire [PADDR_WIDTH-1:0] bare_pa_full = {vaddr_w_i[PADDR_WIDTH-1:2], 2'b00};
-  wire bare_is_ddr  = (bare_pa_full >= DDR_BASE) && (bare_pa_full < DDR_END);
-  wire cam_is_ddr   = |(match_vec & entry_is_ddr_q);
-  assign is_uncached_o = !(is_bare ? bare_is_ddr : cam_is_ddr);
-
-  // Combined cacheable-hit indicator (independent of lookup_valid_i).
-  // Equivalent to (hit_o && !page_fault_o && !is_uncached_o) when lookup_valid_i is 1:
-  // bare mode always hits without fault; in Sv39 mode, c_ddr implies a CAM hit and
-  // c_ddr/c_flt are reduced separately to preserve behavior if multiple entries match.
-  wire bare_ok = is_bare && bare_is_ddr;
-  wire sv39_en = !is_bare && canonical_ok && !fault_hold_match;
-  generate
-    if (NUM_ENTRIES == 4) begin : gen_cached_ok_4e
-      wire c_ddr_01 = (entry_ddr_pre[0] && vpn_lo_eq_vec[0]) || (entry_ddr_pre[1] && vpn_lo_eq_vec[1]);
-      wire c_ddr_23 = (entry_ddr_pre[2] && vpn_lo_eq_vec[2]) || (entry_ddr_pre[3] && vpn_lo_eq_vec[3]);
-      wire c_flt_01 = (entry_flt_pre[0] && vpn_lo_eq_vec[0]) || (entry_flt_pre[1] && vpn_lo_eq_vec[1]);
-      wire c_flt_23 = (entry_flt_pre[2] && vpn_lo_eq_vec[2]) || (entry_flt_pre[3] && vpn_lo_eq_vec[3]);
-      assign cached_ok_o = bare_ok || (sv39_en && (c_ddr_01 || c_ddr_23) && !(c_flt_01 || c_flt_23));
-    end else begin : gen_cached_ok_ne
-      wire c_ddr = |(entry_ddr_pre & vpn_lo_eq_vec);
-      wire c_flt = |(entry_flt_pre & vpn_lo_eq_vec);
-      assign cached_ok_o = bare_ok || (sv39_en && c_ddr && !c_flt);
-    end
-  endgenerate
-
-  // Page Fault / PTW Access Fault (acc_fault_o is subset of page_fault_o when PTW bus error occurred)
-  assign page_fault_o = lookup_valid_nostall_i && !is_bare &&
-                        (!canonical_ok || fault_hold_match || (|match_fault_vec));
-  assign acc_fault_o  = lookup_valid_nostall_i && !is_bare && fault_hold_match && refill_acc_fault_hold_q;
-
-  // Refill request to L2-TLB on Sv39 miss (level-held while refill_busy_q=1 so concurrent multi-hart misses never drop!)
+  assign hit_o            = hit_w;
+  assign paddr_w_o        = {final_paddr_hi, vaddr_w_i[11:2]};
+  wire   cam_is_ddr       = |(match_vec & entry_is_ddr_q);
+  assign is_uncached_o    = !(is_bare ? bare_is_ddr : cam_is_ddr);
+  assign cached_ok_o      = cached_ok_w;
+  assign page_fault_o     = lookup_valid_nostall_i && !is_bare &&
+                            (!canonical_ok || fault_hold_match || (|match_fault_vec));
+  assign acc_fault_o      = lookup_valid_nostall_i && !is_bare && fault_hold_match && refill_acc_fault_hold_q;
   assign refill_req_o     = refill_busy_q;
   assign refill_req_id_o  = refill_id_q;
   assign refill_vaddr_w_o = refill_vaddr_w_q;
 
-  // --------------------------------------------------------------------------
-  // Sequential State & Entry Refill / Flush Management
-  // --------------------------------------------------------------------------
-  integer ei;
-  always @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      entry_valid_q       <= {NUM_ENTRIES{1'b0}};
-      entry_asid_match_q  <= {NUM_ENTRIES{1'b0}};
-      entry_is_ddr_q      <= {NUM_ENTRIES{1'b0}};
-      repl_ptr_q          <= {PTR_BITS{1'b0}};
-      pending_vaddr_w_q   <= {(VADDR_WIDTH-2){1'b0}};
-      refill_busy_q       <= 1'b0;
-      refill_id_q         <= 2'd0;
-      refill_vaddr_w_q        <= {(VADDR_WIDTH-2){1'b0}};
-      refill_fault_hold_q     <= 1'b0;
-      refill_acc_fault_hold_q <= 1'b0;
-      refill_fault_mode_q     <= 4'd0;
-      refill_fault_asid_q     <= 16'd0;
-    end else begin
-      // Update pre-registered per-entry ASID/Global match (1 cycle after satp_asid_i changes)
-      for (ei = 0; ei < NUM_ENTRIES; ei = ei + 1) begin
-        if (cam_entry_wen[ei]) begin
-          entry_asid_match_q[ei] <= refill_perm_i[4] || refill_resp_asid_cur;
-          entry_is_ddr_q[ei]     <= refill_is_ddr;
-        end else begin
-          entry_asid_match_q[ei] <= entry_perm_q[ei][4] || (entry_asid_q[ei] == satp_asid_i);
-        end
-      end
-
-      // SFENCE.VMA Flush
-      if (flush_i) begin
-        entry_valid_q       <= {NUM_ENTRIES{1'b0}};
-        entry_asid_match_q  <= {NUM_ENTRIES{1'b0}};
-        refill_busy_q           <= 1'b0;
-        refill_id_q             <= refill_id_q + 2'd1;
-        refill_fault_hold_q     <= 1'b0;
-        refill_acc_fault_hold_q <= 1'b0;
-      end else begin
-        // Clear transient fault hold on any active lookup (consumed or redirected to new VPN)
-        if (lookup_valid_i && refill_fault_hold_q) begin
-          refill_fault_hold_q     <= 1'b0;
-          refill_acc_fault_hold_q <= 1'b0;
-        end
-
-        // Capture vaddr whenever not busy and not holding a pending fault (decoupled CE!)
-        if (!refill_busy_q && !refill_fault_hold_q) begin
-          pending_vaddr_w_q <= vaddr_w_i;
-          refill_vaddr_w_q  <= vaddr_w_i;
-        end
-
-        // Track outstanding refill (level-held via refill_busy_q until response or flush)
-        if (lookup_valid_i && !is_bare && !tlb_hit && canonical_ok && !refill_fault_hold_q && !refill_busy_q) begin
-          refill_busy_q       <= 1'b1;
-          refill_id_q         <= refill_id_q + 2'd1;
-          refill_fault_hold_q <= 1'b0;
-        end
-
-        // Refill Response Arrival (must match current outstanding request ID & grant-captured satp MODE;
-        // a fault also the ASID)
-        if (refill_resp_valid_i && refill_busy_q && refill_id_ok) begin
-          refill_busy_q <= 1'b0;
-          if (refill_fault_i) begin
-            if (refill_resp_satp_ok) begin
-              // NEVER cache faulting walk in CAM; hold transiently until consumed!
-              refill_fault_hold_q     <= 1'b1;
-              refill_acc_fault_hold_q <= refill_acc_fault_i;
-              refill_fault_mode_q     <= refill_resp_satp_mode_i;
-              refill_fault_asid_q     <= refill_resp_asid_i;
-            end
-          end else if (refill_resp_mode_ok) begin
-            entry_valid_q[repl_ptr_q] <= 1'b1;
-            repl_ptr_q                <= repl_ptr_q + 1'b1;
-          end
-        end
-      end
-    end
-  end
-
-  wire _unused_tlb = &{1'b0, mstatus_sum_i, mstatus_mxr_i, is_store_i, 1'b0};
+  wire _unused_tlb = &{1'b0, mstatus_sum_i, mstatus_mxr_i, is_store_i, hit_core,
+                       dtlb_refill_id_en, dtlb_refill_busy_d, 1'b0};
 
 `ifndef SYNTHESIS
   // Software that follows the SFENCE.VMA rules never leaves two entries that
@@ -352,8 +610,57 @@ module sukuna_l1_tlb #(
   end
 
 `ifndef DISABLE_EQ_MON
+  reg [NUM_ENTRIES-1:0] eq_orig_asid_match_q;
+  integer eq_ei;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      eq_orig_asid_match_q <= {NUM_ENTRIES{1'b0}};
+    end else begin
+      for (eq_ei = 0; eq_ei < NUM_ENTRIES; eq_ei = eq_ei + 1) begin
+        if (cam_entry_wen[eq_ei]) begin
+          eq_orig_asid_match_q[eq_ei] <= refill_perm_i[4] || refill_resp_asid_cur;
+        end else begin
+          eq_orig_asid_match_q[eq_ei] <= entry_perm_q[eq_ei][4] || (entry_asid_q[eq_ei] == satp_asid_i);
+        end
+      end
+      if (flush_i) begin
+        eq_orig_asid_match_q <= {NUM_ENTRIES{1'b0}};
+      end
+    end
+  end
+
+  wire eq_orig_fault_hold = refill_fault_hold_q && (vaddr_w_i[38:12] == pending_vaddr_w_q[38:12]) && fh_satp_eq;
+  wire [NUM_ENTRIES-1:0] eq_orig_match_vec;
+  genvar eq_g;
+  generate
+    for (eq_g = 0; eq_g < NUM_ENTRIES; eq_g = eq_g + 1) begin : gen_eq_cam
+      assign eq_orig_match_vec[eq_g] = entry_valid_q[eq_g] && eq_orig_asid_match_q[eq_g] &&
+                                       (entry_vpn_q[eq_g] == vaddr_full[38:12]);
+    end
+  endgenerate
+
+  reg [PADDR_WIDTH-13:0] eq_orig_ppn_or;
+  integer eq_k;
+  always @(*) begin
+    eq_orig_ppn_or = {(PADDR_WIDTH-12){1'b0}};
+    for (eq_k = 0; eq_k < NUM_ENTRIES; eq_k = eq_k + 1) begin
+      if (eq_orig_match_vec[eq_k]) begin
+        eq_orig_ppn_or = eq_orig_ppn_or | entry_paddr_hi[eq_k];
+      end
+    end
+  end
+  wire [PADDR_WIDTH-13:0] eq_orig_paddr_hi = is_bare ? vaddr_w_i[PADDR_WIDTH-1:12] : eq_orig_ppn_or;
+  wire eq_orig_tlb_hit      = |eq_orig_match_vec;
+  wire eq_orig_refill_start = lookup_valid_i && !is_bare && !eq_orig_tlb_hit && canonical_ok &&
+                              !refill_fault_hold_q && !refill_busy_q;
+  wire eq_orig_refill_id_en = flush_i || eq_orig_refill_start;
+  wire eq_orig_refill_busy_d = flush_i ? 1'b0 :
+                               (refill_resp_valid_i && refill_busy_q && refill_id_ok) ? 1'b0 :
+                               eq_orig_refill_start ? 1'b1 : refill_busy_q;
+  wire eq_orig_hit_o        = lookup_valid_nostall_i && (is_bare || eq_orig_tlb_hit || !canonical_ok || eq_orig_fault_hold);
+
   wire eq_cached_ok_ref = is_bare ? bare_is_ddr
-                                  : (canonical_ok && !fault_hold_match && cam_is_ddr && !(|match_fault_vec));
+                                  : (canonical_ok && !eq_orig_fault_hold && cam_is_ddr && !(|match_fault_vec));
   wire eq_cached_ok_lkp = hit_o && !page_fault_o && !is_uncached_o;
   reg [63:0] eq_tlb_checks_q;
   reg [63:0] eq_tlb_lkp_checks_q;
@@ -365,6 +672,41 @@ module sukuna_l1_tlb #(
       eq_tlb_mismatches_q <= 64'd0;
     end else begin
       eq_tlb_checks_q <= eq_tlb_checks_q + 64'd1;
+      if (IS_ITLB == 0) begin
+        if (entry_asid_match_q !== (entry_valid_q & eq_orig_asid_match_q)) begin
+          eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+          $fatal(1, "l1_tlb entry_asid_match_q equivalence monitor failed");
+        end
+        if (dtlb_refill_id_en !== eq_orig_refill_id_en) begin
+          eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+          $fatal(1, "l1_tlb refill_id_en equivalence monitor failed");
+        end
+        if (dtlb_refill_busy_d !== eq_orig_refill_busy_d) begin
+          eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+          $fatal(1, "l1_tlb refill_busy_d equivalence monitor failed");
+        end
+      end else begin
+        if (entry_asid_match_q !== eq_orig_asid_match_q) begin
+          eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+          $fatal(1, "l1_tlb itlb entry_asid_match_q equivalence monitor failed");
+        end
+      end
+      if (fault_hold_match !== eq_orig_fault_hold) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb fault_hold_match equivalence monitor failed");
+      end
+      if (match_vec !== eq_orig_match_vec) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb match_vec equivalence monitor failed");
+      end
+      if (final_paddr_hi !== eq_orig_paddr_hi) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb final_paddr_hi equivalence monitor failed");
+      end
+      if (hit_o !== eq_orig_hit_o) begin
+        eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
+        $fatal(1, "l1_tlb hit_o equivalence monitor failed");
+      end
       if (cached_ok_o !== eq_cached_ok_ref) begin
         eq_tlb_mismatches_q <= eq_tlb_mismatches_q + 64'd1;
         $display("ERROR [l1_tlb IS_ITLB=%0d] cached_ok_o mismatch: got=%b ref=%b",
@@ -403,4 +745,72 @@ module sukuna_l1_tlb #(
 `endif
 `endif
 
+endmodule
+
+// 4-input AND cell for per-slice upper VPN compare halves
+module sukuna_l1_tlb_and4_lut (
+  input  wire i0,
+  input  wire i1,
+  input  wire i2,
+  input  wire i3,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = i0 && i1 && i2 && i3;
+endmodule
+
+// 6-input AND cell for per-slice lower VPN compare and valid/ASID match
+module sukuna_l1_tlb_and6_lut (
+  input  wire i0,
+  input  wire i1,
+  input  wire i2,
+  input  wire i3,
+  input  wire i4,
+  input  wire i5,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = i0 && i1 && i2 && i3 && i4 && i5;
+endmodule
+
+// 6-input PPN pair selection cell from two split VPN match halves
+module sukuna_l1_tlb_ppn_pair_lut (
+  input  wire a0_i,
+  input  wire b0_i,
+  input  wire d0_i,
+  input  wire a1_i,
+  input  wire b1_i,
+  input  wire d1_i,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = (a0_i && b0_i && d0_i) || (a1_i && b1_i && d1_i);
+endmodule
+
+// 6-input hit output reduction cell
+module sukuna_l1_tlb_hit_lut (
+  input  wire en_i,
+  input  wire other_i,
+  input  wire m0,
+  input  wire m1,
+  input  wire m2,
+  input  wire m3,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = en_i && (other_i || m0 || m1 || m2 || m3);
+endmodule
+
+// 6-input refill enable/next-state reduction cell
+module sukuna_l1_tlb_or_nor4_lut (
+  input  wire or_i,
+  input  wire en_i,
+  input  wire m0,
+  input  wire m1,
+  input  wire m2,
+  input  wire m3,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = or_i || (en_i && !m0 && !m1 && !m2 && !m3);
 endmodule
