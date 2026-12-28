@@ -370,7 +370,7 @@ $(WORK)/ex_lu_wait_directed.bin: sw/ex_lu_wait_directed.S sw/link.ld
 	$(OBJC) -O binary $(WORK)/ex_lu_wait_directed.elf $(WORK)/ex_lu_wait_directed.bin
 
 DIRECTED_EXTRA := exc_order issue_directed itlb_stall_directed wb_jalr_directed ma4_directed \
-                  fp_overtake_directed
+                  fp_overtake_directed instret_directed
 
 $(WORK)/fp_overtake_2hart.bin: sw/fp_overtake_directed.S sw/link.ld
 	@mkdir -p $(WORK)

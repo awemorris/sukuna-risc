@@ -124,6 +124,7 @@ module sukuna_stage_ex #(
   input  wire                   l0_fp_uses_rm_i,
   input  wire                   ex_fp_int_i,        // main-pipe FP operation that writes a GPR
   input  wire                   ex_fflags_csr_i,    // main-pipe CSR instruction on fflags or fcsr
+  input  wire                   ex_instret_csr_i,   // main-pipe CSR instruction on minstret or instret
   input  wire [3:0]             id_fp_wait_i,
   input  wire                   id_fp_load_i,
   input  wire                   ex_fp_load_i,
@@ -511,6 +512,7 @@ module sukuna_stage_ex #(
   assign csr_rwen_o      = csr_intends_write;
 
   reg            csr_done_q;
+  reg [1:0]      instret_wait_q;
   reg [XLEN-1:0] csr_rdata_q;
   reg            csr_illegal_q;
   reg            mip_seip_sw_q;
@@ -1061,6 +1063,12 @@ module sukuna_stage_ex #(
   wire fp_csr_wait = (ex_fflags_csr_i && ((|fpr_pend_q) || r_fflags_wen_q)) ||
                      (q0_valid_q && !q0_cnt_q) || (q1_valid_q && !q1_cnt_q);
 
+  // Every older instruction has left EX and MA.  The last one may commit in this
+  // very cycle, and the counter holds it two cycles later: a read of minstret or
+  // instret waits for those two cycles
+  wire csr_drained = is_csr_op && !csr_done_q && !int_busy && !ma_busy && !sys_ma_stall && !lu_wait_any_q &&
+                     !fp_csr_wait;
+
   // Single-cycle INT/Branch/Jump overlap with in-flight MA (1-entry WB Hold Buffer)
   reg            wb_l0_pending_q;
   reg [2:0]      wb_l0_wait_seq_q;
@@ -1228,6 +1236,7 @@ module sukuna_stage_ex #(
       ma_cap_data_q[5]     <= {XLEN{1'b0}};
       ma_cap_data_q[6]     <= {XLEN{1'b0}};
       csr_done_q           <= 1'b0;
+      instret_wait_q       <= 2'b00;
       csr_rdata_q          <= {XLEN{1'b0}};
       csr_illegal_q        <= 1'b0;
       mip_seip_sw_q        <= 1'b0;
@@ -1320,10 +1329,10 @@ module sukuna_stage_ex #(
         csr_illegal_q <= csr_illegal_i;
         mip_seip_sw_q <= mip_seip_sw_i;
       end
+      instret_wait_q <= (csr_drained && ex_instret_csr_i && !flush_i) ? {instret_wait_q[0], 1'b1} : 2'b00;
       if (flush_i) begin
         csr_done_q <= 1'b0;
-      end else if (is_csr_op && !csr_done_q && !int_busy && !ma_busy && !sys_ma_stall && !lu_wait_any_q &&
-                   !fp_csr_wait) begin
+      end else if (csr_drained && (!ex_instret_csr_i || instret_wait_q[1])) begin
         csr_done_q <= 1'b1;
       end else if (!ex_freeze) begin
         csr_done_q <= 1'b0;

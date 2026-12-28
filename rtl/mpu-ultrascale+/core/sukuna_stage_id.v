@@ -209,7 +209,8 @@ module sukuna_stage_id #(
   output reg              ex_addsub_hi_stat_o,
   output reg              ex_addw_hi_stat_o,
   output reg              ex_fp_int_o,        // main-pipe FP operation that writes a GPR
-  output reg              ex_fflags_csr_o     // main-pipe CSR instruction on fflags or fcsr
+  output reg              ex_fflags_csr_o,    // main-pipe CSR instruction on fflags or fcsr
+  output reg              ex_instret_csr_o    // main-pipe CSR instruction on minstret or instret
 );
 
   // GPR Read Addresses (straight from IF2 FFs)
@@ -600,6 +601,7 @@ module sukuna_stage_id #(
   (* keep = "true" *) wire next_ex_fp_int          = next_ex_valid && next_m_fp_int;
   wire [11:0] next_m_csr       = if2_slot1_is_older_i ? d1_csr_addr : d0_csr_addr;
   (* keep = "true" *) wire next_ex_fflags_csr      = next_ex_is_csr && ((next_m_csr == 12'h001) || (next_m_csr == 12'h003));
+  wire next_ex_instret_csr     = next_ex_is_csr && ((next_m_csr == 12'hB02) || (next_m_csr == 12'hC02));
   (* keep = "true" *) wire next_ex_br_or_jal_imm1  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jal_imm1 : d0_br_or_jal_imm1);
   (* keep = "true" *) wire next_ex_is_jalr         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jalr : d0_is_jalr);
   (* keep = "true" *) wire next_ex_is_jump         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jump : d0_is_jump);
@@ -731,6 +733,7 @@ module sukuna_stage_id #(
       ex_addw_hi_stat_o    <= 1'b0;
       ex_fp_int_o          <= 1'b0;
       ex_fflags_csr_o      <= 1'b0;
+      ex_instret_csr_o     <= 1'b0;
     end else begin
       ex_l0_lu_gpr_q      <= !flush_i && (stall_i ? ex_l0_lu_gpr_q      : next_l0_lu_gpr);
       ex_l1_lu_gpr_q      <= !flush_i && (stall_i ? ex_l1_lu_gpr_q      : next_l1_lu_gpr);
@@ -744,6 +747,7 @@ module sukuna_stage_id #(
       ex_waits_ma_o       <= !flush_i && (stall_i ? ex_waits_ma_o       : next_ex_waits_ma);
       ex_fp_int_o         <= !flush_i && (stall_i ? ex_fp_int_o         : next_ex_fp_int);
       ex_fflags_csr_o     <= !flush_i && (stall_i ? ex_fflags_csr_o     : next_ex_fflags_csr);
+      ex_instret_csr_o    <= !flush_i && (stall_i ? ex_instret_csr_o    : next_ex_instret_csr);
       ex_br_or_jal_imm1_o <= !flush_i && (stall_i ? ex_br_or_jal_imm1_o : next_ex_br_or_jal_imm1);
       ex_is_jalr_o        <= !flush_i && (stall_i ? ex_is_jalr_o        : next_ex_is_jalr);
       ex_is_jump_o        <= !flush_i && (stall_i ? ex_is_jump_o        : next_ex_is_jump);

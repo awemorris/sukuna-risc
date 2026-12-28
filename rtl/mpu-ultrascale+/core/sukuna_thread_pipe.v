@@ -145,7 +145,7 @@ module sukuna_thread_pipe #(
   wire [XLEN-1:0] fp_r_data;
   wire [1:0]      fp_retire;
   wire [3:0]      id_fp_wait;
-  wire            id_fp_load, ex_fp_load, ex_fp_int, ex_fflags_csr;
+  wire            id_fp_load, ex_fp_load, ex_fp_int, ex_fflags_csr, ex_instret_csr;
   wire id_can_pair_inv;
 
   // Trap and redirection wires
@@ -644,7 +644,8 @@ module sukuna_thread_pipe #(
     .ex_addsub_hi_stat_o  (ex_addsub_hi_stat),
     .ex_addw_hi_stat_o    (ex_addw_hi_stat),
     .ex_fp_int_o          (ex_fp_int),
-    .ex_fflags_csr_o      (ex_fflags_csr)
+    .ex_fflags_csr_o      (ex_fflags_csr),
+    .ex_instret_csr_o     (ex_instret_csr)
   );
 
   // --------------------------------------------------------------------------
@@ -714,6 +715,7 @@ module sukuna_thread_pipe #(
     .id_wait_entry_i       (id_wait_entry),
     .ex_fp_int_i           (ex_fp_int),
     .ex_fflags_csr_i       (ex_fflags_csr),
+    .ex_instret_csr_i      (ex_instret_csr),
     .id_fp_wait_i          (id_fp_wait),
     .id_fp_load_i          (id_fp_load),
     .ex_fp_load_i          (ex_fp_load),
