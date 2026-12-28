@@ -318,12 +318,14 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] int_wb_data;
   wire [XLEN-1:0] int_wb_data_a;
   wire [XLEN-1:0] int_wb_data_b;
+  wire            int_wb_data_sh_b31;
+  wire [5:0]      int_wb_data_sh_lo;
   wire [XLEN-1:0] ma_wb_data;
 
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_q;
   reg [XLEN-1:0] ma_cap_data_q [0:6];
   // Copies of ma_cap_vld_q per 16-bit slice: s{0..3} feed copy A and FPR,
-  // b_s{0..3} feed copy B
+  // b_s{0..3} feed copy B, and sh feeds the shifter control copy
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s0_q;
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s1_q;
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s2_q;
@@ -332,6 +334,7 @@ module sukuna_stage_ex #(
   (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s1_q;
   (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s2_q;
   (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s3_q;
+  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_sh_q;
   wire [XLEN-1:0] eff_ma_wb [0:6];
   wire [XLEN-1:0] eff_ma_wb_b [0:3];
   genvar ck;
@@ -383,6 +386,25 @@ module sukuna_stage_ex #(
                                                       (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb_b[3] :
                                                       l1_src2_i;
 
+  // Dedicated forwarding copies for shifter control (src1 bit 31 and src2 bits 5:0)
+  wire       eff_ma_wb_sh_l0_s1_b31 = ma_cap_vld_sh_q[0] ? ma_cap_data_q[0][31]  : ma_wb_data[31];
+  wire       eff_ma_wb_sh_l1_s1_b31 = ma_cap_vld_sh_q[2] ? ma_cap_data_q[2][31]  : ma_wb_data[31];
+  wire [5:0] eff_ma_wb_sh_l0_s2     = ma_cap_vld_sh_q[1] ? ma_cap_data_q[1][5:0] : ma_wb_data[5:0];
+  wire [5:0] eff_ma_wb_sh_l1_s2     = ma_cap_vld_sh_q[3] ? ma_cap_data_q[3][5:0] : ma_wb_data[5:0];
+
+  (* keep = "true" *) wire       fwd_sh_l0_src1_b31 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data_sh_b31     :
+                                                      (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb_sh_l0_s1_b31 :
+                                                      l0_src1_i[31];
+  (* keep = "true" *) wire       fwd_sh_l1_src1_b31 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data_sh_b31     :
+                                                      (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb_sh_l1_s1_b31 :
+                                                      l1_src1_i[31];
+  (* keep = "true" *) wire [5:0] fwd_sh_l0_src2     = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data_sh_lo  :
+                                                      (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb_sh_l0_s2 :
+                                                      l0_src2_i[5:0];
+  (* keep = "true" *) wire [5:0] fwd_sh_l1_src2     = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data_sh_lo  :
+                                                      (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb_sh_l1_s2 :
+                                                      l1_src2_i[5:0];
+
   // EX-entry main-pipe selection driven by FF slot1_is_older_i
   wire            m_valid       = slot1_is_older_i ? l1_valid_i       : l0_valid_i;
   wire            other_valid   = slot1_is_older_i ? l0_valid_i       : l1_valid_i;
@@ -407,6 +429,24 @@ module sukuna_stage_ex #(
   (* keep = "true" *)
   wire [XLEN-1:0] m_src2_b      = {s1_older_s2_hi_i ? fwd_l1_src2_b[XLEN-1:32] : fwd_l0_src2_b[XLEN-1:32],
                                    s1_older_s2_lo_i ? fwd_l1_src2_b[31:0]      : fwd_l0_src2_b[31:0]};
+  // Shifter control selection: src1 bit 31, src2[2:0], and four copies of src2[5:3]
+  (* keep = "true" *) wire       m_src1_sh_b31 = s1_older_s1_lo_i ? fwd_sh_l1_src1_b31  : fwd_sh_l0_src1_b31;
+  (* keep = "true" *) wire [2:0] m_src2_sh_lo  = s1_older_s2_lo_i ? fwd_sh_l1_src2[2:0] : fwd_sh_l0_src2[2:0];
+  wire [2:0] m_src2_sh_hi [0:3];
+  genvar shg, shb;
+  generate
+    for (shg = 0; shg < 4; shg = shg + 1) begin : gen_m_src2_sh_hi
+      for (shb = 0; shb < 3; shb = shb + 1) begin : gen_bit
+        sukuna_ex_mux2_lut u_mux (
+          .s_i(s1_older_s2_lo_i),
+          .a_i(fwd_sh_l0_src2[3 + shb]),
+          .b_i(fwd_sh_l1_src2[3 + shb]),
+          .y_o(m_src2_sh_hi[shg][shb])
+        );
+      end
+    end
+  endgenerate
+  wire [11:0] m_src2_sh_hi_bus = {m_src2_sh_hi[3], m_src2_sh_hi[2], m_src2_sh_hi[1], m_src2_sh_hi[0]};
   wire [XLEN-1:0] m_imm         = slot1_is_older_i ? l1_imm_i         : l0_imm_i;
   wire [4:0]      m_alu_op      = slot1_is_older_i ? l1_alu_op_i      : l0_alu_op_i;
   wire [7:0]      m_mem_op      = slot1_is_older_i ? l1_mem_op_i      : l0_mem_op_i;
@@ -700,6 +740,9 @@ module sukuna_stage_ex #(
     .src2_i          (int_src2),
     .src1_b_i        (int_src1_b),
     .src2_b_i        (int_src2_b),
+    .src1_sh_b31_i   (m_src1_sh_b31),
+    .src2_sh_lo_i    (m_src2_sh_lo),
+    .src2_sh_hi_i    (m_src2_sh_hi_bus),
     .rd_i            (m_rd),
     .ext_wb_valid_i  (ext_wb_valid),
     .ext_wb_stat_i   (ex_ext_wb_stat_i),
@@ -1118,6 +1161,7 @@ module sukuna_stage_ex #(
   reg            wb_hold_cap_q;
   (* dont_touch = "true" *) reg [3:0] wb_hold_cap_a_q;
   (* dont_touch = "true" *) reg [3:0] wb_hold_cap_b_q;
+  (* dont_touch = "true" *) reg       wb_hold_cap_sh_q;
   reg [XLEN-1:0] wb_hold_pc_q;
   reg [4:0]      wb_hold_seq_q;
   reg [4:0]      wb_hold_rd_q;
@@ -1272,6 +1316,7 @@ module sukuna_stage_ex #(
       wb_hold_cap_q        <= 1'b0;
       wb_hold_cap_a_q      <= 4'd0;
       wb_hold_cap_b_q      <= 4'd0;
+      wb_hold_cap_sh_q     <= 1'b0;
       wb_hold_pc_q         <= {XLEN{1'b0}};
       wb_hold_seq_q        <= 5'd0;
       wb_hold_rd_q         <= 5'd0;
@@ -1287,6 +1332,7 @@ module sukuna_stage_ex #(
       ma_cap_vld_b_s1_q    <= 4'd0;
       ma_cap_vld_b_s2_q    <= 4'd0;
       ma_cap_vld_b_s3_q    <= 4'd0;
+      ma_cap_vld_sh_q      <= 4'd0;
       ma_cap_data_q[0]     <= {XLEN{1'b0}};
       ma_cap_data_q[1]     <= {XLEN{1'b0}};
       ma_cap_data_q[2]     <= {XLEN{1'b0}};
@@ -1327,14 +1373,16 @@ module sukuna_stage_ex #(
     end else begin
       // 1-Entry WB Hold Buffer (cleared ONLY on trap_flush_i or commit; never on branch flush_pipe_q!)
       if (trap_flush_i) begin
-        wb_l0_pending_q <= 1'b0;
-        wb_hold_cap_q   <= 1'b0;
-        wb_hold_cap_a_q <= 4'd0;
-        wb_hold_cap_b_q <= 4'd0;
+        wb_l0_pending_q  <= 1'b0;
+        wb_hold_cap_q    <= 1'b0;
+        wb_hold_cap_a_q  <= 4'd0;
+        wb_hold_cap_b_q  <= 4'd0;
+        wb_hold_cap_sh_q <= 1'b0;
       end else if (wb_hold) begin
-        wb_l0_pending_q <= 1'b1;
-        wb_hold_cap_a_q <= 4'hF;
-        wb_hold_cap_b_q <= 4'hF;
+        wb_l0_pending_q  <= 1'b1;
+        wb_hold_cap_a_q  <= 4'hF;
+        wb_hold_cap_b_q  <= 4'hF;
+        wb_hold_cap_sh_q <= 1'b1;
         if (!wb_hold_cap_q) begin
           wb_hold_cap_q  <= 1'b1;
           wb_hold_pc_q   <= int_pc_q;
@@ -1343,10 +1391,11 @@ module sukuna_stage_ex #(
           wb_hold_data_q <= int_out_result;
         end
       end else begin
-        wb_hold_cap_q   <= 1'b0;
-        wb_hold_cap_a_q <= 4'd0;
-        wb_hold_cap_b_q <= 4'd0;
-        wb_l0_pending_q <= l0_overlap_fire;
+        wb_hold_cap_q    <= 1'b0;
+        wb_hold_cap_a_q  <= 4'd0;
+        wb_hold_cap_b_q  <= 4'd0;
+        wb_hold_cap_sh_q <= 1'b0;
+        wb_l0_pending_q  <= l0_overlap_fire;
         if (l0_overlap_fire) begin
           wb_l0_wait_seq_q <= ma_issue_seq;
         end
@@ -1367,6 +1416,7 @@ module sukuna_stage_ex #(
         ma_cap_vld_b_s1_q <= 4'd0;
         ma_cap_vld_b_s2_q <= 4'd0;
         ma_cap_vld_b_s3_q <= 4'd0;
+        ma_cap_vld_sh_q   <= 4'd0;
       end else begin
         ma_cap_vld_q      <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
         ma_cap_vld_s0_q   <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
@@ -1377,6 +1427,7 @@ module sukuna_stage_ex #(
         ma_cap_vld_b_s1_q <= ~lu_m_al[3:0];
         ma_cap_vld_b_s2_q <= ~lu_m_al[3:0];
         ma_cap_vld_b_s3_q <= ~lu_m_al[3:0];
+        ma_cap_vld_sh_q   <= ~lu_m_al[3:0];
       end
       if (!ma_cap_vld_q[0] && (fwd_sel_l0_rs1_i  == FWD_MA_WB)) ma_cap_data_q[0] <= ma_wb_data;
       if (!ma_cap_vld_q[1] && (fwd_sel_l0_rs2_i  == FWD_MA_WB)) ma_cap_data_q[1] <= ma_wb_data;
@@ -1478,6 +1529,8 @@ module sukuna_stage_ex #(
                           wb_hold_cap_b_q[2] ? wb_hold_data_q[47:32] : int_out_result[47:32],
                           wb_hold_cap_b_q[1] ? wb_hold_data_q[31:16] : int_out_result[31:16],
                           wb_hold_cap_b_q[0] ? wb_hold_data_q[15:0]  : int_out_result[15:0]};
+  assign int_wb_data_sh_b31 = wb_hold_cap_sh_q ? wb_hold_data_q[31]  : int_out_result[31];
+  assign int_wb_data_sh_lo  = wb_hold_cap_sh_q ? wb_hold_data_q[5:0] : int_out_result[5:0];
 
   // Decouple wb_hold from ex_wb_l0_valid_o so wb_hold never enters WB irq_ready -> trap_flush -> flush_ex!
   // (When !ma_busy_i, wb_hold is guaranteed 0; u_wb gates l0_can_commit with !l0_hold_i.)
@@ -1661,10 +1714,12 @@ module sukuna_stage_ex #(
       if ((ma_cap_vld_s0_q !== ma_cap_vld_q) || (ma_cap_vld_s1_q !== ma_cap_vld_q) ||
           (ma_cap_vld_s2_q !== ma_cap_vld_q) || (ma_cap_vld_s3_q !== ma_cap_vld_q) ||
           (ma_cap_vld_b_s0_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s1_q !== ma_cap_vld_q[3:0]) ||
-          (ma_cap_vld_b_s2_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s3_q !== ma_cap_vld_q[3:0])) begin
+          (ma_cap_vld_b_s2_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s3_q !== ma_cap_vld_q[3:0]) ||
+          (ma_cap_vld_sh_q   !== ma_cap_vld_q[3:0])) begin
         $fatal(1, "stage_ex: ma_cap_vld copy mismatch");
       end
-      if ((wb_hold_cap_a_q !== {4{wb_hold_cap_q}}) || (wb_hold_cap_b_q !== {4{wb_hold_cap_q}})) begin
+      if ((wb_hold_cap_a_q !== {4{wb_hold_cap_q}}) || (wb_hold_cap_b_q !== {4{wb_hold_cap_q}}) ||
+          (wb_hold_cap_sh_q !== wb_hold_cap_q)) begin
         $fatal(1, "stage_ex: wb_hold_cap copy mismatch");
       end
       if ((m_src1_b !== m_src1) || (m_src2_b !== m_src2) ||
@@ -1673,6 +1728,13 @@ module sukuna_stage_ex #(
           (fwd_l0_src1_b !== fwd_l0_src1) || (fwd_l0_src2_b !== fwd_l0_src2) ||
           (fwd_l1_src1_b !== fwd_l1_src1) || (fwd_l1_src2_b !== fwd_l1_src2)) begin
         $fatal(1, "stage_ex: operand copy mismatch");
+      end
+      if ((fwd_sh_l0_src1_b31 !== fwd_l0_src1[31]) || (fwd_sh_l1_src1_b31 !== fwd_l1_src1[31]) ||
+          (fwd_sh_l0_src2 !== fwd_l0_src2[5:0]) || (fwd_sh_l1_src2 !== fwd_l1_src2[5:0]) ||
+          (m_src1_sh_b31 !== m_src1[31]) || (m_src2_sh_lo !== m_src2[2:0]) ||
+          (m_src2_sh_hi[0] !== m_src2[5:3]) || (m_src2_sh_hi[1] !== m_src2[5:3]) ||
+          (m_src2_sh_hi[2] !== m_src2[5:3]) || (m_src2_sh_hi[3] !== m_src2[5:3])) begin
+        $fatal(1, "stage_ex: shifter control operand copy mismatch");
       end
       if ((non_ma_wait_f !== trapchk_non_ma_wait) || (sys_ma_stall_f !== trapchk_sys_ma_wait)) begin
         $display("ERROR [stage_ex]: stall terms %b%b exp=%b%b flush=%b pc=%016h",
@@ -2109,4 +2171,14 @@ module sukuna_stage_ex #(
                    m_rs2, l1_rs1_i, l1_rs2_i, l0_uses_gpr_rs2_i, l0_writes_gpr_i,
                    1'b0};
 
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_ex_mux2_lut (
+  input  wire s_i,
+  input  wire a_i,
+  input  wire b_i,
+  output wire y_o
+);
+  assign y_o = s_i ? b_i : a_i;
 endmodule

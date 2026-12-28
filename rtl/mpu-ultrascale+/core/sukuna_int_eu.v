@@ -31,6 +31,9 @@ module sukuna_int_eu #(
   input  wire [XLEN-1:0] src2_i,
   input  wire [XLEN-1:0] src1_b_i,    // shift / multiply / divide operands (same values)
   input  wire [XLEN-1:0] src2_b_i,
+  input  wire            src1_sh_b31_i, // shifter sign-extension bit (src1_b_i[31])
+  input  wire [2:0]      src2_sh_lo_i,  // shifter fine amount (src2_b_i[2:0])
+  input  wire [11:0]     src2_sh_hi_i,  // four copies of coarse amount (src2_b_i[5:3])
   input  wire [4:0]      rd_i,
 
   // Unified Lane-0 external writeback injection (CSR / JAL / Shared FPU -> single result_o FF)
@@ -93,46 +96,92 @@ module sukuna_int_eu #(
   assign cmp_ltu_o = sltu_val;
 
   // --------------------------------------------------------------------------
-  // 2. True 2-Stage Split Barrel Shifter (SLL, SRL, SRA -> 400 MHz closure)
+  // 2. Two-Stage Split Barrel Shifter (SLL, SRL, SRA)
   //    Stage 1 (Cycle 1): Coarse byte shift amt[5:3] (0..56 by 8) -> sh_mid_q
-  //    Stage 2 (Cycle 2): Fine bit shift amt[2:0] (0..7) -> 2 LUT6 levels!
+  //    Stage 2 (Cycle 2): Fine bit shift amt[2:0] (0..7)
   // --------------------------------------------------------------------------
-  wire is_shift_op = (alu_op_i == `ALU_SLL) || (alu_op_i == `ALU_SRL) || (alu_op_i == `ALU_SRA);
-  wire shift_left  = (alu_op_i == `ALU_SLL);
-  wire shift_arith = (alu_op_i == `ALU_SRA);
+  wire is_shift_op  = (alu_op_i == `ALU_SLL) || (alu_op_i == `ALU_SRL) || (alu_op_i == `ALU_SRA);
+  wire shift_left   = (alu_op_i == `ALU_SLL);
+  wire shift_arith  = (alu_op_i == `ALU_SRA);
+  wire sh_fill_en_w = shift_arith &&  is_word_i;
+  wire sh_fill_en_d = shift_arith && !is_word_i;
 
-  wire [5:0]      effective_shamt = is_word_i ? {1'b0, src2_b_i[4:0]} : src2_b_i[5:0];
-  wire [XLEN-1:0] shift_operand   = is_word_i ?
-                                    ((alu_op_i == `ALU_SRA) ? {{32{src1_b_i[31]}}, src1_b_i[31:0]} :
-                                                              {32'd0, src1_b_i[31:0]}) : src1_b_i;
-
-  wire sh_fill_s1 = shift_arith ? shift_operand[XLEN-1] : 1'b0;
-  reg [XLEN-1:0] sh_coarse_s1;
-  always @(*) begin
-    if (shift_left) begin
-      case (effective_shamt[5:3])
-        3'd0: sh_coarse_s1 = shift_operand;
-        3'd1: sh_coarse_s1 = {shift_operand[55:0], 8'd0};
-        3'd2: sh_coarse_s1 = {shift_operand[47:0], 16'd0};
-        3'd3: sh_coarse_s1 = {shift_operand[39:0], 24'd0};
-        3'd4: sh_coarse_s1 = {shift_operand[31:0], 32'd0};
-        3'd5: sh_coarse_s1 = {shift_operand[23:0], 40'd0};
-        3'd6: sh_coarse_s1 = {shift_operand[15:0], 48'd0};
-        3'd7: sh_coarse_s1 = {shift_operand[7:0],  56'd0};
-      endcase
-    end else begin
-      case (effective_shamt[5:3])
-        3'd0: sh_coarse_s1 = shift_operand;
-        3'd1: sh_coarse_s1 = {{8{sh_fill_s1}},  shift_operand[63:8]};
-        3'd2: sh_coarse_s1 = {{16{sh_fill_s1}}, shift_operand[63:16]};
-        3'd3: sh_coarse_s1 = {{24{sh_fill_s1}}, shift_operand[63:24]};
-        3'd4: sh_coarse_s1 = {{32{sh_fill_s1}}, shift_operand[63:32]};
-        3'd5: sh_coarse_s1 = {{40{sh_fill_s1}}, shift_operand[63:40]};
-        3'd6: sh_coarse_s1 = {{48{sh_fill_s1}}, shift_operand[63:48]};
-        3'd7: sh_coarse_s1 = {{56{sh_fill_s1}}, shift_operand[63:56]};
-      endcase
+  // Independent fill bit and amt[5] per 16-bit slice of the coarse shifter
+  wire [3:0] sh_fill_s1_g;
+  wire [3:0] sh_amt5_g;
+  genvar sg;
+  generate
+    for (sg = 0; sg < 4; sg = sg + 1) begin : gen_sh_ctrl
+      sukuna_int_sh_fill_lut u_sh_fill (
+        .en_w_i(sh_fill_en_w),
+        .en_d_i(sh_fill_en_d),
+        .b31_i (src1_sh_b31_i),
+        .b63_i (src1_b_i[XLEN-1]),
+        .y_o   (sh_fill_s1_g[sg])
+      );
+      sukuna_int_sh_amt5_lut u_sh_amt5 (
+        .is_word_i(is_word_i),
+        .amt5_i   (src2_sh_hi_i[3 * sg + 2]),
+        .y_o      (sh_amt5_g[sg])
+      );
     end
+  endgenerate
+
+  // Four 16-bit coarse shifter slices, each driven by its own fill bit and amt[5:3] copy
+  wire [1:0] sh_a34_0 = src2_sh_hi_i[1:0];
+  wire [1:0] sh_a34_1 = src2_sh_hi_i[4:3];
+  wire [1:0] sh_a34_2 = src2_sh_hi_i[7:6];
+  wire [1:0] sh_a34_3 = src2_sh_hi_i[10:9];
+
+  reg [15:0] sh_l_lo_0, sh_r_lo_0, sh_r_hi_0;
+  reg [15:0] sh_l_lo_1, sh_r_lo_1, sh_r_hi_1;
+  reg [15:0] sh_l_lo_2, sh_l_hi_2, sh_r_lo_2;
+  reg [15:0] sh_l_lo_3, sh_l_hi_3, sh_r_lo_3;
+
+  always @(*) begin
+    case (sh_a34_0)
+      2'd0: begin sh_l_lo_0 = src1_b_i[15:0];          sh_r_lo_0 = src1_b_i[15:0];  sh_r_hi_0 = src1_b_i[47:32];                     end
+      2'd1: begin sh_l_lo_0 = {src1_b_i[7:0], 8'd0};   sh_r_lo_0 = src1_b_i[23:8];  sh_r_hi_0 = src1_b_i[55:40];                     end
+      2'd2: begin sh_l_lo_0 = 16'd0;                   sh_r_lo_0 = src1_b_i[31:16]; sh_r_hi_0 = src1_b_i[63:48];                     end
+      2'd3: begin sh_l_lo_0 = 16'd0;                   sh_r_lo_0 = src1_b_i[39:24]; sh_r_hi_0 = {{8{sh_fill_s1_g[0]}}, src1_b_i[63:56]}; end
+    endcase
+    case (sh_a34_1)
+      2'd0: begin sh_l_lo_1 = src1_b_i[31:16];         sh_r_lo_1 = src1_b_i[31:16]; sh_r_hi_1 = src1_b_i[63:48];                     end
+      2'd1: begin sh_l_lo_1 = src1_b_i[23:8];          sh_r_lo_1 = src1_b_i[39:24]; sh_r_hi_1 = {{8{sh_fill_s1_g[1]}}, src1_b_i[63:56]}; end
+      2'd2: begin sh_l_lo_1 = src1_b_i[15:0];          sh_r_lo_1 = src1_b_i[47:32]; sh_r_hi_1 = {16{sh_fill_s1_g[1]}};               end
+      2'd3: begin sh_l_lo_1 = {src1_b_i[7:0], 8'd0};   sh_r_lo_1 = src1_b_i[55:40]; sh_r_hi_1 = {16{sh_fill_s1_g[1]}};               end
+    endcase
+    case (sh_a34_2)
+      2'd0: begin sh_l_lo_2 = src1_b_i[47:32]; sh_l_hi_2 = src1_b_i[15:0];        sh_r_lo_2 = src1_b_i[47:32];                       end
+      2'd1: begin sh_l_lo_2 = src1_b_i[39:24]; sh_l_hi_2 = {src1_b_i[7:0], 8'd0}; sh_r_lo_2 = src1_b_i[55:40];                       end
+      2'd2: begin sh_l_lo_2 = src1_b_i[31:16]; sh_l_hi_2 = 16'd0;                 sh_r_lo_2 = src1_b_i[63:48];                       end
+      2'd3: begin sh_l_lo_2 = src1_b_i[23:8];  sh_l_hi_2 = 16'd0;                 sh_r_lo_2 = {{8{sh_fill_s1_g[2]}}, src1_b_i[63:56]}; end
+    endcase
+    case (sh_a34_3)
+      2'd0: begin sh_l_lo_3 = src1_b_i[63:48]; sh_l_hi_3 = src1_b_i[31:16];       sh_r_lo_3 = src1_b_i[63:48];                       end
+      2'd1: begin sh_l_lo_3 = src1_b_i[55:40]; sh_l_hi_3 = src1_b_i[23:8];        sh_r_lo_3 = {{8{sh_fill_s1_g[3]}}, src1_b_i[63:56]}; end
+      2'd2: begin sh_l_lo_3 = src1_b_i[47:32]; sh_l_hi_3 = src1_b_i[15:0];        sh_r_lo_3 = {16{sh_fill_s1_g[3]}};                 end
+      2'd3: begin sh_l_lo_3 = src1_b_i[39:24]; sh_l_hi_3 = {src1_b_i[7:0], 8'd0}; sh_r_lo_3 = {16{sh_fill_s1_g[3]}};                 end
+    endcase
   end
+
+  wire [15:0] sh_r_lo_w0 = {(is_word_i && (sh_a34_0 == 2'd3)) ? {8{sh_fill_s1_g[0]}} : sh_r_lo_0[15:8],
+                            sh_r_lo_0[7:0]};
+  wire [15:0] sh_r_lo_w1 = {(is_word_i && (sh_a34_1 != 2'd0)) ? {8{sh_fill_s1_g[1]}} : sh_r_lo_1[15:8],
+                            (is_word_i &&  sh_a34_1[1])       ? {8{sh_fill_s1_g[1]}} : sh_r_lo_1[7:0]};
+  wire [15:0] sh_l_lo_w2 = {(is_word_i && !sh_a34_2[1])       ? 8'd0 : sh_l_lo_2[15:8],
+                            (is_word_i && (sh_a34_2 == 2'd0)) ? 8'd0 : sh_l_lo_2[7:0]};
+  wire [15:0] sh_r_lo_w2 = is_word_i ? {16{sh_fill_s1_g[2]}} : sh_r_lo_2;
+  wire [15:0] sh_l_lo_w3 = {is_word_i                         ? 8'd0 : sh_l_lo_3[15:8],
+                            (is_word_i && (sh_a34_3 != 2'd3)) ? 8'd0 : sh_l_lo_3[7:0]};
+  wire [15:0] sh_r_lo_w3 = is_word_i ? {16{sh_fill_s1_g[3]}} : sh_r_lo_3;
+
+  wire [XLEN-1:0] sh_coarse_s1 = {
+    shift_left ? (sh_amt5_g[3] ? sh_l_hi_3 : sh_l_lo_w3) : (sh_amt5_g[3] ? {16{sh_fill_s1_g[3]}} : sh_r_lo_w3),
+    shift_left ? (sh_amt5_g[2] ? sh_l_hi_2 : sh_l_lo_w2) : (sh_amt5_g[2] ? {16{sh_fill_s1_g[2]}} : sh_r_lo_w2),
+    shift_left ? (sh_amt5_g[1] ? 16'd0     : sh_l_lo_1)  : (sh_amt5_g[1] ? sh_r_hi_1             : sh_r_lo_w1),
+    shift_left ? (sh_amt5_g[0] ? 16'd0     : sh_l_lo_0)  : (sh_amt5_g[0] ? sh_r_hi_0             : sh_r_lo_w0)
+  };
 
   reg                        sh_busy_q;
   (* max_fanout = 16 *) reg  sh_left_q;
@@ -318,7 +367,7 @@ module sukuna_int_eu #(
         sh_arith_q  <= shift_arith;
         sh_word_q   <= is_word_i;
         sh_rd_q     <= rd_i;
-        sh_amt_lo_q <= effective_shamt[2:0];
+        sh_amt_lo_q <= src2_sh_lo_i;
         sh_mid_q    <= sh_coarse_s1;
       end
       if (flush_i) begin
@@ -539,6 +588,39 @@ module sukuna_int_eu #(
   wire orig_use_addsub_hi = !orig_use_slow_wb && is_addsub_op && !is_word_i;
   wire orig_use_addw_hi   = !orig_use_slow_wb && is_addsub_op &&  is_word_i;
   wire orig_use_addsub_lo = !orig_use_slow_wb && is_addsub_op;
+
+  wire [5:0]      orig_effective_shamt = is_word_i ? {1'b0, src2_b_i[4:0]} : src2_b_i[5:0];
+  wire [XLEN-1:0] orig_shift_operand   = is_word_i ?
+                                         ((alu_op_i == `ALU_SRA) ? {{32{src1_b_i[31]}}, src1_b_i[31:0]} :
+                                                                   {32'd0, src1_b_i[31:0]}) : src1_b_i;
+  wire            orig_sh_fill_s1      = shift_arith ? orig_shift_operand[XLEN-1] : 1'b0;
+  reg  [XLEN-1:0] orig_sh_coarse_s1;
+  always @(*) begin
+    if (shift_left) begin
+      case (orig_effective_shamt[5:3])
+        3'd0: orig_sh_coarse_s1 = orig_shift_operand;
+        3'd1: orig_sh_coarse_s1 = {orig_shift_operand[55:0], 8'd0};
+        3'd2: orig_sh_coarse_s1 = {orig_shift_operand[47:0], 16'd0};
+        3'd3: orig_sh_coarse_s1 = {orig_shift_operand[39:0], 24'd0};
+        3'd4: orig_sh_coarse_s1 = {orig_shift_operand[31:0], 32'd0};
+        3'd5: orig_sh_coarse_s1 = {orig_shift_operand[23:0], 40'd0};
+        3'd6: orig_sh_coarse_s1 = {orig_shift_operand[15:0], 48'd0};
+        3'd7: orig_sh_coarse_s1 = {orig_shift_operand[7:0],  56'd0};
+      endcase
+    end else begin
+      case (orig_effective_shamt[5:3])
+        3'd0: orig_sh_coarse_s1 = orig_shift_operand;
+        3'd1: orig_sh_coarse_s1 = {{8{orig_sh_fill_s1}},  orig_shift_operand[63:8]};
+        3'd2: orig_sh_coarse_s1 = {{16{orig_sh_fill_s1}}, orig_shift_operand[63:16]};
+        3'd3: orig_sh_coarse_s1 = {{24{orig_sh_fill_s1}}, orig_shift_operand[63:24]};
+        3'd4: orig_sh_coarse_s1 = {{32{orig_sh_fill_s1}}, orig_shift_operand[63:32]};
+        3'd5: orig_sh_coarse_s1 = {{40{orig_sh_fill_s1}}, orig_shift_operand[63:40]};
+        3'd6: orig_sh_coarse_s1 = {{48{orig_sh_fill_s1}}, orig_shift_operand[63:48]};
+        3'd7: orig_sh_coarse_s1 = {{56{orig_sh_fill_s1}}, orig_shift_operand[63:56]};
+      endcase
+    end
+  end
+
   always @(posedge clk_i) begin
     if (rst_ni) begin
       if ((use_slow_wb !== orig_use_slow_wb) || (use_addsub_hi !== orig_use_addsub_hi) ||
@@ -548,6 +630,20 @@ module sukuna_int_eu #(
                  use_addw_hi, orig_use_addw_hi, use_addsub_lo, orig_use_addsub_lo);
         $fatal(1, "int_eu result mux select equivalence failed");
       end
+      if ((src1_sh_b31_i !== src1_b_i[31]) || (src2_sh_lo_i !== src2_b_i[2:0]) ||
+          (src2_sh_hi_i !== {4{src2_b_i[5:3]}})) begin
+        $display("ERROR [int_eu]: shifter control input mismatch b31=%b/%b lo=%b/%b hi=%b/%b",
+                 src1_sh_b31_i, src1_b_i[31], src2_sh_lo_i, src2_b_i[2:0],
+                 src2_sh_hi_i, {4{src2_b_i[5:3]}});
+        $fatal(1, "int_eu shifter control input equivalence failed");
+      end
+      if ((sh_fill_s1_g !== {4{orig_sh_fill_s1}}) || (sh_amt5_g !== {4{orig_effective_shamt[5]}}) ||
+          (sh_coarse_s1 !== orig_sh_coarse_s1)) begin
+        $display("ERROR [int_eu]: shifter coarse mismatch fill=%b/%b amt5=%b/%b res=%016h exp=%016h",
+                 sh_fill_s1_g, {4{orig_sh_fill_s1}}, sh_amt5_g, {4{orig_effective_shamt[5]}},
+                 sh_coarse_s1, orig_sh_coarse_s1);
+        $fatal(1, "int_eu shifter coarse equivalence failed");
+      end
     end
   end
 `endif
@@ -555,4 +651,24 @@ module sukuna_int_eu #(
   // Avoid unused variable warnings
   wire _unused = &{1'b0, div_busy, 1'b0};
 
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_int_sh_fill_lut (
+  input  wire en_w_i,
+  input  wire en_d_i,
+  input  wire b31_i,
+  input  wire b63_i,
+  output wire y_o
+);
+  assign y_o = (en_w_i && b31_i) || (en_d_i && b63_i);
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_int_sh_amt5_lut (
+  input  wire is_word_i,
+  input  wire amt5_i,
+  output wire y_o
+);
+  assign y_o = !is_word_i && amt5_i;
 endmodule
