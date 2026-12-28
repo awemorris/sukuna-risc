@@ -576,8 +576,9 @@ module sukuna_stage_id #(
                             (d1_alu_op == `ALU_SLL) || (d1_alu_op == `ALU_SRL) || (d1_alu_op == `ALU_SRA);
   wire       d0_amo_cbo   = (d0_mem_op[7:4] != `AMO_NONE) && (d0_mem_op[7:4] != `AMO_FP);
   wire       d1_amo_cbo   = (d1_mem_op[7:4] != `AMO_NONE) && (d1_mem_op[7:4] != `AMO_FP);
-  wire       d0_is_csr    = !d0_has_exc && (d0_sys_op == `SYS_CSRRW || d0_sys_op == `SYS_CSRRS || d0_sys_op == `SYS_CSRRC);
-  wire       d1_is_csr    = !d1_has_exc && (d1_sys_op == `SYS_CSRRW || d1_sys_op == `SYS_CSRRS || d1_sys_op == `SYS_CSRRC);
+  // A CSR operation is always a legal encoding, so only the fetch faults qualify it
+  wire       d0_is_csr    = !if2_fault0_i && !if2_acc_fault0_i && (d0_sys_op == `SYS_CSRRW || d0_sys_op == `SYS_CSRRS || d0_sys_op == `SYS_CSRRC);
+  wire       d1_is_csr    = !if2_fault1_i && !if2_acc_fault1_i && (d1_sys_op == `SYS_CSRRW || d1_sys_op == `SYS_CSRRS || d1_sys_op == `SYS_CSRRC);
   wire       d0_br_or_jal_imm1 = !d0_has_exc && ((d0_br_type != `BR_NONE) || (d0_jump_type == `JUMP_JAL)) && d0_imm[1];
   wire       d1_br_or_jal_imm1 = !d1_has_exc && ((d1_br_type != `BR_NONE) || (d1_jump_type == `JUMP_JAL)) && d1_imm[1];
   wire       d0_is_jalr        = !d0_has_exc && (d0_jump_type == `JUMP_JALR);
