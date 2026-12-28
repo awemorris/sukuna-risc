@@ -33,7 +33,7 @@ module sukuna_l1i_cache #(
   input  wire [PADDR_WIDTH-1:2]     fetch_paddr_w_i,
   output wire                       fetch_resp_valid_o,
   output wire [63:0]                fetch_inst_o,
-  output wire [4:0]                 fetch_meta_o,
+  output wire [6:0]                 fetch_meta_o,
   output wire                       fetch_err_o,
   output wire                       fetch_miss_o,
   output wire                       fetch_is_miss_o,
@@ -81,19 +81,22 @@ module sukuna_l1i_cache #(
   reg                   fence_i_flush_q;
   reg                   refill_done_q;
   reg                   refill_err_q;
-  reg [4:0]             refill_meta_q;
+  reg [6:0]             refill_meta_q;
   reg [WAY_BITS-1:0]    victim_ptr_q;
   reg [PADDR_WIDTH-1:2] s2_paddr_w_q;
   reg [PADDR_WIDTH-1:2] miss_paddr_w_q;
   reg [63:0]            refill_inst64_q;
 
-  // Pre-compute pair eligibility and GPR rs1/rs2 read flags at refill time (5 BRAM parity bits)
-  function automatic [4:0] fn_pair_meta(input [31:0] i0, input [31:0] i1);
+  // Pre-compute pair eligibility and GPR/FPR rs1/rs2 read codes at refill time (7 BRAM parity bits)
+  function automatic [6:0] fn_pair_meta(input [31:0] i0, input [31:0] i1);
     reg [6:0] op0, op1, f7_0, f7_1;
     reg [2:0] f3_0, f3_1;
     reg       alu0, ld1, st1, raw, waw, cp;
     reg       no_r1_0, no_r2_0, no_r1_1, no_r2_1;
     reg       ug1_0, ug2_0, ug1_1, ug2_1;
+    reg       fma_0, fma_1, fpop_0, fpop_1;
+    reg       uf1_0, uf2_0, uf1_1, uf2_1;
+    reg [2:0] c0, c1;
     begin
       op0  = i0[6:0]; f3_0 = i0[14:12]; f7_0 = i0[31:25];
       op1  = i1[6:0]; f3_1 = i1[14:12]; f7_1 = i1[31:25];
@@ -137,7 +140,25 @@ module sukuna_l1i_cache #(
       ug2_0 = !no_r2_0 && (i0[24:20] != 5'd0);
       ug1_1 = !no_r1_1 && (i1[19:15] != 5'd0);
       ug2_1 = !no_r2_1 && (i1[24:20] != 5'd0);
-      fn_pair_meta = {ug2_1, ug1_1, ug2_0, ug1_0, cp};
+
+      fma_0  = (op0[6:4] == 3'b100) && (op0[1:0] == 2'b11);
+      fma_1  = (op1[6:4] == 3'b100) && (op1[1:0] == 2'b11);
+      fpop_0 = (op0 == 7'b1010011);
+      fpop_1 = (op1 == 7'b1010011);
+      uf1_0  = fma_0 || (fpop_0 && (f7_0[6:2] != 5'b11010) && (f7_0[6:2] != 5'b11110));
+      uf2_0  = fma_0 || (op0 == 7'b0100111) ||
+               (fpop_0 && ((f7_0[6:2] == 5'b00000) || (f7_0[6:2] == 5'b00001) || (f7_0[6:2] == 5'b00010) ||
+                           (f7_0[6:2] == 5'b00011) || (f7_0[6:2] == 5'b00100) || (f7_0[6:2] == 5'b00101) ||
+                           (f7_0[6:2] == 5'b10100)));
+      uf1_1  = fma_1 || (fpop_1 && (f7_1[6:2] != 5'b11010) && (f7_1[6:2] != 5'b11110));
+      uf2_1  = fma_1 || (op1 == 7'b0100111) ||
+               (fpop_1 && ((f7_1[6:2] == 5'b00000) || (f7_1[6:2] == 5'b00001) || (f7_1[6:2] == 5'b00010) ||
+                           (f7_1[6:2] == 5'b00011) || (f7_1[6:2] == 5'b00100) || (f7_1[6:2] == 5'b00101) ||
+                           (f7_1[6:2] == 5'b10100)));
+
+      c0 = uf1_0 ? {2'b11, uf2_0} : uf2_0 ? {2'b10, ug1_0} : {1'b0, ug2_0, ug1_0};
+      c1 = uf1_1 ? {2'b11, uf2_1} : uf2_1 ? {2'b10, ug1_1} : {1'b0, ug2_1, ug1_1};
+      fn_pair_meta = {c1, c0, cp};
     end
   endfunction
 
@@ -159,13 +180,13 @@ module sukuna_l1i_cache #(
 
   wire [INDEX_BITS+2:0] wr_dw_addr  = {miss_idx, (ref_wr_busy_q ? ref_beat_q : 3'd0)};
   wire [63:0]           wr_dw_data  = ref_wr_busy_q ? refill_shift_q[63:0] : refill_line_data_i[63:0];
-  wire [4:0]            wr_dw_meta  = fn_pair_meta(wr_dw_data[31:0], wr_dw_data[63:32]);
+  wire [6:0]            wr_dw_meta  = fn_pair_meta(wr_dw_data[31:0], wr_dw_data[63:32]);
 
   // --------------------------------------------------------------------------
-  // Tag (LUTRAM PIPE=1), Data (69-bit BRAM: 64b pair + 5b parity meta), and Valid Arrays
+  // Tag (LUTRAM PIPE=1), Data (71-bit BRAM: 64b pair + 7b parity meta), and Valid Arrays
   // --------------------------------------------------------------------------
   wire [TAG_WIDTH-1:0] tag_rdata [0:WAYS-1];
-  wire [68:0]          way_dword [0:WAYS-1];
+  wire [70:0]          way_dword [0:WAYS-1];
   wire [WAYS-1:0]      way_tag_hit;
   wire [WAYS-1:0]      way_hit;
 
@@ -216,9 +237,9 @@ module sukuna_l1i_cache #(
         .rdata(tag_rdata[w])
       );
 
-      // 69-bit wide BRAM per way (1024 x 69 = 2 RAMB36E2 using 5 parity bits)
+      // 71-bit wide BRAM per way (1024 x 71 = 2 RAMB36E2 using 7 parity bits)
       am_bram_sdp #(
-        .W        (69),
+        .W        (71),
         .ADDR_W   (INDEX_BITS + 3),
         .INIT_ZERO(1)
       ) u_data_ram (
@@ -242,17 +263,17 @@ module sukuna_l1i_cache #(
   wire any_hit = |way_hit;
 
   // Single-LUT5 3:1 output mux for 2-way VIPT (refill vs way1 vs way0, straight to IF2)
-  wire [68:0] resp_out_comb;
+  wire [70:0] resp_out_comb;
   generate
     if (WAYS == 2) begin : gen_out_2w
       (* max_fanout = 16 *) wire way1_data_sel = way_tag_hit[1];
       assign resp_out_comb = refill_done_q ? {refill_meta_q, refill_inst64_q} :
                              way1_data_sel ? way_dword[1]    : way_dword[0];
     end else begin : gen_out_nw
-      reg [68:0] hit_way_inst;
+      reg [70:0] hit_way_inst;
       integer wi;
       always @(*) begin
-        hit_way_inst = 69'd0;
+        hit_way_inst = 71'd0;
         for (wi = 0; wi < WAYS; wi = wi + 1) begin
           if (way_hit[wi])
             hit_way_inst = hit_way_inst | way_dword[wi];
@@ -266,12 +287,31 @@ module sukuna_l1i_cache #(
   wire resp_valid_comb         = !(flush_i || fence_i_flush_q) && (refill_done_q || (req_valid_q && !miss_busy_q));
   assign fetch_resp_valid_o    = resp_valid_comb;
   assign fetch_inst_o          = resp_out_comb[63:0];
-  assign fetch_meta_o          = resp_out_comb[68:64];
+  assign fetch_meta_o          = resp_out_comb[70:64];
   assign fetch_err_o           = !(flush_i || fence_i_flush_q) && refill_done_q && refill_err_q;
   assign fetch_miss_o          = miss_busy_q;
   assign fetch_is_miss_o       = is_miss_now;
   assign refill_req_valid_o    = refill_req_valid_q;
   assign refill_line_paddr_w_o = {miss_paddr_w_q[PADDR_WIDTH-1:6], 4'b0000};
+
+  // Dedicated 1-LUT6 next-state logic for req_valid_q
+  (* keep = "true" *) wire req_valid_en_pre = !miss_busy_q && !flush_i && !fence_i_flush_q;
+  wire req_valid_d;
+  generate
+    if (WAYS == 2) begin : gen_req_vld_2w
+      (* dont_touch = "true" *) sukuna_l1i_req_vld_lut u_req_vld_d (
+        .en_pre_i(req_valid_en_pre),
+        .req_v_i (req_valid_q),
+        .hit0_i  (way_tag_hit[0]),
+        .hit1_i  (way_tag_hit[1]),
+        .adv_i   (adv_en_i),
+        .f_vld_i (fetch_req_valid_i),
+        .o       (req_valid_d)
+      );
+    end else begin : gen_req_vld_nw
+      assign req_valid_d = req_valid_en_pre && !is_miss_now && (adv_en_i ? fetch_req_valid_i : req_valid_q);
+    end
+  endgenerate
 
   // --------------------------------------------------------------------------
   // Sequential Control & 8-Beat Refill State Machine
@@ -292,13 +332,14 @@ module sukuna_l1i_cache #(
       fence_i_flush_q     <= 1'b0;
       refill_done_q       <= 1'b0;
       refill_err_q        <= 1'b0;
-      refill_meta_q       <= 5'd0;
+      refill_meta_q       <= 7'd0;
       victim_ptr_q        <= {WAY_BITS{1'b0}};
       s2_paddr_w_q        <= {(PADDR_WIDTH-2){1'b0}};
       miss_paddr_w_q      <= {(PADDR_WIDTH-2){1'b0}};
       refill_inst64_q     <= 64'd0;
     end else begin
       fence_i_flush_q <= fence_i_flush_i;
+      req_valid_q     <= req_valid_d;
       if (adv_en_i) begin
         s2_paddr_w_q <= fetch_paddr_w_i;
       end
@@ -332,27 +373,22 @@ module sukuna_l1i_cache #(
         discard_refill_q    <= 1'b0;
         ref_wr_busy_q       <= 1'b0;
         if (flush_i || fence_i_flush_q) begin
-          req_valid_q <= 1'b0;
+          // req_valid_q cleared by req_valid_d
         end else if (is_miss_now) begin
           miss_busy_q        <= 1'b1;
           refill_req_valid_q <= 1'b1;
-          req_valid_q        <= 1'b0;
           miss_paddr_w_q     <= s2_paddr_w_q;
-        end else if (adv_en_i) begin
-          req_valid_q        <= fetch_req_valid_i;
         end
       end else if (ref_wr_busy_q) begin
-        req_valid_q <= 1'b0;
         if (fence_i_flush_q) begin
           // Abort incomplete refill write immediately (valid bit was not set yet)
           ref_wr_busy_q    <= 1'b0;
           miss_busy_q      <= 1'b0;
           discard_refill_q <= 1'b0;
-          req_valid_q      <= 1'b0;
         end else begin
           if (ref_beat_q == miss_dw) begin
             refill_inst64_q <= refill_shift_q[63:0];
-            refill_meta_q   <= fn_pair_meta(refill_shift_q[31:0], refill_shift_q[63:32]);
+            refill_meta_q   <= wr_dw_meta;
           end
           if (ref_beat_q == 3'd7) begin
             ref_wr_busy_q <= 1'b0;
@@ -364,7 +400,6 @@ module sukuna_l1i_cache #(
         end
       end else begin
         // Waiting for L2 refill response
-        req_valid_q <= 1'b0;
         if (refill_req_valid_q && refill_req_ready_i) begin
           refill_req_valid_q <= 1'b0;
         end
@@ -382,7 +417,7 @@ module sukuna_l1i_cache #(
               // Beat 0 written on this edge; capture if miss_dw==0, shift beats 1..7 on subsequent cycles
               if (miss_dw == 3'd0) begin
                 refill_inst64_q <= refill_line_data_i[63:0];
-                refill_meta_q   <= fn_pair_meta(refill_line_data_i[31:0], refill_line_data_i[63:32]);
+                refill_meta_q   <= wr_dw_meta;
               end
               ref_wr_busy_q   <= 1'b1;
               ref_beat_q      <= 3'd1;
@@ -399,6 +434,9 @@ module sukuna_l1i_cache #(
   end
 
 `ifndef SYNTHESIS
+  wire orig_req_valid_d = miss_busy_q ? 1'b0 :
+                          (flush_i || fence_i_flush_q || is_miss_now) ? 1'b0 :
+                          adv_en_i ? fetch_req_valid_i : req_valid_q;
   always @(posedge clk_i) begin
     if (rst_ni) begin
       if (ram_adv_en_i !== {WAYS{adv_en_i}}) begin
@@ -407,6 +445,15 @@ module sukuna_l1i_cache #(
       if (tag_adv_en_i !== {WAYS{adv_en_i}}) begin
         $fatal(1, "l1i_cache: tag_adv_en_i mismatch");
       end
+      if (req_valid_d !== orig_req_valid_d) begin
+        $fatal(1, "l1i_cache: req_valid_d mismatch");
+      end
+      if (ref_wr_busy_q && (wr_dw_meta !== fn_pair_meta(refill_shift_q[31:0], refill_shift_q[63:32]))) begin
+        $fatal(1, "l1i_cache: wr_dw_meta shift mismatch");
+      end
+      if (!ref_wr_busy_q && (wr_dw_meta !== fn_pair_meta(refill_line_data_i[31:0], refill_line_data_i[63:32]))) begin
+        $fatal(1, "l1i_cache: wr_dw_meta beat0 mismatch");
+      end
     end
   end
 `endif
@@ -414,6 +461,20 @@ module sukuna_l1i_cache #(
   wire [31:0] _unused_hid = HART_ID;
   wire _unused_l1i = &{1'b0, _unused_hid, 1'b0};
 
+endmodule
+
+// 6-input next-state cell for L1I stage-2 valid flag
+module sukuna_l1i_req_vld_lut (
+  input  wire en_pre_i,
+  input  wire req_v_i,
+  input  wire hit0_i,
+  input  wire hit1_i,
+  input  wire adv_i,
+  input  wire f_vld_i,
+  output wire o
+);
+  /* verilator inline_module */
+  assign o = en_pre_i && (!req_v_i || hit0_i || hit1_i) && (adv_i ? f_vld_i : req_v_i);
 endmodule
 
 `default_nettype wire

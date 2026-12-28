@@ -70,9 +70,6 @@ module sukuna_agu_eu #(
   // 3-bit program-order sequence numbers: next issued and completed
   output wire [2:0]             ma_issue_seq_o,
   output wire [2:0]             ma_safe_seq_o,
-  output wire [2:0]             ma_safe_seq_l1i_o,
-  output wire [2:0]             ma_safe_seq_ex_o,
-  output wire [2:0]             ma_safe_seq_id_o,
   // The access in the ALN registers completes without an exception this cycle
   output wire                   al_safe_o,
 
@@ -135,6 +132,7 @@ module sukuna_agu_eu #(
   output wire [4:0]             resp_seq_next_o,   // resp_seq_o of the next cycle
   output wire [4:0]             resp_rd_o,
   output wire [XLEN-1:0]        resp_rdata_o,
+  output wire [XLEN-1:0]        resp_rdata_agu_o,
   output wire                   resp_writes_fpr_o,
   output wire                   resp_exc_o,
   output wire [5:0]             resp_cause_o,
@@ -216,9 +214,12 @@ module sukuna_agu_eu #(
   (* dont_touch = "true" *) reg s1_valid_q;
   (* dont_touch = "true" *) reg s1_valid_l1i_q;
   (* dont_touch = "true" *) reg s1_valid_ex_q;
-  (* dont_touch = "true" *) reg s1_valid_id_q;
   (* dont_touch = "true" *) reg s1_valid_l1d_q;
-  (* dont_touch = "true" *) reg s1_valid_fp_q;
+  (* dont_touch = "true" *) reg s1_is_fp_id_q;
+  (* dont_touch = "true" *) reg s1_is_fp_ex_q;
+  (* dont_touch = "true" *) reg s1_is_fp_fp_q;
+  (* dont_touch = "true" *) reg s1_has_gpr_id_q;
+  (* dont_touch = "true" *) reg s1_has_gpr_ex_q;
   reg                     s1_rep_q;          // came from the replay ring
   reg                     s1_is_sc_q;
   reg                     s1_is_amo_any_q;
@@ -242,8 +243,11 @@ module sukuna_agu_eu #(
   (* dont_touch = "true" *) reg s2_valid_q;
   (* dont_touch = "true" *) reg s2_valid_l1i_q;
   (* dont_touch = "true" *) reg s2_valid_ex_q;
-  (* dont_touch = "true" *) reg s2_valid_id_q;
   (* dont_touch = "true" *) reg s2_valid_l1d_q;
+  (* dont_touch = "true" *) reg s2_is_fp_id_q;
+  (* dont_touch = "true" *) reg s2_is_fp_ex_q;
+  (* dont_touch = "true" *) reg s2_has_gpr_id_q;
+  (* dont_touch = "true" *) reg s2_has_gpr_ex_q;
   reg                     s2_rep_q;
   reg                     s2_void_q;         // discarded in S1; goes to the ring
   reg                     s2_acc_q;          // the L1D accepted the S1 request
@@ -333,6 +337,7 @@ module sukuna_agu_eu #(
   reg [XLEN-1:0]          buf_pc_q;          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg [4:0]               buf_seq_q;
   (* max_fanout = 8 *) reg [63:0] buf_raw_data_q; /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
+  (* dont_touch = "true" *) reg [63:0] buf_raw_data_agu_q;
   reg [4:0]               buf_rd_q;          /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     buf_writes_fpr_q;  /* synthesis syn_ramstyle = "registers", syn_srlstyle = "registers" */
   reg                     buf_exc_q;
@@ -351,10 +356,7 @@ module sukuna_agu_eu #(
   (* max_fanout = 16 *) reg agu_idle_q;
   reg                     agu_kill_hold_q;
   reg [2:0]               ma_issue_seq_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_l1i_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_ex_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_id_q;
+  reg [2:0]               ma_safe_seq_q;
 
   reg                     res_valid_q;
   reg [PADDR_WIDTH-1:2]   res_paddr_w_q;
@@ -397,9 +399,12 @@ module sukuna_agu_eu #(
   // A replayed FP load writes the FP register file four cycles after the cycle
   // of rp_go.  If the FPU writes in that cycle, its S1 makes no L1D request and
   // S2 sees an access the L1D did not take, which goes round the ring again
-  localparam PL_OP_LSB = XLEN + 8 + 3 + (VADDR_WIDTH-2) + 1 + 5;
-  wire [7:0]      rp_op      = rp_pl[PL_OP_LSB +: 8];
-  wire            rp_fp_load = (rp_op[7:4] == `AMO_FP) && !rp_op[3];
+  localparam PL_RD_GPR_NZ_BIT = XLEN + 8 + 3 + (VADDR_WIDTH-2);
+  localparam PL_OP_LSB        = XLEN + 8 + 3 + (VADDR_WIDTH-2) + 1 + 5;
+  wire            rp_rd_gpr_nz = rp_pl[PL_RD_GPR_NZ_BIT];
+  wire [7:0]      rp_op        = rp_pl[PL_OP_LSB +: 8];
+  wire            rp_fp_load   = (rp_op[7:4] == `AMO_FP) && !rp_op[3];
+  wire            req_fp_load  = (req_op_i[7:4] == `AMO_FP) && !req_op_i[3];
 
   // --------------------------------------------------------------------------
   // Stage 2 (MA2) resolution: flip-flop inputs only
@@ -504,8 +509,14 @@ module sukuna_agu_eu #(
   (* keep = "true" *) wire rp_go_nk        = rp_go && !kill_next;
   (* keep = "true" *) wire s1_serial_rp_nk = rp_go_nk && rp_is_serial;
   (* keep = "true" *) wire s1_serial_ex_ok = !rp_go && accept_rdy_nk && req_is_serial;
+  (* keep = "true" *) wire s1_fp_rp_nk     = rp_go_nk && rp_fp_load;
+  (* keep = "true" *) wire s1_fp_ex_ok     = !rp_go && accept_rdy_nk && req_fp_load;
+  (* keep = "true" *) wire s1_gpr_rp_nk    = rp_go_nk && rp_rd_gpr_nz;
+  (* keep = "true" *) wire s1_gpr_ex_ok    = !rp_go && accept_rdy_nk && req_rd_gpr_nz;
   wire s1_valid_next      = rp_go_nk || (req_valid_i && accept_rdy_nk);
   wire s1_serial_blk_next = s1_serial_rp_nk || (req_valid_i && s1_serial_ex_ok);
+  wire s1_is_fp_next      = s1_fp_rp_nk  || (req_valid_i && s1_fp_ex_ok);
+  wire s1_has_gpr_next    = s1_gpr_rp_nk || (req_valid_i && s1_gpr_ex_ok);
 
   wire [2:0] ma_issue_seq_inc = ma_issue_seq_q + 3'd1;
   wire [2:0] ma_issue_seq_d;
@@ -739,6 +750,7 @@ module sukuna_agu_eu #(
   assign resp_seq_next_o   = al_seq_q;
   assign resp_rd_o         = buf_rd_q;
   assign resp_rdata_o      = buf_raw_data_q;
+  assign resp_rdata_agu_o  = buf_raw_data_agu_q;
   assign resp_exc_o        = buf_exc_q;
   assign resp_cause_o      = buf_cause_q;
   assign resp_tval_o       = buf_tval_q;
@@ -758,20 +770,20 @@ module sukuna_agu_eu #(
   wire al_go_id = al_valid_q && !hold_id_q;
   wire al_go_ex = al_valid_q && !hold_ex_q;
 
-  assign s1_valid_o         = s1_valid_id_q;
+  assign s1_valid_o         = s1_valid_q;
   assign s1_rd_o            = s1_rd_q;
-  assign s1_is_fp_o         = s1_valid_id_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
-  assign s1_has_gpr_rd_o    = s1_valid_id_q && s1_rd_gpr_nz_q;
-  assign s1_is_fp_ex_o      = s1_valid_ex_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
-  assign s1_has_gpr_rd_ex_o = s1_valid_ex_q && s1_rd_gpr_nz_q;
-  assign s1_is_fp_fp_o      = s1_valid_fp_q && (s1_op_q[7:4] == `AMO_FP) && !s1_op_q[3];
+  assign s1_is_fp_o         = s1_is_fp_id_q;
+  assign s1_has_gpr_rd_o    = s1_has_gpr_id_q;
+  assign s1_is_fp_ex_o      = s1_is_fp_ex_q;
+  assign s1_has_gpr_rd_ex_o = s1_has_gpr_ex_q;
+  assign s1_is_fp_fp_o      = s1_is_fp_fp_q;
 
-  assign s2_valid_o         = s2_valid_id_q;
+  assign s2_valid_o         = s2_valid_q;
   assign s2_rd_o            = s2_rd_q;
-  assign s2_is_fp_o         = s2_valid_id_q && s2_writes_fpr_q;
-  assign s2_has_gpr_rd_o    = s2_valid_id_q && s2_rd_gpr_nz_q;
-  assign s2_is_fp_ex_o      = s2_valid_ex_q && s2_writes_fpr_q;
-  assign s2_has_gpr_rd_ex_o = s2_valid_ex_q && s2_rd_gpr_nz_q;
+  assign s2_is_fp_o         = s2_is_fp_id_q;
+  assign s2_has_gpr_rd_o    = s2_has_gpr_id_q;
+  assign s2_is_fp_ex_o      = s2_is_fp_ex_q;
+  assign s2_has_gpr_rd_ex_o = s2_has_gpr_ex_q;
 
   assign al_valid_o         = al_go_id;
   assign al_rd_o            = al_rd_q;
@@ -782,9 +794,6 @@ module sukuna_agu_eu #(
 
   assign ma_issue_seq_o     = ma_issue_seq_q;
   assign ma_safe_seq_o      = ma_safe_seq_q;
-  assign ma_safe_seq_l1i_o  = ma_safe_seq_l1i_q;
-  assign ma_safe_seq_ex_o   = ma_safe_seq_ex_q;
-  assign ma_safe_seq_id_o   = ma_safe_seq_id_q;
   assign al_safe_o          = al_go && !al_exc_q;
 
   // Reservation update terms
@@ -812,9 +821,12 @@ module sukuna_agu_eu #(
       s1_valid_q          <= 1'b0;
       s1_valid_l1i_q      <= 1'b0;
       s1_valid_ex_q       <= 1'b0;
-      s1_valid_id_q       <= 1'b0;
       s1_valid_l1d_q      <= 1'b0;
-      s1_valid_fp_q       <= 1'b0;
+      s1_is_fp_id_q       <= 1'b0;
+      s1_is_fp_ex_q       <= 1'b0;
+      s1_is_fp_fp_q       <= 1'b0;
+      s1_has_gpr_id_q     <= 1'b0;
+      s1_has_gpr_ex_q     <= 1'b0;
       s1_rep_q            <= 1'b0;
       {s1_is_sc_q, s1_is_amo_any_q, s1_is_cbo_q, s1_is_serial_q,
        s1_l1d_elig_q, s1_cbo_op_q, s1_is_store_amo_q,
@@ -825,8 +837,11 @@ module sukuna_agu_eu #(
       s2_valid_q          <= 1'b0;
       s2_valid_l1i_q      <= 1'b0;
       s2_valid_ex_q       <= 1'b0;
-      s2_valid_id_q       <= 1'b0;
       s2_valid_l1d_q      <= 1'b0;
+      s2_is_fp_id_q       <= 1'b0;
+      s2_is_fp_ex_q       <= 1'b0;
+      s2_has_gpr_id_q     <= 1'b0;
+      s2_has_gpr_ex_q     <= 1'b0;
       s1_port_q           <= 1'b0;
       s2_rep_q            <= 1'b0;
       s2_void_q           <= 1'b0;
@@ -897,6 +912,7 @@ module sukuna_agu_eu #(
       buf_pc_q            <= {XLEN{1'b0}};
       buf_seq_q           <= 5'd0;
       buf_raw_data_q      <= {XLEN{1'b0}};
+      buf_raw_data_agu_q  <= {XLEN{1'b0}};
       buf_rd_q            <= 5'd0;
       buf_writes_fpr_q    <= 1'b0;
       buf_exc_q           <= 1'b0;
@@ -909,9 +925,6 @@ module sukuna_agu_eu #(
       agu_kill_hold_q     <= 1'b0;
       ma_issue_seq_q      <= 3'd0;
       ma_safe_seq_q       <= 3'd0;
-      ma_safe_seq_l1i_q   <= 3'd0;
-      ma_safe_seq_ex_q    <= 3'd0;
-      ma_safe_seq_id_q    <= 3'd0;
 
       res_valid_q         <= 1'b0;
       res_paddr_w_q       <= {(PADDR_WIDTH-2){1'b0}};
@@ -938,9 +951,6 @@ module sukuna_agu_eu #(
       ma_issue_seq_q <= ma_issue_seq_d;
       if (al_go && !al_exc_q) begin
         ma_safe_seq_q     <= ma_safe_seq_q + 3'd1;
-        ma_safe_seq_l1i_q <= ma_safe_seq_q + 3'd1;
-        ma_safe_seq_ex_q  <= ma_safe_seq_q + 3'd1;
-        ma_safe_seq_id_q  <= ma_safe_seq_q + 3'd1;
       end
 
       // S1: from the replay ring or from EX
@@ -949,14 +959,17 @@ module sukuna_agu_eu #(
        s1_misaligned_q, s1_pc_q, s1_seq_q, s1_op_q, s1_rd_q,
        s1_rd_gpr_nz_q, s1_vaddr_w_q, s1_addr_lsb_q,
        s1_byte_en_q, s1_wdata_q} <= rp_go ? rp_pl : ex_pl;
-      s1_valid_q     <= s1_valid_next;
-      s1_valid_l1i_q <= s1_valid_next;
-      s1_valid_ex_q  <= s1_valid_next;
-      s1_valid_id_q  <= s1_valid_next;
-      s1_valid_l1d_q <= s1_valid_next;
-      s1_valid_fp_q  <= s1_valid_next;
-      s1_rep_q       <= rp_go && !kill_next;
-      s1_port_q      <= rp_go && !kill_next && rp_fp_load && fpr_slot_i[3];
+      s1_valid_q      <= s1_valid_next;
+      s1_valid_l1i_q  <= s1_valid_next;
+      s1_valid_ex_q   <= s1_valid_next;
+      s1_valid_l1d_q  <= s1_valid_next;
+      s1_is_fp_id_q   <= s1_is_fp_next;
+      s1_is_fp_ex_q   <= s1_is_fp_next;
+      s1_is_fp_fp_q   <= s1_is_fp_next;
+      s1_has_gpr_id_q <= s1_has_gpr_next;
+      s1_has_gpr_ex_q <= s1_has_gpr_next;
+      s1_rep_q        <= rp_go && !kill_next;
+      s1_port_q       <= rp_go && !kill_next && rp_fp_load && fpr_slot_i[3];
 
       // S2
       {s2_is_sc_q, s2_is_amo_any_q, s2_is_cbo_q, s2_is_serial_q,
@@ -967,8 +980,11 @@ module sukuna_agu_eu #(
       s2_valid_q         <= !kill_next && s1_valid_q;
       s2_valid_l1i_q     <= !kill_next && s1_valid_q;
       s2_valid_ex_q      <= !kill_next && s1_valid_q;
-      s2_valid_id_q      <= !kill_next && s1_valid_q;
       s2_valid_l1d_q     <= !kill_next && s1_valid_q;
+      s2_is_fp_id_q      <= !kill_next && s1_is_fp_ex_q;
+      s2_is_fp_ex_q      <= !kill_next && s1_is_fp_ex_q;
+      s2_has_gpr_id_q    <= !kill_next && s1_has_gpr_ex_q;
+      s2_has_gpr_ex_q    <= !kill_next && s1_has_gpr_ex_q;
       s2_rep_q           <= s1_rep_q;
       s2_void_q          <= s1_valid_q && s1_void;
       s2_acc_q           <= s1_l1d_go && l1d_req_ready_i;
@@ -1055,8 +1071,9 @@ module sukuna_agu_eu #(
       buf_valid_q      <= al_go;
       buf_exc_q        <= al_exc_q;
       buf_writes_fpr_q <= al_go && !al_exc_q && al_writes_fpr_q;
-      buf_raw_data_q   <= aln_data;
-      buf_pc_q         <= al_pc_q;
+      buf_raw_data_q     <= aln_data;
+      buf_raw_data_agu_q <= aln_data;
+      buf_pc_q           <= al_pc_q;
       buf_seq_q        <= al_seq_q;
       buf_rd_q         <= al_rd_q;
       buf_cause_q      <= al_cause_q;
@@ -1244,15 +1261,30 @@ module sukuna_agu_eu #(
           (hold_id_q !== hold_q)  || (hold_l1d_q !== hold_q))
         $fatal(1, "agu_eu: hold_q copy mismatch");
       if ((s1_valid_l1i_q !== s1_valid_q) || (s1_valid_ex_q !== s1_valid_q) ||
-          (s1_valid_id_q !== s1_valid_q)  || (s1_valid_l1d_q !== s1_valid_q) ||
-          (s1_valid_fp_q !== s1_valid_q))
+          (s1_valid_l1d_q !== s1_valid_q))
         $fatal(1, "agu_eu: s1_valid_q copy mismatch");
       if ((s2_valid_l1i_q !== s2_valid_q) || (s2_valid_ex_q !== s2_valid_q) ||
-          (s2_valid_id_q !== s2_valid_q)  || (s2_valid_l1d_q !== s2_valid_q))
+          (s2_valid_l1d_q !== s2_valid_q))
         $fatal(1, "agu_eu: s2_valid_q copy mismatch");
-      if ((ma_safe_seq_l1i_q !== ma_safe_seq_q) || (ma_safe_seq_ex_q !== ma_safe_seq_q) ||
-          (ma_safe_seq_id_q !== ma_safe_seq_q))
-        $fatal(1, "agu_eu: ma_safe_seq_q copy mismatch");
+      if ((s1_is_fp_id_q !== (s1_valid_q && s1_writes_fpr)) ||
+          (s1_is_fp_ex_q !== (s1_valid_q && s1_writes_fpr)) ||
+          (s1_is_fp_fp_q !== (s1_valid_q && s1_writes_fpr)))
+        $fatal(1, "agu_eu: s1_is_fp_q mismatch");
+      if ((s1_has_gpr_id_q !== (s1_valid_q && s1_rd_gpr_nz_q)) ||
+          (s1_has_gpr_ex_q !== (s1_valid_q && s1_rd_gpr_nz_q)))
+        $fatal(1, "agu_eu: s1_has_gpr_q mismatch");
+      if ((s2_is_fp_id_q !== (s2_valid_q && s2_writes_fpr_q)) ||
+          (s2_is_fp_ex_q !== (s2_valid_q && s2_writes_fpr_q)))
+        $fatal(1, "agu_eu: s2_is_fp_q mismatch");
+      if ((s2_has_gpr_id_q !== (s2_valid_q && s2_rd_gpr_nz_q)) ||
+          (s2_has_gpr_ex_q !== (s2_valid_q && s2_rd_gpr_nz_q)))
+        $fatal(1, "agu_eu: s2_has_gpr_q mismatch");
+      if (buf_raw_data_agu_q !== buf_raw_data_q)
+        $fatal(1, "agu_eu: buf_raw_data_agu_q mismatch");
+      if (s1_is_fp_next !== (!kill_next && (rp_go ? rp_fp_load : (ex_accept_now && req_fp_load))))
+        $fatal(1, "agu_eu: s1_is_fp_next mismatch");
+      if (s1_has_gpr_next !== (!kill_next && (rp_go ? rp_rd_gpr_nz : (ex_accept_now && req_rd_gpr_nz))))
+        $fatal(1, "agu_eu: s1_has_gpr_next mismatch");
       if ((s1_go_l1d !== s1_go) || (s1_l1d_go_l1d !== s1_l1d_go) || (s2_act_l1d !== s2_act) ||
           (accept_rdy_ex !== accept_rdy) || (accept_rdy_l1i !== accept_rdy) ||
           (ma_hold_l1i_o !== ma_hold_o) || (busy_l1i_o !== busy_o))

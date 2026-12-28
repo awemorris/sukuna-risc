@@ -27,13 +27,16 @@ module sukuna_int_eu #(
   input  wire [4:0]      alu_op_i,
   input  wire            is_sub_i,
   input  wire            is_word_i,
-  input  wire [XLEN-1:0] src1_i,      // add / sub / compare / logic operands
+  input  wire [XLEN-1:0] src1_i,        // add / sub / compare / logic operands
   input  wire [XLEN-1:0] src2_i,
-  input  wire [XLEN-1:0] src1_b_i,    // shift / multiply / divide operands (same values)
-  input  wire [XLEN-1:0] src2_b_i,
+  input  wire [XLEN-1:0] src1_b_i,      // shift / divide operand
+  input  wire [XLEN-1:0] src2_b_i,      // multiply / divide operand
+  input  wire [XLEN-1:0] src1_mul_i,    // dedicated multiplier rs1 operand
+  input  wire [3:0]      src1_mul_b31_i,// replicated rs1[31] for word multiply sign extension
+  input  wire [3:0]      src2_mul_b31_i,// replicated rs2[31] for word multiply sign extension
   input  wire            src1_sh_b31_i, // shifter sign-extension bit (src1_b_i[31])
   input  wire [2:0]      src2_sh_lo_i,  // shifter fine amount (src2_b_i[2:0])
-  input  wire [11:0]     src2_sh_hi_i,  // four copies of effective coarse amount {!is_word && src2_b[5], src2_b[4:3]}
+  input  wire [23:0]     src2_sh_hi_i,  // eight copies of effective coarse amount {!is_word && src2_b[5], src2_b[4:3]}
   input  wire [4:0]      rd_i,
 
   // Unified Lane-0 external writeback injection (CSR / JAL / Shared FPU -> single result_o FF)
@@ -106,12 +109,15 @@ module sukuna_int_eu #(
   wire sh_fill_en_w = shift_arith &&  is_word_i;
   wire sh_fill_en_d = shift_arith && !is_word_i;
 
-  // Independent fill bit per 16-bit slice; amt[5] is pre-gated with !is_word_i
-  wire [3:0] sh_fill_s1_g;
-  wire [3:0] sh_amt5_g = {src2_sh_hi_i[11], src2_sh_hi_i[8], src2_sh_hi_i[5], src2_sh_hi_i[2]};
+  // Independent fill bit per 8-bit byte slice; amt[5] is pre-gated with !is_word_i
+  wire [7:0] sh_fill_s1_g;
+  wire [7:0] sh_amt5_g = {
+    src2_sh_hi_i[23], src2_sh_hi_i[20], src2_sh_hi_i[17], src2_sh_hi_i[14],
+    src2_sh_hi_i[11], src2_sh_hi_i[8],  src2_sh_hi_i[5],  src2_sh_hi_i[2]
+  };
   genvar sg;
   generate
-    for (sg = 0; sg < 4; sg = sg + 1) begin : gen_sh_ctrl
+    for (sg = 0; sg < 8; sg = sg + 1) begin : gen_sh_ctrl
       sukuna_int_sh_fill_lut u_sh_fill (
         .en_w_i(sh_fill_en_w),
         .en_d_i(sh_fill_en_d),
@@ -122,60 +128,94 @@ module sukuna_int_eu #(
     end
   endgenerate
 
-  // Four 16-bit coarse shifter slices, each driven by its own fill bit and amt[5:3] copy
-  wire [1:0] sh_a34_0 = src2_sh_hi_i[1:0];
-  wire [1:0] sh_a34_1 = src2_sh_hi_i[4:3];
-  wire [1:0] sh_a34_2 = src2_sh_hi_i[7:6];
-  wire [1:0] sh_a34_3 = src2_sh_hi_i[10:9];
+  // Eight 8-bit coarse shifter byte slices, each with its own fill bit and amt[5:3] copy
+  wire [1:0] sh_a34 [0:7];
+  assign sh_a34[0] = src2_sh_hi_i[1:0];
+  assign sh_a34[1] = src2_sh_hi_i[4:3];
+  assign sh_a34[2] = src2_sh_hi_i[7:6];
+  assign sh_a34[3] = src2_sh_hi_i[10:9];
+  assign sh_a34[4] = src2_sh_hi_i[13:12];
+  assign sh_a34[5] = src2_sh_hi_i[16:15];
+  assign sh_a34[6] = src2_sh_hi_i[19:18];
+  assign sh_a34[7] = src2_sh_hi_i[22:21];
 
-  reg [15:0] sh_l_lo_0, sh_r_lo_0, sh_r_hi_0;
-  reg [15:0] sh_l_lo_1, sh_r_lo_1, sh_r_hi_1;
-  reg [15:0] sh_l_lo_2, sh_l_hi_2, sh_r_lo_2;
-  reg [15:0] sh_l_lo_3, sh_l_hi_3, sh_r_lo_3;
+  reg [7:0] sh_l_lo_0, sh_l_lo_1, sh_l_lo_2, sh_l_lo_3, sh_l_lo_4, sh_l_lo_5, sh_l_lo_6, sh_l_lo_7;
+  reg [7:0] sh_l_hi_4, sh_l_hi_5, sh_l_hi_6, sh_l_hi_7;
+  reg [7:0] sh_r_lo_0, sh_r_lo_1, sh_r_lo_2, sh_r_lo_3, sh_r_lo_4, sh_r_lo_5, sh_r_lo_6, sh_r_lo_7;
+  reg [7:0] sh_r_hi_0, sh_r_hi_1, sh_r_hi_2, sh_r_hi_3;
 
   always @(*) begin
-    case (sh_a34_0)
-      2'd0: begin sh_l_lo_0 = src1_b_i[15:0];          sh_r_lo_0 = src1_b_i[15:0];  sh_r_hi_0 = src1_b_i[47:32];                     end
-      2'd1: begin sh_l_lo_0 = {src1_b_i[7:0], 8'd0};   sh_r_lo_0 = src1_b_i[23:8];  sh_r_hi_0 = src1_b_i[55:40];                     end
-      2'd2: begin sh_l_lo_0 = 16'd0;                   sh_r_lo_0 = src1_b_i[31:16]; sh_r_hi_0 = src1_b_i[63:48];                     end
-      2'd3: begin sh_l_lo_0 = 16'd0;                   sh_r_lo_0 = src1_b_i[39:24]; sh_r_hi_0 = {{8{sh_fill_s1_g[0]}}, src1_b_i[63:56]}; end
+    case (sh_a34[0])
+      2'd0: begin sh_l_lo_0 = src1_b_i[7:0];   sh_r_lo_0 = src1_b_i[7:0];   sh_r_hi_0 = src1_b_i[39:32];          end
+      2'd1: begin sh_l_lo_0 = 8'd0;            sh_r_lo_0 = src1_b_i[15:8];  sh_r_hi_0 = src1_b_i[47:40];          end
+      2'd2: begin sh_l_lo_0 = 8'd0;            sh_r_lo_0 = src1_b_i[23:16]; sh_r_hi_0 = src1_b_i[55:48];          end
+      2'd3: begin sh_l_lo_0 = 8'd0;            sh_r_lo_0 = src1_b_i[31:24]; sh_r_hi_0 = src1_b_i[63:56];          end
     endcase
-    case (sh_a34_1)
-      2'd0: begin sh_l_lo_1 = src1_b_i[31:16];         sh_r_lo_1 = src1_b_i[31:16]; sh_r_hi_1 = src1_b_i[63:48];                     end
-      2'd1: begin sh_l_lo_1 = src1_b_i[23:8];          sh_r_lo_1 = src1_b_i[39:24]; sh_r_hi_1 = {{8{sh_fill_s1_g[1]}}, src1_b_i[63:56]}; end
-      2'd2: begin sh_l_lo_1 = src1_b_i[15:0];          sh_r_lo_1 = src1_b_i[47:32]; sh_r_hi_1 = {16{sh_fill_s1_g[1]}};               end
-      2'd3: begin sh_l_lo_1 = {src1_b_i[7:0], 8'd0};   sh_r_lo_1 = src1_b_i[55:40]; sh_r_hi_1 = {16{sh_fill_s1_g[1]}};               end
+    case (sh_a34[1])
+      2'd0: begin sh_l_lo_1 = src1_b_i[15:8];  sh_r_lo_1 = src1_b_i[15:8];  sh_r_hi_1 = src1_b_i[47:40];          end
+      2'd1: begin sh_l_lo_1 = src1_b_i[7:0];   sh_r_lo_1 = src1_b_i[23:16]; sh_r_hi_1 = src1_b_i[55:48];          end
+      2'd2: begin sh_l_lo_1 = 8'd0;            sh_r_lo_1 = src1_b_i[31:24]; sh_r_hi_1 = src1_b_i[63:56];          end
+      2'd3: begin sh_l_lo_1 = 8'd0;            sh_r_lo_1 = src1_b_i[39:32]; sh_r_hi_1 = {8{sh_fill_s1_g[1]}};     end
     endcase
-    case (sh_a34_2)
-      2'd0: begin sh_l_lo_2 = src1_b_i[47:32]; sh_l_hi_2 = src1_b_i[15:0];        sh_r_lo_2 = src1_b_i[47:32];                       end
-      2'd1: begin sh_l_lo_2 = src1_b_i[39:24]; sh_l_hi_2 = {src1_b_i[7:0], 8'd0}; sh_r_lo_2 = src1_b_i[55:40];                       end
-      2'd2: begin sh_l_lo_2 = src1_b_i[31:16]; sh_l_hi_2 = 16'd0;                 sh_r_lo_2 = src1_b_i[63:48];                       end
-      2'd3: begin sh_l_lo_2 = src1_b_i[23:8];  sh_l_hi_2 = 16'd0;                 sh_r_lo_2 = {{8{sh_fill_s1_g[2]}}, src1_b_i[63:56]}; end
+    case (sh_a34[2])
+      2'd0: begin sh_l_lo_2 = src1_b_i[23:16]; sh_r_lo_2 = src1_b_i[23:16]; sh_r_hi_2 = src1_b_i[55:48];          end
+      2'd1: begin sh_l_lo_2 = src1_b_i[15:8];  sh_r_lo_2 = src1_b_i[31:24]; sh_r_hi_2 = src1_b_i[63:56];          end
+      2'd2: begin sh_l_lo_2 = src1_b_i[7:0];   sh_r_lo_2 = src1_b_i[39:32]; sh_r_hi_2 = {8{sh_fill_s1_g[2]}};     end
+      2'd3: begin sh_l_lo_2 = 8'd0;            sh_r_lo_2 = src1_b_i[47:40]; sh_r_hi_2 = {8{sh_fill_s1_g[2]}};     end
     endcase
-    case (sh_a34_3)
-      2'd0: begin sh_l_lo_3 = src1_b_i[63:48]; sh_l_hi_3 = src1_b_i[31:16];       sh_r_lo_3 = src1_b_i[63:48];                       end
-      2'd1: begin sh_l_lo_3 = src1_b_i[55:40]; sh_l_hi_3 = src1_b_i[23:8];        sh_r_lo_3 = {{8{sh_fill_s1_g[3]}}, src1_b_i[63:56]}; end
-      2'd2: begin sh_l_lo_3 = src1_b_i[47:32]; sh_l_hi_3 = src1_b_i[15:0];        sh_r_lo_3 = {16{sh_fill_s1_g[3]}};                 end
-      2'd3: begin sh_l_lo_3 = src1_b_i[39:24]; sh_l_hi_3 = {src1_b_i[7:0], 8'd0}; sh_r_lo_3 = {16{sh_fill_s1_g[3]}};                 end
+    case (sh_a34[3])
+      2'd0: begin sh_l_lo_3 = src1_b_i[31:24]; sh_r_lo_3 = src1_b_i[31:24]; sh_r_hi_3 = src1_b_i[63:56];          end
+      2'd1: begin sh_l_lo_3 = src1_b_i[23:16]; sh_r_lo_3 = src1_b_i[39:32]; sh_r_hi_3 = {8{sh_fill_s1_g[3]}};     end
+      2'd2: begin sh_l_lo_3 = src1_b_i[15:8];  sh_r_lo_3 = src1_b_i[47:40]; sh_r_hi_3 = {8{sh_fill_s1_g[3]}};     end
+      2'd3: begin sh_l_lo_3 = src1_b_i[7:0];   sh_r_lo_3 = src1_b_i[55:48]; sh_r_hi_3 = {8{sh_fill_s1_g[3]}};     end
+    endcase
+    case (sh_a34[4])
+      2'd0: begin sh_l_lo_4 = src1_b_i[39:32]; sh_l_hi_4 = src1_b_i[7:0];   sh_r_lo_4 = src1_b_i[39:32];          end
+      2'd1: begin sh_l_lo_4 = src1_b_i[31:24]; sh_l_hi_4 = 8'd0;            sh_r_lo_4 = src1_b_i[47:40];          end
+      2'd2: begin sh_l_lo_4 = src1_b_i[23:16]; sh_l_hi_4 = 8'd0;            sh_r_lo_4 = src1_b_i[55:48];          end
+      2'd3: begin sh_l_lo_4 = src1_b_i[15:8];  sh_l_hi_4 = 8'd0;            sh_r_lo_4 = src1_b_i[63:56];          end
+    endcase
+    case (sh_a34[5])
+      2'd0: begin sh_l_lo_5 = src1_b_i[47:40]; sh_l_hi_5 = src1_b_i[15:8];  sh_r_lo_5 = src1_b_i[47:40];          end
+      2'd1: begin sh_l_lo_5 = src1_b_i[39:32]; sh_l_hi_5 = src1_b_i[7:0];   sh_r_lo_5 = src1_b_i[55:48];          end
+      2'd2: begin sh_l_lo_5 = src1_b_i[31:24]; sh_l_hi_5 = 8'd0;            sh_r_lo_5 = src1_b_i[63:56];          end
+      2'd3: begin sh_l_lo_5 = src1_b_i[23:16]; sh_l_hi_5 = 8'd0;            sh_r_lo_5 = {8{sh_fill_s1_g[5]}};     end
+    endcase
+    case (sh_a34[6])
+      2'd0: begin sh_l_lo_6 = src1_b_i[55:48]; sh_l_hi_6 = src1_b_i[23:16]; sh_r_lo_6 = src1_b_i[55:48];          end
+      2'd1: begin sh_l_lo_6 = src1_b_i[47:40]; sh_l_hi_6 = src1_b_i[15:8];  sh_r_lo_6 = src1_b_i[63:56];          end
+      2'd2: begin sh_l_lo_6 = src1_b_i[39:32]; sh_l_hi_6 = src1_b_i[7:0];   sh_r_lo_6 = {8{sh_fill_s1_g[6]}};     end
+      2'd3: begin sh_l_lo_6 = src1_b_i[31:24]; sh_l_hi_6 = 8'd0;            sh_r_lo_6 = {8{sh_fill_s1_g[6]}};     end
+    endcase
+    case (sh_a34[7])
+      2'd0: begin sh_l_lo_7 = src1_b_i[63:56]; sh_l_hi_7 = src1_b_i[31:24]; sh_r_lo_7 = src1_b_i[63:56];          end
+      2'd1: begin sh_l_lo_7 = src1_b_i[55:48]; sh_l_hi_7 = src1_b_i[23:16]; sh_r_lo_7 = {8{sh_fill_s1_g[7]}};     end
+      2'd2: begin sh_l_lo_7 = src1_b_i[47:40]; sh_l_hi_7 = src1_b_i[15:8];  sh_r_lo_7 = {8{sh_fill_s1_g[7]}};     end
+      2'd3: begin sh_l_lo_7 = src1_b_i[39:32]; sh_l_hi_7 = src1_b_i[7:0];   sh_r_lo_7 = {8{sh_fill_s1_g[7]}};     end
     endcase
   end
 
-  wire [15:0] sh_r_lo_w0 = {(is_word_i && (sh_a34_0 == 2'd3)) ? {8{sh_fill_s1_g[0]}} : sh_r_lo_0[15:8],
-                            sh_r_lo_0[7:0]};
-  wire [15:0] sh_r_lo_w1 = {(is_word_i && (sh_a34_1 != 2'd0)) ? {8{sh_fill_s1_g[1]}} : sh_r_lo_1[15:8],
-                            (is_word_i &&  sh_a34_1[1])       ? {8{sh_fill_s1_g[1]}} : sh_r_lo_1[7:0]};
-  wire [15:0] sh_l_lo_w2 = {(is_word_i && !sh_a34_2[1])       ? 8'd0 : sh_l_lo_2[15:8],
-                            (is_word_i && (sh_a34_2 == 2'd0)) ? 8'd0 : sh_l_lo_2[7:0]};
-  wire [15:0] sh_r_lo_w2 = is_word_i ? {16{sh_fill_s1_g[2]}} : sh_r_lo_2;
-  wire [15:0] sh_l_lo_w3 = {is_word_i                         ? 8'd0 : sh_l_lo_3[15:8],
-                            (is_word_i && (sh_a34_3 != 2'd3)) ? 8'd0 : sh_l_lo_3[7:0]};
-  wire [15:0] sh_r_lo_w3 = is_word_i ? {16{sh_fill_s1_g[3]}} : sh_r_lo_3;
+  wire [7:0] sh_r_lo_w1 = (is_word_i && (sh_a34[1] == 2'd3)) ? {8{sh_fill_s1_g[1]}} : sh_r_lo_1;
+  wire [7:0] sh_r_lo_w2 = (is_word_i &&  sh_a34[2][1])       ? {8{sh_fill_s1_g[2]}} : sh_r_lo_2;
+  wire [7:0] sh_r_lo_w3 = (is_word_i && (sh_a34[3] != 2'd0)) ? {8{sh_fill_s1_g[3]}} : sh_r_lo_3;
+  wire [7:0] sh_l_lo_w4 = (is_word_i && (sh_a34[4] == 2'd0)) ? 8'd0                 : sh_l_lo_4;
+  wire [7:0] sh_l_lo_w5 = (is_word_i && !sh_a34[5][1])       ? 8'd0                 : sh_l_lo_5;
+  wire [7:0] sh_l_lo_w6 = (is_word_i && (sh_a34[6] != 2'd3)) ? 8'd0                 : sh_l_lo_6;
+  wire [7:0] sh_l_lo_w7 =  is_word_i                         ? 8'd0                 : sh_l_lo_7;
+  wire [7:0] sh_r_lo_w4 =  is_word_i                         ? {8{sh_fill_s1_g[4]}} : sh_r_lo_4;
+  wire [7:0] sh_r_lo_w5 =  is_word_i                         ? {8{sh_fill_s1_g[5]}} : sh_r_lo_5;
+  wire [7:0] sh_r_lo_w6 =  is_word_i                         ? {8{sh_fill_s1_g[6]}} : sh_r_lo_6;
+  wire [7:0] sh_r_lo_w7 =  is_word_i                         ? {8{sh_fill_s1_g[7]}} : sh_r_lo_7;
 
   wire [XLEN-1:0] sh_coarse_s1 = {
-    shift_left ? (sh_amt5_g[3] ? sh_l_hi_3 : sh_l_lo_w3) : (sh_amt5_g[3] ? {16{sh_fill_s1_g[3]}} : sh_r_lo_w3),
-    shift_left ? (sh_amt5_g[2] ? sh_l_hi_2 : sh_l_lo_w2) : (sh_amt5_g[2] ? {16{sh_fill_s1_g[2]}} : sh_r_lo_w2),
-    shift_left ? (sh_amt5_g[1] ? 16'd0     : sh_l_lo_1)  : (sh_amt5_g[1] ? sh_r_hi_1             : sh_r_lo_w1),
-    shift_left ? (sh_amt5_g[0] ? 16'd0     : sh_l_lo_0)  : (sh_amt5_g[0] ? sh_r_hi_0             : sh_r_lo_w0)
+    shift_left ? (sh_amt5_g[7] ? sh_l_hi_7 : sh_l_lo_w7) : (sh_amt5_g[7] ? {8{sh_fill_s1_g[7]}} : sh_r_lo_w7),
+    shift_left ? (sh_amt5_g[6] ? sh_l_hi_6 : sh_l_lo_w6) : (sh_amt5_g[6] ? {8{sh_fill_s1_g[6]}} : sh_r_lo_w6),
+    shift_left ? (sh_amt5_g[5] ? sh_l_hi_5 : sh_l_lo_w5) : (sh_amt5_g[5] ? {8{sh_fill_s1_g[5]}} : sh_r_lo_w5),
+    shift_left ? (sh_amt5_g[4] ? sh_l_hi_4 : sh_l_lo_w4) : (sh_amt5_g[4] ? {8{sh_fill_s1_g[4]}} : sh_r_lo_w4),
+    shift_left ? (sh_amt5_g[3] ? 8'd0      : sh_l_lo_3)  : (sh_amt5_g[3] ? sh_r_hi_3            : sh_r_lo_w3),
+    shift_left ? (sh_amt5_g[2] ? 8'd0      : sh_l_lo_2)  : (sh_amt5_g[2] ? sh_r_hi_2            : sh_r_lo_w2),
+    shift_left ? (sh_amt5_g[1] ? 8'd0      : sh_l_lo_1)  : (sh_amt5_g[1] ? sh_r_hi_1            : sh_r_lo_w1),
+    shift_left ? (sh_amt5_g[0] ? 8'd0      : sh_l_lo_0)  : (sh_amt5_g[0] ? sh_r_hi_0            : sh_r_lo_0)
   };
 
   reg                        sh_busy_q;
@@ -227,10 +267,20 @@ module sukuna_int_eu #(
   wire mul_a_signed = (alu_op_i != `ALU_MULHU);
   wire mul_b_signed = (alu_op_i == `ALU_MUL) || (alu_op_i == `ALU_MULH);
 
-  wire [64:0] mul_a = mul_a_signed ? (is_word_i ? {{33{src1_b_i[31]}}, src1_b_i[31:0]} : {src1_b_i[XLEN-1], src1_b_i})
-                                   : (is_word_i ? {{33{1'b0}}, src1_b_i[31:0]} : {1'b0, src1_b_i});
-  wire [64:0] mul_b = mul_b_signed ? (is_word_i ? {{33{src2_b_i[31]}}, src2_b_i[31:0]} : {src2_b_i[XLEN-1], src2_b_i})
-                                   : (is_word_i ? {{33{1'b0}}, src2_b_i[31:0]} : {1'b0, src2_b_i});
+  wire [32:0] mul_a_hi33 = {
+    mul_a_signed ? (is_word_i ? {9{src1_mul_b31_i[3]}} : {src1_mul_i[XLEN-1], src1_mul_i[63:56]}) : (is_word_i ? 9'd0 : {1'b0, src1_mul_i[63:56]}),
+    mul_a_signed ? (is_word_i ? {8{src1_mul_b31_i[2]}} : src1_mul_i[55:48])                       : (is_word_i ? 8'd0 : src1_mul_i[55:48]),
+    mul_a_signed ? (is_word_i ? {8{src1_mul_b31_i[1]}} : src1_mul_i[47:40])                       : (is_word_i ? 8'd0 : src1_mul_i[47:40]),
+    mul_a_signed ? (is_word_i ? {8{src1_mul_b31_i[0]}} : src1_mul_i[39:32])                       : (is_word_i ? 8'd0 : src1_mul_i[39:32])
+  };
+  wire [32:0] mul_b_hi33 = {
+    mul_b_signed ? (is_word_i ? {9{src2_mul_b31_i[3]}} : {src2_b_i[XLEN-1], src2_b_i[63:56]}) : (is_word_i ? 9'd0 : {1'b0, src2_b_i[63:56]}),
+    mul_b_signed ? (is_word_i ? {8{src2_mul_b31_i[2]}} : src2_b_i[55:48])                     : (is_word_i ? 8'd0 : src2_b_i[55:48]),
+    mul_b_signed ? (is_word_i ? {8{src2_mul_b31_i[1]}} : src2_b_i[47:40])                     : (is_word_i ? 8'd0 : src2_b_i[47:40]),
+    mul_b_signed ? (is_word_i ? {8{src2_mul_b31_i[0]}} : src2_b_i[39:32])                     : (is_word_i ? 8'd0 : src2_b_i[39:32])
+  };
+  wire [64:0] mul_a = {mul_a_hi33, src1_mul_i[31:0]};
+  wire [64:0] mul_b = {mul_b_hi33, src2_b_i[31:0]};
 
   generate
     if (MUL_LAT >= 5) begin : gen_mul_split5
@@ -616,6 +666,11 @@ module sukuna_int_eu #(
     end
   end
 
+  wire [64:0] orig_mul_a = mul_a_signed ? (is_word_i ? {{33{src1_b_i[31]}}, src1_b_i[31:0]} : {src1_b_i[XLEN-1], src1_b_i})
+                                        : (is_word_i ? {{33{1'b0}}, src1_b_i[31:0]} : {1'b0, src1_b_i});
+  wire [64:0] orig_mul_b = mul_b_signed ? (is_word_i ? {{33{src2_b_i[31]}}, src2_b_i[31:0]} : {src2_b_i[XLEN-1], src2_b_i})
+                                        : (is_word_i ? {{33{1'b0}}, src2_b_i[31:0]} : {1'b0, src2_b_i});
+
   always @(posedge clk_i) begin
     if (rst_ni) begin
       if ((use_slow_wb !== orig_use_slow_wb) || (use_addsub_hi !== orig_use_addsub_hi) ||
@@ -625,17 +680,22 @@ module sukuna_int_eu #(
                  use_addw_hi, orig_use_addw_hi, use_addsub_lo, orig_use_addsub_lo);
         $fatal(1, "int_eu result mux select equivalence failed");
       end
+      if ((src1_mul_i !== src1_b_i) || (src1_mul_b31_i !== {4{src1_b_i[31]}}) ||
+          (src2_mul_b31_i !== {4{src2_b_i[31]}}) || (mul_a !== orig_mul_a) || (mul_b !== orig_mul_b)) begin
+        $display("ERROR [int_eu]: multiplier operand copy mismatch");
+        $fatal(1, "int_eu multiplier operand equivalence failed");
+      end
       if ((src1_sh_b31_i !== src1_b_i[31]) || (src2_sh_lo_i !== src2_b_i[2:0]) ||
-          (src2_sh_hi_i !== {4{orig_effective_shamt[5:3]}})) begin
+          (src2_sh_hi_i !== {8{orig_effective_shamt[5:3]}})) begin
         $display("ERROR [int_eu]: shifter control input mismatch b31=%b/%b lo=%b/%b hi=%b/%b",
                  src1_sh_b31_i, src1_b_i[31], src2_sh_lo_i, src2_b_i[2:0],
-                 src2_sh_hi_i, {4{orig_effective_shamt[5:3]}});
+                 src2_sh_hi_i, {8{orig_effective_shamt[5:3]}});
         $fatal(1, "int_eu shifter control input equivalence failed");
       end
-      if ((sh_fill_s1_g !== {4{orig_sh_fill_s1}}) || (sh_amt5_g !== {4{orig_effective_shamt[5]}}) ||
+      if ((sh_fill_s1_g !== {8{orig_sh_fill_s1}}) || (sh_amt5_g !== {8{orig_effective_shamt[5]}}) ||
           (sh_coarse_s1 !== orig_sh_coarse_s1)) begin
         $display("ERROR [int_eu]: shifter coarse mismatch fill=%b/%b amt5=%b/%b res=%016h exp=%016h",
-                 sh_fill_s1_g, {4{orig_sh_fill_s1}}, sh_amt5_g, {4{orig_effective_shamt[5]}},
+                 sh_fill_s1_g, {8{orig_sh_fill_s1}}, sh_amt5_g, {8{orig_effective_shamt[5]}},
                  sh_coarse_s1, orig_sh_coarse_s1);
         $fatal(1, "int_eu shifter coarse equivalence failed");
       end
