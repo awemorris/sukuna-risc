@@ -315,11 +315,11 @@ EX メモリストール   Load-Use ハザード       単一イシュー片肺 
   - 先行 MA が例外を起こした場合、後続の命令はすべて無効化（スクワッシュ）する。
 
 #### パターン 5：共有 EX (FP / SIMD) のビジーストール
-- **原因**: 他の core が共有 FP/SIMD ユニットを使用中、または CFP-EU1（除算 FDIV / 平方根 FSQRT 等の可変長多サイクル）が演算中の場合。
+- **原因**: 結果がまだ出ていない FP の命令の結果を使う命令、GPR に書く FP の演算、FP の待ち場所の空き待ち。
   - ※RVV / SIMD は未実装。
 - **制御挙動**:
-  - 共有アービターがビジーを通知。
-  - 当該 core の **ID1/ID2/ID3 でイシュー保留ストール**をかけ、共有ユニットが空くまで待機（専用INT/MAには波及しない）。
+  - FPR に書く FP の演算は待ち場所に入って EX を出る。後ろの命令は、その結果を使わなければ先に進む（§9.1）。
+  - GPR に書く FP の演算は、EX で FPU の応答を待つ。
 
 #### パターン 6：分岐予測ミス / トラップによる「全段フラッシュ (Pipeline Clear)」
 - **原因**: 分岐命令の予測失敗、または ECALL / 外部割り込みの発生。
@@ -623,19 +623,40 @@ DMA（GPU / Ethernet / SDXC 等、AXI4 経由で DDR4 に直接アクセスし�
 
 ## 9. RV64FD 完全 IEEE-754 準拠共有 FPU
 
-UltraScale+ 版 2-Hart 共有 FPU（`sukuna_fp_unit.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）は、**全 RV64FD 命令**について IEEE-754-2008 / RISC-V RV64FD 仕様に完全準拠しています（全 5 丸めモード `RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`、不正 `rm >= 5` トラップ、`.S` 厳格 NaN-boxing、正規 qNaN、非正規化数入出力、after-rounding tininess 判定、および 5 種 `fflags` [`NV/DZ/OF/UF/NX`] の `fcsr` 累積）：
+UltraScale+ 版の全 hart 共有の FPU（`sukuna_fp_pipe.v`）および FPR（`sukuna_fregfile.v`, 1W3R `am_ram_dist` LUTRAM）は、**全 RV64FD 命令**について IEEE-754-2008 / RISC-V RV64FD 仕様に完全準拠しています（全 5 丸めモード `RNE/RTZ/RDN/RUP/RMM` + 動的 `rm=3'b111`→`fcsr.frm`、不正 `rm >= 5` トラップ、`.S` 厳格 NaN-boxing、正規 qNaN、非正規化数入出力、after-rounding tininess 判定、および 5 種 `fflags` [`NV/DZ/OF/UF/NX`] の `fcsr` 累積）：
 
-- **FMA / FADD / FSUB / FMUL (`.S`/`.D`, 20 サイクル @ `MUL_LAT=5`)**:
-  - `FADD`/`FSUB`（`a * 1.0 ± b`）および `FMUL`（`a * b + (sign(a)^sign(b))*0.0`）を既存の 4-DSP 53×53 `am_mul`（全 106-bit 積保持）共用 IEEE-754 単一丸め FMA データパスへ統合し、追加 DSP ゼロで全特殊値・符号付きゼロ・丸めモード・`fflags` を完全準拠化。
-- **FDIV (`.S`: 36 サイクル / `.D`: 65 サイクル) & FSQRT (`.S`: 32 サイクル / `.D`: 61 サイクル)**:
-  - 共有 2 段 `norm53` 非正規化正規化器＋1-bit/cycle 回復型除算/開平 FSM＋共有 3 段 IEEE-754 丸め/パック器により、非正規化数入出力・剰余スティッキー・`DZ`/`NV`/`OF`/`UF`/`NX` を完全準拠化（追加 DSP ゼロ）。
-- **FCVT (`FCVT.D.S`: 2 サイクル, `FCVT.S.D`: 6 サイクル, `FCVT.W/WU/L/LU.S/D`: 6 サイクル, `FCVT.S/D.W/WU/L/LU`: 7 サイクル)**:
-  - `FCVT.D.S` は SP 非正規化数の正規化・正規 qNaN・sNaN `NV` に対応。
-  - `FCVT.S.D`・`FCVT.fp.int` は共有 3 段 IEEE-754 丸め器へ接続し全 5 丸めモードと `OF/UF/NX/NV` に対応。
-  - `FCVT.int.fp` は 65-bit スティッキー収集右シフト・全 5 丸めモード・RISC-V 飽和クランプ（`-0` への丸め時の符号なし変換合法性含む）・`NV`/`NX` に対応。
-- **FMIN/FMAX & FEQ/FLT/FLE (`.S`/`.D`, 2 サイクル) / FSGNJ & FCLASS & FMV (1 サイクル)**:
-  - `FMIN`/`FMAX` は `-0.0 < +0.0`・双方 NaN 時の正規 qNaN・sNaN のみ `NV` に対応。`FEQ` は sNaN のみ `NV`、`FLT`/`FLE` は全 NaN で `NV`。`FMV.X.W` を除く全 `.S` 命令で厳格 NaN-boxing を実施。
-- **特権・状態連動**: `mstatus.FS == 2'b00` では全 FP 命令が Illegal Instruction（cause 2）トラップし、正常コミット時は `mstatus.FS = 2'b11`（Dirty, `SD=1`）と `fcsr.fflags` を更新します（直後の 0-NOP `csrr mstatus/fflags` に対しても WB コミット同期待ちにより最新値を保証）。
+FPU は 1 サイクルに 1 命令を hart の順番（round robin）で受けるパイプラインです。止まりも取り消しも無く、受けた命令は決まったサイクル数の後に応答を返します（受けたサイクルを 0 とする長さは `sukuna_fp_len.v`）。
+
+| 命令 | 長さ（サイクル） |
+| :--- | :---: |
+| `FMV.X.W/D`, `FMV.W/D.X`, `FSGNJ/N/X`, `FCLASS` | 2 |
+| `FEQ`, `FLT`, `FLE` | 3 |
+| `FMIN`, `FMAX`, `FCVT.D.S` | 5 |
+| `FCVT.S.D` | 6 |
+| `FCVT.W/WU/L/LU.S/D` | 6 |
+| `FCVT.S/D.W/WU/L/LU` | 7 |
+| `FADD`, `FSUB`, `FMUL`, `FMADD`, `FMSUB`, `FNMSUB`, `FNMADD` | 17 |
+| `FDIV`（`.S` / `.D`） | 34 / 63 |
+| `FSQRT`（`.S` / `.D`） | 33 / 62 |
+
+- `FADD`/`FSUB`（`a * 1.0 ± b`）と `FMUL`（`a * b + (sign(a)^sign(b))*0.0`）は、53×53 の乗算（106 bit の積を保持）を使う単一丸めの FMA のデータパスを通ります。
+- 丸めをする命令は、出口の 3 段の丸め器を共有します。除算と平方根はパイプラインの脇で 1 つずつ進み、残り 17 サイクルで FMA の出口の枠を取ります。
+- `FMIN`/`FMAX` は `-0.0 < +0.0`、双方 NaN の時は正規 qNaN、sNaN の時だけ `NV`。`FEQ` は sNaN の時だけ `NV`、`FLT`/`FLE` は全ての NaN で `NV`。`FMV.X.W` を除く全ての `.S` の命令で厳格な NaN-boxing の確認をします。
+- **特権・状態連動**: `mstatus.FS == 2'b00` では全 FP 命令が Illegal Instruction（cause 2）トラップします。`mstatus.FS = 2'b11`（Dirty, `SD=1`）にするのは、FPR に書く演算を数えた時、FP のロードが FPR に書く時、GPR に書く FP の演算がフラグを立てて commit する時、`fflags`/`frm`/`fcsr` への CSR の書き込みの時です。`fcsr.fflags` は結果を受けたサイクルに足します。CSR の命令は先行する FP の命令を待つので、直後の `csrr` でも新しい値が読めます。
+
+### 9.1 FP の演算の追い越し
+
+- **FPR に書く演算**（FMV.W/D.X、FSGNJ、FMIN/MAX、FCVT の FPR 行き、四則、積和、平方根）は、EX を出て hart ごとの 2 個の待ち場所に入ります。先行するメモリアクセスが例外を起こさないと分かった時に確定し、確定した物だけを FPU に出します。確定していない物は trap で捨てます。確定した時に `minstret` に数えます。trap は確定した物を取り消しません。
+- **pending の印**: 待ち場所か FPU に書き手の居る FP レジスタには印が付きます。後ろの命令が印の付いたレジスタを源か書き先にする時は、ID で調べて EX の入口の FF で待ちます。応答のサイクルの次のサイクルには、値は結果のレジスタ（R）から直接使えます。印に当たらない命令は、FP の演算を追い越して進みます。
+- **結果の書き込み**: 応答は R に受け、次のサイクルに FPR に書きます。
+- **FPR の書き込み口は 1 つ**（R と lane 1 の FP のロード）。重なる時はロードが譲ります。
+  - EX の FP のロードは、4 サイクル先に FPU が書くと分かっていれば待ちます。
+  - MA で応答が来た FP のロードは、FPU の書き込みと重なる間は保持します（非キャッシュのロードの要求は繰り返しません）。
+  - 再実行する FP のロードは、重なる時は L1D への要求を 1 回見送ります。
+  - 長さ 2 の演算は、FP のロードが S1 に居る間は出しません。出せなかった次は FP のロードを 1 サイクル待たせ、演算が負け続けないようにします。
+- **GPR に書く演算**（FMV.X、FCVT の整数行き、比較、FCLASS）は EX で応答を待ち、今までどおり WB で commit します。
+- **CSR**: `fflags`・`fcsr` の命令は、pending の印が無くなり、フラグを足し終わるまで待ちます。全ての CSR の命令は、数えていない FP の演算が無くなるまで待ちます。
+- 待ちは EX の停止の条件を増やさず、ロードの待ちと同じ FF（`lu_wait_any_q`）にまとめます。
 
 ---
 
