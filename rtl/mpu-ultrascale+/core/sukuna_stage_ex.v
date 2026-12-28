@@ -1209,7 +1209,7 @@ module sukuna_stage_ex #(
   wire other_ex_stall    = fp_busy || non_eu_stall;
 
   wire ma_pipe_stall_l1i = ma_hold_l1i || (ex_has_ma_i && !ma_accept_rdy_l1i);
-  (* keep = "true" *) wire stall_early_eu_l1i = stall_early || wb_hold_l1i || int_busy || fp_busy;
+  (* keep = "true" *) wire stall_early_eu_l1i = stall_early || wb_hold_l1i || stall_unit_busy;
   (* keep = "true" *) wire stall_ma_pipe_l1i  = ma_pipe_stall_l1i;
   (* keep = "true", max_fanout = 64 *) wire ex_stall_n_int =
       !(stall_early_eu_l1i || (stall_on_busy && ma_busy_l1i) ||
