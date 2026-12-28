@@ -1135,15 +1135,23 @@ module sukuna_stage_ex #(
   wire       id_wait_entry_any = |id_wait_entry_i;
 
   wire sys_ma_stall      = sys_ma_stall_f;
-  assign non_eu_stall    = lu_wait_any_q || wb_hold || non_ma_wait_f || ma_pipe_stall_f || ma_serial_stall_f ||
-                           irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
+  // The stall classes above with the state of the MA pipe taken out: ma_busy
+  // comes last, so it meets the other terms in the last LUT only
+  (* keep = "true" *) wire stall_on_busy = ex_waits_ma_i || dyn_exc_fast || br_misal_fast || ex_is_serial_ma_i ||
+                                           ex_sys_or_id_exc_i || (ex_valid_i && interrupt_pending_i);
+  (* keep = "true" *) wire stall_early =
+      lu_wait_any_q || wb_hold || csr_stall_f ||
+      (ex_is_serial_ma_i && (ma_out_valid || !l1d_sbuf_empty_i)) ||
+      ((ex_sys_or_id_exc_i || dyn_exc_fast || br_misal_fast) &&
+       (ma_out_valid || !l1d_sbuf_empty_i || (is_fp_op_q && int_out_valid) || sys_csr_wen_q)) ||
+      (ex_valid_i && interrupt_pending_i && (ma_out_valid || wb_l0_pending_q || wb_sys_in_flight));
+  (* keep = "true" *) wire stall_ma_pipe = ma_pipe_stall_f;
+  assign non_eu_stall    = stall_early || (stall_on_busy && ma_busy) || stall_ma_pipe;
   wire other_ex_stall    = fp_busy || non_eu_stall;
 
-  wire stall_grp_a = int_busy || fp_busy || lu_wait_any_q || wb_hold || non_ma_wait_f || ma_pipe_stall_f;
-  wire stall_grp_b = ma_serial_stall_f || irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
-  (* keep = "true", max_fanout = 64 *) wire ex_stall_n_int = !(stall_grp_a || stall_grp_b);
+  (* keep = "true", max_fanout = 64 *) wire ex_stall_n_int = !(int_busy || other_ex_stall);
 
-  assign ex_stall_o   = stall_grp_a || stall_grp_b;
+  assign ex_stall_o   = int_busy || other_ex_stall;
   assign ex_stall_n_o = ex_stall_n_int;
   assign int_freeze   = !int_busy && other_ex_stall;
   assign ex_freeze    = int_busy || other_ex_stall;
@@ -1368,18 +1376,17 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
   // WB lane-0 destination: the choice between the held, system or FP and integer
   // destinations is made from their next values, so that WB reads a flip-flop.
-  // The stall arrives last, so both of its cases are complete before it selects
-  // between them. A held result (wb_hold) is a stall, hence a frozen case
-  wire       wb_hold_cap_next = !trap_flush_i && wb_hold;
+  // The stall and the trap flush arrive last, so all four cases are complete
+  // before they select. A held result (wb_hold) is a stall, hence a frozen case
   wire       sys_was_l0_new   = is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
-  wire       rd_go_sys = !flush_i && (int_busy ? sys_was_l0_q : sys_was_l0_new);
-  wire       rd_go_fp  = !flush_i && (int_busy ? is_fp_op_q   : is_fp_op);
-  wire [4:0] rd_int_frz = int_busy ? int_out_rd_next : int_out_rd;
-  (* keep = "true" *) wire [4:0] rd_next_go  = (rd_go_sys || rd_go_fp) ? m_rd : int_out_rd_next;
-  (* keep = "true" *) wire [4:0] rd_next_frz = wb_hold_cap_next ? (wb_hold_cap_q ? wb_hold_rd_q : int_out_rd) :
-                                               flush_i          ? rd_int_frz     :
-                                               (sys_was_l0_q || is_fp_op_q) ? m_rd : rd_int_frz;
-  wire [4:0] wb_rd_next = other_ex_stall ? rd_next_frz : rd_next_go;
+  wire       rd_go_m  = !flush_pipe_i && (int_busy ? (sys_was_l0_q || is_fp_op_q) : (sys_was_l0_new || is_fp_op));
+  wire       rd_frz_m = !flush_pipe_i && (sys_was_l0_q || is_fp_op_q);
+  (* keep = "true" *) wire [4:0] rd_int_frz  = int_busy ? int_out_rd_next : int_out_rd;
+  (* keep = "true" *) wire [4:0] rd_next_go  = rd_go_m ? m_rd : int_out_rd_next;
+  (* keep = "true" *) wire [4:0] rd_next_frz = wb_hold ? (wb_hold_cap_q ? wb_hold_rd_q : int_out_rd) :
+                                               rd_frz_m ? m_rd : rd_int_frz;
+  wire [4:0] wb_rd_next = trap_flush_i ? (other_ex_stall ? rd_int_frz  : int_out_rd_next) :
+                                         (other_ex_stall ? rd_next_frz : rd_next_go);
 
   // Two copies: one addresses the register files, one feeds the ID compares
   (* dont_touch = "true" *) reg [4:0] wb_rd_q;

@@ -209,8 +209,8 @@ module sukuna_fp_pipe #(
   // --------------------------------------------------------------------------
   // Per hart, before the selection: the NaN-box of each operand and whether the
   // first operand is read as single precision (FCVT.S.D and FCVT.D.S read the
-  // other format than they write).
-  wire [NUM_HARTS-1:0] box_a_h, box_b_h, box_c_h, src_sp_h;
+  // other format than they write), and the operations that place the operands.
+  wire [NUM_HARTS-1:0] box_a_h, box_b_h, box_c_h, src_sp_h, fmul_h, addsub_h;
   generate
     for (gh = 0; gh < NUM_HARTS; gh = gh + 1) begin : g_box
       wire [4:0] op5_h = req_funct7_i[gh*7 + 2 +: 5];
@@ -219,6 +219,8 @@ module sukuna_fp_pipe #(
       assign box_b_h[gh]  = &req_fpr2_i[gh*XLEN + 32 +: 32];
       assign box_c_h[gh]  = &req_fpr3_i[gh*XLEN + 32 +: 32];
       assign src_sp_h[gh] = (op5_h == 5'b01000) ? !sp_h : sp_h;
+      assign fmul_h[gh]   = (op5_h == 5'b00010);
+      assign addsub_h[gh] = (op5_h[4:1] == 4'b0000);
     end
   endgenerate
 
@@ -261,8 +263,8 @@ module sukuna_fp_pipe #(
   wire [4:0] op5   = w_funct7[6:2];
   wire       is_sp = (w_funct7[1:0] == 2'b00); // 00: .S, 01: .D
 
-  wire is_fmul       = (op5 == 5'b00010);
-  wire is_addsub_op  = (op5 == 5'b00000) || (op5 == 5'b00001);
+  wire is_fmul       = |(win_c & fmul_h);
+  wire is_addsub_op  = |(win_c & addsub_h);
   wire src_is_sp     = |(win_c & src_sp_h);
   wire a_boxed       = |(win_c & box_a_h);
   wire b_boxed       = |(win_c & box_b_h);

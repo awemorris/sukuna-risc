@@ -586,23 +586,24 @@ module sukuna_stage_id #(
   wire       d0_ovl_stat  = issue_s0 && d0_int_en && !d0_is_fp && !d0_is_sys && !d0_has_exc && !d0_slow_int;
   wire       d1_ovl_stat  = issue_s1 && d1_int_en && !d1_is_fp && !d1_is_sys && !d1_has_exc && !d1_slow_int;
 
-  wire next_ex_valid         = if2_slot1_is_older_i ? issue_s1 : issue_s0;
-  wire next_ex_has_ma        = next_ma_en_l0 || next_ma_en_l1;
-  wire next_ex_is_serial_ma  = (next_ma_en_l0 && d0_amo_cbo) || (next_ma_en_l1 && d1_amo_cbo);
-  wire next_ex_is_csr        = next_ex_valid && (if2_slot1_is_older_i ? d1_is_csr : d0_is_csr);
-  wire next_ex_sys_or_id_exc = next_ex_valid && (if2_slot1_is_older_i ? (d1_is_sys || d1_has_exc) : (d0_is_sys || d0_has_exc));
+  // Kept: the EX stall arrives later than these and selects them in the last LUT
+  (* keep = "true" *) wire next_ex_valid         = if2_slot1_is_older_i ? issue_s1 : issue_s0;
+  (* keep = "true" *) wire next_ex_has_ma        = next_ma_en_l0 || next_ma_en_l1;
+  (* keep = "true" *) wire next_ex_is_serial_ma  = (next_ma_en_l0 && d0_amo_cbo) || (next_ma_en_l1 && d1_amo_cbo);
+  (* keep = "true" *) wire next_ex_is_csr        = next_ex_valid && (if2_slot1_is_older_i ? d1_is_csr : d0_is_csr);
+  (* keep = "true" *) wire next_ex_sys_or_id_exc = next_ex_valid && (if2_slot1_is_older_i ? (d1_is_sys || d1_has_exc) : (d0_is_sys || d0_has_exc));
   // An FP operation that writes an FP register does not wait for MA: it is
   // queued and confirmed when the older accesses cannot fault any more.  One
   // that traps in ID waits with the other traps (next_ex_sys_or_id_exc)
-  wire next_ex_waits_ma        = next_ex_valid && !wide_fp_op &&
+  (* keep = "true" *) wire next_ex_waits_ma        = next_ex_valid && !wide_fp_op &&
                                  (if2_slot1_is_older_i ? (!d1_ma_only && !d1_ovl_stat) : (!d0_ma_only && !d0_ovl_stat));
-  wire next_ex_fp_int          = next_ex_valid && next_m_fp_int;
+  (* keep = "true" *) wire next_ex_fp_int          = next_ex_valid && next_m_fp_int;
   wire [11:0] next_m_csr       = if2_slot1_is_older_i ? d1_csr_addr : d0_csr_addr;
-  wire next_ex_fflags_csr      = next_ex_is_csr && ((next_m_csr == 12'h001) || (next_m_csr == 12'h003));
-  wire next_ex_br_or_jal_imm1  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jal_imm1 : d0_br_or_jal_imm1);
-  wire next_ex_is_jalr         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jalr : d0_is_jalr);
-  wire next_ex_is_jump         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jump : d0_is_jump);
-  wire next_ex_ext_wb          = next_ex_is_csr || next_ex_is_jump;
+  (* keep = "true" *) wire next_ex_fflags_csr      = next_ex_is_csr && ((next_m_csr == 12'h001) || (next_m_csr == 12'h003));
+  (* keep = "true" *) wire next_ex_br_or_jal_imm1  = next_ex_valid && (if2_slot1_is_older_i ? d1_br_or_jal_imm1 : d0_br_or_jal_imm1);
+  (* keep = "true" *) wire next_ex_is_jalr         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jalr : d0_is_jalr);
+  (* keep = "true" *) wire next_ex_is_jump         = next_ex_valid && (if2_slot1_is_older_i ? d1_is_jump : d0_is_jump);
+  (* keep = "true" *) wire next_ex_ext_wb          = next_ex_is_csr || next_ex_is_jump;
 
   // Main-pipe ALU result-mux select bits decoded before the EX boundary
   wire [4:0] next_m_alu_op     = if2_slot1_is_older_i ? d1_alu_op  : d0_alu_op;
