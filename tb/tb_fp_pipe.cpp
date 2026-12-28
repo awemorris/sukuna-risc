@@ -15,6 +15,8 @@
 //   +seed=N
 //   +classes=MASK   instruction classes (bit = class below) to issue
 //   +nodata         do not compare results and flags
+//   +block=N        refuse the request of each hart in N percent of the cycles
+//                   (req_block_i); a refused request must not be taken
 //   +break=N        flip one bit of the N-th result of the device under test
 //   +breakin=N      give the device under test one flipped operand bit, in the
 //                   first instruction from the N-th where the bit changes the
@@ -390,6 +392,7 @@ struct Resp {
 
 struct Dut {
   virtual ~Dut() {}
+  unsigned block = 0;       // req_block_i of this cycle, one bit per hart
   // Set the requests of one cycle and evaluate the combinational outputs.
   virtual void drive(const bool *valid, const Insn *req) = 0;
   virtual unsigned ready() = 0;
@@ -415,6 +418,7 @@ struct RefDut : Dut {
         int h = (rr + i) % NH;
         if (valid[h]) win = h;
       }
+      if (win >= 0 && (block & (1u << win))) win = -1;
     }
     u->valid_i = win >= 0;
     if (win >= 0) {
@@ -459,6 +463,7 @@ struct PipeDut : Dut {
   PipeDut() : u(new Vfp_pipe_top) {
     u->rst_ni = 0;
     u->req_valid_i = 0;
+    u->req_block_i = 0;
     for (int i = 0; i < 4; ++i) { u->clk_i = 0; u->eval(); u->clk_i = 1; u->eval(); }
     u->rst_ni = 1;
     u->clk_i = 0; u->eval();
@@ -483,6 +488,7 @@ struct PipeDut : Dut {
       set64(u->req_gpr1_i, h, req[h].g);
     }
     u->req_valid_i = v;
+    u->req_block_i = block;
     u->req_rd_i = rd;
     u->req_funct7_i = f7;
     u->req_funct3_i = f3;
@@ -523,6 +529,7 @@ struct Opts {
   std::string dut = "pipe", mode = "rand";
   uint64_t count = 100000, per = 200, seed = 1, brk = 0, brkin = 0;
   unsigned classes = 0xff;
+  unsigned block = 0;
   bool nodata = false;
 };
 
@@ -538,7 +545,9 @@ constexpr int NHIST = 128;
 
 struct Bench {
   Opts o;
-  Rng rng, gap;
+  Rng rng, gap, blk;
+  uint64_t blocked = 0;    // requests refused by req_block_i
+  int turn = 0;            // the hart first in turn order
   Golden gold;
   Dut *dut = nullptr;
   uint64_t cycle = 0, issued = 0, accepted = 0, retired = 0, errors = 0, last_progress = 0;
@@ -681,6 +690,7 @@ struct Bench {
     if (!dut) die("unknown +dut");
     rng.s = o.seed * 0x100000001b3ull + 17;
     gap.s = o.seed * 0x9e3779b1ull + 5;
+    blk.s = o.seed * 0x2545f4914f6cdd1dull + 11;
 
     bool valid[NH] = {};
     Insn req[NH] = {};
@@ -714,6 +724,9 @@ struct Bench {
         wait[h] = 0;
       }
 
+      dut->block = 0;
+      for (int h = 0; h < NH; ++h)
+        if (blk.pct(o.block)) dut->block |= 1u << h;
       dut->drive(valid, given);
       for (int h = 0; h < NH; ++h)
         if (dut->is_pipe() && valid[h] && dut->len(h) != 1u << OPS[req[h].op].cls)
@@ -723,6 +736,16 @@ struct Bench {
       bool busy_want = dut->is_pipe() && div_exit > cycle;
       if (dut->is_pipe() && r.div_busy != busy_want) die("div_busy is wrong");
       check_resp(r);
+
+      for (int h = 0; h < NH; ++h) {
+        if (!valid[h] || !(dut->block & (1u << h))) continue;
+        if (ready & (1u << h)) die("a refused request was taken");
+        ++blocked;
+      }
+      // The turn order counts a refused request: the hart behind it waits.
+      int second = (turn + 1) % NH;
+      if (valid[turn] && valid[second] && (ready & (1u << second)))
+        die("a request was taken ahead of its turn");
 
       unsigned fired = 0;
       for (int h = 0; h < NH; ++h) {
@@ -737,6 +760,7 @@ struct Bench {
           f.hart = h;
           f.accepted = cycle;
           ++accepted;
+          turn = (h + 1) % NH;
           valid[h] = false;
           wait[h] = next_gap();
           last_progress = cycle;
@@ -787,6 +811,10 @@ struct Bench {
     for (int c = 0; c < NCLS; ++c) printf(" %s=%llu", CLS_NAME[c], (unsigned long long)refused[c]);
     printf("\nfused operations refused for the slot of a division: %llu\n",
            (unsigned long long)fma_refused_div);
+    if (o.block) {
+      printf("requests refused by req_block_i: %llu\n", (unsigned long long)blocked);
+      if (!blocked) die("no request was refused");
+    }
     printf("dut=%s mode=%s seed=%llu: %llu instructions, %llu differences, %llu cycles%s\n",
            o.dut.c_str(), o.mode.c_str(), (unsigned long long)o.seed, (unsigned long long)n,
            (unsigned long long)d, (unsigned long long)cycle,
@@ -812,6 +840,7 @@ int main(int argc, char **argv) {
     else if ((v = val("+per="))) b->o.per = strtoull(v, nullptr, 0);
     else if ((v = val("+seed="))) b->o.seed = strtoull(v, nullptr, 0);
     else if ((v = val("+classes="))) b->o.classes = unsigned(strtoul(v, nullptr, 0));
+    else if ((v = val("+block="))) b->o.block = unsigned(strtoul(v, nullptr, 0));
     else if ((v = val("+breakin="))) b->o.brkin = strtoull(v, nullptr, 0);
     else if ((v = val("+break="))) b->o.brk = strtoull(v, nullptr, 0);
     else if (strcmp(a, "+nodata") == 0) b->o.nodata = true;

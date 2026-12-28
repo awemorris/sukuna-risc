@@ -260,6 +260,10 @@ module sukuna_agu_eu #(
   reg                     hold_resp_q;       // M: the response of an FP load waits for the write port
   reg                     s1_port_q;         // replayed FP load that would collide with an FPU write
   reg [1:0]               wq_valid_q;
+  // The same value as wq_valid_q, for the hold, busy and accept outputs: their
+  // cones reach the enables of the instruction cache
+  (* dont_touch = "true" *) reg [1:0] wq_hold_q;
+  wire [1:0]              wq_valid_next;
   reg                     wq_wptr_q;
   reg                     wq_rptr_q;
   reg [PL_W-1:0]          wq_pl_q [0:1];
@@ -441,13 +445,17 @@ module sukuna_agu_eu #(
   wire hold_next = !kill_next && (l1d_done_i ? hold_next_done : hold_next_wait);
 
   wire wq_push = s2_valid_q && (s2_void || s2_replay);
+  assign wq_valid_next[0] = !kill_next && ((wq_push && (wq_wptr_q == 1'b0)) ||
+                                           (wq_valid_q[0] && !(rp_go && (wq_rptr_q == 1'b0))));
+  assign wq_valid_next[1] = !kill_next && ((wq_push && (wq_wptr_q == 1'b1)) ||
+                                           (wq_valid_q[1] && !(rp_go && (wq_rptr_q == 1'b1))));
 
   // --------------------------------------------------------------------------
   // EX acceptance (flip-flops only)
   // --------------------------------------------------------------------------
   (* dont_touch = "true" *) reg s1_serial_blk_q;  // S1 holds a serial access
   (* dont_touch = "true" *) reg s2_blk_q;         // S2 holds a discarded or serial access
-  wire accept_rdy = !hold_q && !(|wq_valid_q) && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
+  wire accept_rdy = !hold_q && !(|wq_hold_q) && !agu_kill_hold_q && !s1_serial_blk_q && !s2_blk_q;
   wire ex_accept_now = req_valid_i && accept_rdy && !kill_next;
 
   wire rp_is_serial = rp_pl[PL_W-4];   // the serial flag of the replayed access
@@ -461,10 +469,10 @@ module sukuna_agu_eu #(
     end
   end
   assign ma_accept_rdy_o = accept_rdy;
-  assign ma_hold_o       = hold_q || (|wq_valid_q);
+  assign ma_hold_o       = hold_q || (|wq_hold_q);
   // An access still aligning has not advanced ma_safe_seq yet; BUF is seen
   // through resp_valid_o
-  assign busy_o          = s1_valid_q || s2_valid_q || al_valid_q || (|wq_valid_q) || agu_kill_hold_q;
+  assign busy_o          = s1_valid_q || s2_valid_q || al_valid_q || (|wq_hold_q) || agu_kill_hold_q;
 
   // --------------------------------------------------------------------------
   // L1D Request Driving (S1 issues without a DTLB gate)
@@ -754,6 +762,7 @@ module sukuna_agu_eu #(
       hold_q              <= 1'b0;
       hold_resp_q         <= 1'b0;
       wq_valid_q          <= 2'b00;
+      wq_hold_q           <= 2'b00;
       wq_wptr_q           <= 1'b0;
       wq_rptr_q           <= 1'b0;
       wq_pl_q[0]          <= {PL_W{1'b0}};
@@ -871,10 +880,8 @@ module sukuna_agu_eu #(
 
       // Replay order and ring
       rnew_q <= !kill_next && s2_rep_q && s2_replay;
-      wq_valid_q[0] <= !kill_next && ((wq_push && (wq_wptr_q == 1'b0)) ||
-                                      (wq_valid_q[0] && !(rp_go && (wq_rptr_q == 1'b0))));
-      wq_valid_q[1] <= !kill_next && ((wq_push && (wq_wptr_q == 1'b1)) ||
-                                      (wq_valid_q[1] && !(rp_go && (wq_rptr_q == 1'b1))));
+      wq_valid_q <= wq_valid_next;
+      wq_hold_q  <= wq_valid_next;
       if (!wq_valid_q[0]) begin
         wq_pl_q[0] <= s2_pl;
       end
@@ -1120,6 +1127,8 @@ module sukuna_agu_eu #(
       if (accept_rdy !== (!hold_q && !(|wq_valid_q) && !(s2_valid_q && s2_void_q) && !agu_kill_hold_q &&
                           !(s1_valid_q && s1_is_serial_q) && !(s2_valid_q && s2_is_serial_q)))
         $fatal(1, "agu_eu: accept_rdy mismatch");
+      if (wq_hold_q !== wq_valid_q)
+        $fatal(1, "agu_eu: wq_hold_q differs from wq_valid_q");
       if (hold_next !== (!kill_next && (s2_hold_ff || (s2_l1d_wait && !l1d_done_i) ||
                                         (hold_q && !((hold_fin || hold_resp_q) && !fp_port_busy)))))
         $fatal(1, "agu_eu: hold_next mismatch");

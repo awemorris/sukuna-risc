@@ -467,6 +467,7 @@ $(WORK)/tb_fp_pipe: $(WORK)/tb_fp_pipe.o
 fp-pipe: $(WORK)/tb_fp_pipe
 	$(WORK)/tb_fp_pipe +dut=pipe +mode=dir +per=$(FP_PIPE_PER) +seed=$(FP_PIPE_SEED) $(FP_PIPE_ARGS)
 	$(WORK)/tb_fp_pipe +dut=pipe +mode=rand +count=$(FP_PIPE_COUNT) +seed=$(FP_PIPE_SEED) $(FP_PIPE_ARGS)
+	$(WORK)/tb_fp_pipe +dut=pipe +mode=rand +count=$(FP_PIPE_COUNT) +seed=$(FP_PIPE_SEED) +block=30 $(FP_PIPE_ARGS)
 
 fp-pipe-self: $(WORK)/tb_fp_pipe
 	$(WORK)/tb_fp_pipe +dut=ref +mode=dir +per=$(FP_PIPE_PER) +seed=$(FP_PIPE_SEED)

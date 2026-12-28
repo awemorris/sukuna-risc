@@ -130,6 +130,7 @@ module sukuna_stage_ex #(
 
   // Shared FPU Client Interface (FF to sukuna_fp_pipe in sukuna_core)
   output wire                   fp_req_valid_o,
+  output wire                   fp_req_block_o,  // the FPR write port is taken
   output wire [7:0]             fp_req_len_o,
   output wire [4:0]             fp_req_rd_o,
   output wire [6:0]             fp_req_funct7_o,
@@ -889,7 +890,9 @@ module sukuna_stage_ex #(
   wire q0_port_block = q0_len_q[0] && !q0_int_q && ma_s1_is_fp;
   wire fp_port_refused = q0_valid_q && q0_conf_q && q0_port_block;
 
-  assign fp_req_valid_o = q0_valid_q && q0_conf_q && !q0_port_block;
+  assign fp_req_valid_o = q0_valid_q && q0_conf_q;
+  // Kept apart from the request: the FPU uses it in its ready only
+  assign fp_req_block_o = q0_port_block;
   wire fp_take = fp_req_valid_o && fp_req_ready_i;
   wire q0_drop = trap_flush_i && !q0_conf_now;
   wire q1_drop = trap_flush_i && !q1_conf_now;
@@ -1029,7 +1032,10 @@ module sukuna_stage_ex #(
                        fp_m && (fp_resp_rd_i == fpr_rs2_i), fp_m && (fp_resp_rd_i == fpr_rs1_i)};
   reg  [3:0] fp_wait_q;
   reg        fp_port_wait_q;
-  wire [3:0] fp_wait_next = flush_i ? 4'd0 : (ex_freeze ? (fp_wait_q & ~fp_hit) : id_fp_wait_i);
+  // An instruction that traps in ID has no destination here, so its wait for it
+  // is dropped: no result would match
+  wire [3:0] fp_wait_next = flush_i ? 4'd0 :
+                            (ex_freeze ? (fp_wait_q & ~fp_hit & {!ex_sys_or_id_exc_i, 3'b111}) : id_fp_wait_i);
   // An FP load in EX writes four cycles later: it gives way to an FPU write
   // known for that cycle, and once after a one-cycle operation was refused
   wire       fp_port_wait_next = !flush_i && (ex_freeze ? ex_fp_load_i : id_fp_load_i) &&
@@ -1618,6 +1624,14 @@ module sukuna_stage_ex #(
   wire fp_src1_live = is_fp_op && u_chk_dec_uses1;
   wire fp_src2_live = (is_fp_op || (m_valid && m_is_fp_mem)) && u_chk_dec_uses2;
   wire fp_src3_live = is_fp_op && u_chk_dec_uses3;
+  // EX waiting for a result that nothing will give: the register is not
+  // pending and no result for it arrives.  One cycle is allowed, the entry of
+  // an instruction that traps in ID
+  wire [3:0] fp_wait_lost = fp_wait_q & ~fp_hit &
+                            {!fpr_pend_q[m_rd], !fpr_pend_q[fpr_rs3_i],
+                             !fpr_pend_q[fpr_rs2_i], !fpr_pend_q[fpr_rs1_i]} &
+                            {4{ex_freeze && !flush_i}};
+  reg  [3:0] fp_wait_lost_q;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1625,7 +1639,14 @@ module sukuna_stage_ex #(
       fp_tbl_vld_q  <= 32'd0;
       fp_q0_age_q   <= 8'd0;
       fp_port_age_q <= 8'd0;
+      fp_wait_lost_q <= 4'd0;
     end else begin
+      fp_wait_lost_q <= fp_wait_lost;
+      if ((fp_wait_lost & fp_wait_lost_q) != 4'd0) begin
+        $display("ERROR [stage_ex]: wait=%b pc=%h m_rd=%0d rs=%0d,%0d,%0d", fp_wait_lost, m_pc, m_rd,
+                 fpr_rs1_i, fpr_rs2_i, fpr_rs3_i);
+        $fatal(1, "stage_ex: waiting for an FP result that is not coming");
+      end
       if (flush_i && fp_sent_q) begin
         $fatal(1, "stage_ex: flush of a sent FP instruction");
       end
@@ -1669,6 +1690,9 @@ module sukuna_stage_ex #(
       end
       if (fp_take && !q0_conf_q) begin
         $fatal(1, "stage_ex: unconfirmed FP entry issued");
+      end
+      if (fp_take && q0_port_block) begin
+        $fatal(1, "stage_ex: FP entry taken while the write port is taken");
       end
       if (!ex_freeze && !flush_i) begin
         if (fp_src1_live && (fwd_sel_fpr_rs1_i == FWD_INT_WB) &&

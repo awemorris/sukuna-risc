@@ -122,6 +122,7 @@ module sukuna_core #(
   // Shared FPU Client Interfaces (request flip-flops in the harts)
   wire [NUM_HARTS-1:0]      fp_req_valid;
   wire [NUM_HARTS-1:0]      fp_req_ready;
+  wire [NUM_HARTS-1:0]      fp_req_block;
   wire [NUM_HARTS*8-1:0]    fp_req_len;
   wire [NUM_HARTS*5-1:0]    fp_req_rd;
   wire [NUM_HARTS*7-1:0]    fp_req_funct7;
@@ -186,6 +187,7 @@ module sukuna_core #(
     .rst_ni       (rst_ni),
     .req_valid_i  (fp_req_valid),
     .req_ready_o  (fp_req_ready),
+    .req_block_i  (fp_req_block),
     .req_len_i    (fp_req_len),
     .req_rd_i     (fp_req_rd),
     .req_tag_i    ({(NUM_HARTS*3){1'b0}}),
@@ -309,6 +311,7 @@ module sukuna_core #(
         .cbo_resp_valid_i      (cbo_resp_valid[h]),
 
         .fp_req_valid_o        (fp_req_valid[h]),
+        .fp_req_block_o        (fp_req_block[h]),
         .fp_req_len_o          (fp_req_len[h*8 +: 8]),
         .fp_req_rd_o           (fp_req_rd[h*5 +: 5]),
         .fp_req_funct7_o       (fp_req_funct7[h*7 +: 7]),

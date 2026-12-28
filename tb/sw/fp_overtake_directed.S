@@ -422,6 +422,78 @@ hart1:
     li      a7, 0
 .endm
 
+/* An FP instruction with a reserved rounding mode traps behind a load that
+   misses: OP-FP, a fused operation, and one whose destination is pending.
+   The dependent instruction behind it must not take effect */
+.macro B_TRAP_FP s, k, p, t
+    li      t0, EVICT
+    li      t1, 64
+    li      t2, 4096
+904:
+    ld      t3, 0(t0)
+    add     t0, t0, t2
+    addi    t1, t1, -1
+    bnez    t1, 904b
+    fence   rw, rw
+    lla     s9, 903f
+    fence.i                     /* every older instruction is counted */
+    csrr    a6, minstret
+    PROD    \s, \p, f10
+    SY      \s
+    ld      a5, 0(s3)
+    NOPS    \k
+    .ifc \t,rm
+    .word   0x02c55953          /* fadd.d f18, f10, f12 with rm = 5 */
+    .endif
+    .ifc \t,fma
+    .word   0x72c56943          /* fmadd.d f18, f10, f12, f14 with rm = 6 */
+    .endif
+    .ifc \t,rdpend
+    .word   0x02c55553          /* fadd.d f10, f10, f12 with rm = 5 */
+    .endif
+    fsgnj.d f19, f18, f18
+903:
+    fence.i                     /* every older instruction is counted */
+    csrr    a7, minstret
+    sub     a6, a7, a6
+    .if \s
+    addi    a6, a6, -2          /* the two fflags reads of this run */
+    .endif
+    li      a7, 0
+.endm
+
+/* A fetch access fault whose instruction bits look like an FP instruction:
+   the L1I gives the last refilled pair, here the first one of the line below.
+   Its destination is pending in the divider when the fault reaches EX */
+.macro B_FETCH_FP s, k, p, t
+    li      t4, DECERR
+    lla     s9, 903f
+    fence.i                     /* the line below misses */
+    PROD    \s, \p, f11
+    NOPS    \k
+    j       904f
+    .balign 64
+904:
+    .ifc \t,add
+    fadd.d  f10, f1, f2
+    .endif
+    .ifc \t,fma
+    fmadd.d f10, f1, f2, f3
+    .endif
+    .ifc \t,fld
+    fld     f10, 0(s3)
+    .endif
+    .ifc \t,flw
+    flw     f10, 0(s3)
+    .endif
+    fdiv.d  f10, f10, f3
+    fdiv.d  f10, f10, f3
+    jr      t4
+    .balign 64
+903:
+    SY      \s
+.endm
+
 .macro B_FLAGS s, k, p
     PROD    \s, \p, f10
     NOPS    \k
@@ -667,6 +739,14 @@ cases:
     RUN     B_TRAP, \k, fadd, illegal
     RUN     B_TRAP, \k, fdiv, ecall
     RUN     B_TRAP, \k, fmadd, misal
+    RUN     B_TRAP_FP, \k, fdiv, rm
+    RUN     B_TRAP_FP, \k, fmvdx, fma
+    RUN     B_TRAP_FP, \k, fdiv, rdpend
+    RUN     B_FETCH_FP, \k, fmvdx, add
+    RUN     B_FETCH_FP, \k, fdiv, add
+    RUN     B_FETCH_FP, \k, fdiv, fma
+    RUN     B_FETCH_FP, \k, fdiv, fld
+    RUN     B_FETCH_FP, \k, fdiv, flw
     .endr
 
     /* Group 6 */

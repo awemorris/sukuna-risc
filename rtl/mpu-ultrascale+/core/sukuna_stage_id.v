@@ -319,7 +319,10 @@ module sukuna_stage_id #(
 
   wire ex_int_is_gpr = ex_m_valid && !ex_m_ma_en && (ex_m_rd != 5'd0) &&
                        ((ex_m_alu_op != `ALU_FP) || ex_m_fp_wgpr);
-  wire ex_int_is_fpr = ex_m_valid && !ex_m_ma_en && (ex_m_alu_op == `ALU_FP) && !ex_m_fp_wgpr;
+  // The FP operation in EX that writes an FP register, decided in ID from the
+  // opcode (one that traps in ID counts too, and is flushed)
+  reg  ex_fp_f_q;
+  wire ex_int_is_fpr = ex_fp_f_q;
 
   wire [4:0] raw_rs1_0 = if2_inst0_i[19:15];
   wire [4:0] raw_rs2_0 = if2_inst0_i[24:20];
@@ -550,7 +553,8 @@ module sukuna_stage_id #(
   wire        wide_fp_fma   = (old_inst[6:4] == 3'b100) && (old_inst[1:0] == 2'b11);
   wire        wide_fp_opfpr = (old_inst[6:0] == 7'b1010011) && (old_inst[31:27] != 5'b11100) &&
                               (old_inst[31:27] != 5'b10100) && (old_inst[31:27] != 5'b11000);
-  wire        wide_fp_f     = old_valid && (wide_fp_fma || wide_fp_opfpr);
+  wire        wide_fp_op    = wide_fp_fma || wide_fp_opfpr;
+  wire        wide_fp_f     = old_valid && wide_fp_op;
   wire        rd_hit_int    = ex_int_is_fpr && (ex_m_rd == next_m_rd);
   wire        rd_hit_m      = fp_m_i && (fp_m_rd_i == next_m_rd);
   wire        rd_pend       = fpr_pend_i[next_m_rd];
@@ -588,8 +592,9 @@ module sukuna_stage_id #(
   wire next_ex_is_csr        = next_ex_valid && (if2_slot1_is_older_i ? d1_is_csr : d0_is_csr);
   wire next_ex_sys_or_id_exc = next_ex_valid && (if2_slot1_is_older_i ? (d1_is_sys || d1_has_exc) : (d0_is_sys || d0_has_exc));
   // An FP operation that writes an FP register does not wait for MA: it is
-  // queued and confirmed when the older accesses cannot fault any more
-  wire next_ex_waits_ma        = next_ex_valid && !next_m_fp_f &&
+  // queued and confirmed when the older accesses cannot fault any more.  One
+  // that traps in ID waits with the other traps (next_ex_sys_or_id_exc)
+  wire next_ex_waits_ma        = next_ex_valid && !wide_fp_op &&
                                  (if2_slot1_is_older_i ? (!d1_ma_only && !d1_ovl_stat) : (!d0_ma_only && !d0_ovl_stat));
   wire next_ex_fp_int          = next_ex_valid && next_m_fp_int;
   wire [11:0] next_m_csr       = if2_slot1_is_older_i ? d1_csr_addr : d0_csr_addr;
@@ -618,6 +623,7 @@ module sukuna_stage_id #(
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
+      ex_fp_f_q            <= 1'b0;
       ex_l0_valid_o        <= 1'b0;
       ex_l0_pc_o           <= {XLEN{1'b0}};
       ex_l0_inst_o         <= 32'h00000013;
@@ -754,6 +760,7 @@ module sukuna_stage_id #(
       end else if (fire_s0 || fire_s1) begin
         issue_seq_q <= seq_p1;
       end
+      ex_fp_f_q      <= !flush_i && (stall_i ? ex_fp_f_q      : (next_ex_valid && wide_fp_op));
       ex_l0_valid_o  <= !flush_i && (stall_i ? ex_l0_valid_o  : issue_s0);
       ex_l1_valid_o  <= !flush_i && (stall_i ? ex_l1_valid_o  : issue_s1);
       ex_int_en_l0_o <= !flush_i && (stall_i ? ex_int_en_l0_o : next_int_en_l0);
@@ -956,6 +963,14 @@ module sukuna_stage_id #(
         $display("ERROR [stage_id]: fp f=%b wide=%b load=%b wide=%b", next_m_fp_f, wide_fp_f,
                  next_fp_load, wide_fp_load);
         $fatal(1, "stage_id: FP instruction missed by the wide decode");
+      end
+      if (next_ex_valid && wide_fp_f && !next_m_fp_f && !next_ex_sys_or_id_exc) begin
+        $fatal(1, "stage_id: wide FP decode took an instruction without a trap");
+      end
+      if (ex_fp_f_q !== (ex_m_valid && !ex_m_ma_en && (ex_m_alu_op == `ALU_FP) && !ex_m_fp_wgpr)) begin
+        $display("ERROR [stage_id]: ex_fp_f=%b valid=%b ma=%b op=%0d csr=%h", ex_fp_f_q, ex_m_valid,
+                 ex_m_ma_en, ex_m_alu_op, ex_m_csr);
+        $fatal(1, "stage_id: FP register writer in EX differs");
       end
       if ((((src_int ^ chk_int) | (src_al ^ chk_al)) & ~chk_skip) != 4'd0) begin
         $display("ERROR [stage_id]: bypass match int=%b exp=%b al=%b exp=%b valid=%b%b miss=%b%b",

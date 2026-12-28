@@ -107,6 +107,7 @@ module sukuna_thread_pipe #(
 
   // Shared FPU Client Interface
   output wire                       fp_req_valid_o,
+  output wire                       fp_req_block_o,
   output wire [7:0]                 fp_req_len_o,
   output wire [4:0]                 fp_req_rd_o,
   output wire [6:0]                 fp_req_funct7_o,
@@ -755,6 +756,7 @@ module sukuna_thread_pipe #(
     .fpr_src3_i            (ex_l0_fpr_src3),
     .l0_fp_uses_rm_i       (ex_l0_fp_uses_rm),
     .fp_req_valid_o        (fp_req_valid_o),
+    .fp_req_block_o        (fp_req_block_o),
     .fp_req_len_o          (fp_req_len_o),
     .fp_req_rd_o           (fp_req_rd_o),
     .fp_req_funct7_o       (fp_req_funct7_o),

@@ -15,6 +15,7 @@ module tb_fp_pipe_top (
 
   input  wire [1:0]   req_valid_i,
   output wire [1:0]   req_ready_o,
+  input  wire [1:0]   req_block_i,
   output wire [15:0]  len_o,
   input  wire [9:0]   req_rd_i,
   input  wire [63:0]  req_tag_i,
@@ -58,6 +59,7 @@ module tb_fp_pipe_top (
     .rst_ni        (rst_ni),
     .req_valid_i   (req_valid_i),
     .req_ready_o   (req_ready_o),
+    .req_block_i   (req_block_i),
     .req_len_i     (len_o),
     .req_rd_i      (req_rd_i),
     .req_tag_i     (req_tag_i),

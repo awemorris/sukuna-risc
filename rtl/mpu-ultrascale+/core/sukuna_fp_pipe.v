@@ -9,6 +9,9 @@
 // number of cycles (see sukuna_fp_len), except that divisions and square roots
 // run one at a time beside the pipeline.
 //
+// req_block_i refuses the request of a hart in this cycle through req_ready_o
+// only: the turn order still counts it, so it also holds back the harts behind.
+//
 // Cycle counting.  The accepting cycle is 0; an instruction of length L has
 // resp_valid_o in cycle L.  The result, flags and tag are given without a
 // further register: the hart takes them into its own flip-flop.
@@ -55,6 +58,7 @@ module sukuna_fp_pipe #(
   // ready are both set; the requester holds the values until then.
   input  wire [NUM_HARTS-1:0]      req_valid_i,
   output wire [NUM_HARTS-1:0]      req_ready_o,
+  input  wire [NUM_HARTS-1:0]      req_block_i,   // refuse, see above
   input  wire [NUM_HARTS*8-1:0]    req_len_i,     // from sukuna_fp_len
   input  wire [NUM_HARTS*5-1:0]    req_rd_i,
   input  wire [NUM_HARTS*TAG_W-1:0] req_tag_i,
@@ -178,7 +182,8 @@ module sukuna_fp_pipe #(
   genvar gh;
   generate
     for (gh = 0; gh < NUM_HARTS; gh = gh + 1) begin : g_hs
-      assign req_ready_o[gh] = (|(req_len_i[gh*8 +: 8] & free_c)) && !blocked_c[gh];
+      assign req_ready_o[gh] = (|(req_len_i[gh*8 +: 8] & free_c)) && !blocked_c[gh] &&
+                               !req_block_i[gh];
       assign fire_c[gh]      = req_valid_i[gh] && req_ready_o[gh];
     end
   endgenerate
