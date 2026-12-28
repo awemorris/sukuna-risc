@@ -19,16 +19,29 @@
  *   +irqchk=1                  Check hart 0 interrupt latency and forward progress
  *   +irq_handler=<addr>        Address of the two-instruction handler (with +irqchk)
  *   +check_harts=<mask>        Bitmask of harts to record/compare (default 1 = hart 0)
+ *   +irqlat=<trap>,<clear>,<n> Bounds of the interrupt latency of hart 0: cycles
+ *                              from the request of the CLINT to the trap, and to
+ *                              the request being removed; at least <n> requests.
+ *                              Measured after the first write to 0x10000100.
  *
  * Bus counters: a read of 0x1000_0400 returns the number of reads of that
  * address so far (this one included); a read of 0x1000_0410 returns the
  * number of writes to 0x1000_0410.
+ *
+ * Memory check: a write of an address to 0x1000_0420 and then of a value to
+ * 0x1000_0428 compares the doubleword of the memory behind the L2 with it.
  *
  * Live assertions checked every cycle for all harts:
  *   A1. No sbuf overflow: sbuf_count_q <= 4 and !(sbuf_push && sbuf_full)
  *   A3. No younger Lane-0 commit when older Lane-1 traps: !(l0_can_commit && older_is_l1 && l1_exc_i)
  *   A4. No forbidden guard MMIO store (0x1000_0300) ever reaches AXI AW
  *   A5. MA conservation at test completion: accepted_ma == resp_ma (when idle)
+ *   B1. A hart is told that its stores are drained only when every write and
+ *       cache-block operation of that hart that the arbiter granted has ended
+ *       in the L2 (counted here, apart from the logic of the RTL)
+ *   B2. While a CBO or L1I request waits for the arbiter (and is not hidden by
+ *       the lock of another hart), L1D requests are not granted twice without
+ *       a CBO or L1I request in between
  */
 
 #include <cstdint>
@@ -51,6 +64,7 @@ constexpr uint64_t RAM_SIZE   = 15ULL << 20;
 constexpr uint64_t FAULT_BASE = 0x80F00000ULL;
 constexpr uint64_t CNT_RD     = 0x10000400ULL;
 constexpr uint64_t CNT_WR     = 0x10000410ULL;
+constexpr uint64_t CHK_ADDR   = 0x10000420ULL;   // write +8: the value expected there
 constexpr uint64_t FAULT_END  = 0x81000000ULL;
 
 enum EventKind : uint8_t {
@@ -291,6 +305,108 @@ struct IrqChk {
   }
 };
 
+// B1: writes of each hart between the grant of the arbiter and the end in the
+// L2.  A grant counts from two cycles later: before that the request is still
+// in the store buffer of the hart or (for a CBO) the instruction is not done.
+struct DrainMon {
+  int64_t  out[NHARTS] = {0, 0};
+  uint32_t grant_d1[NHARTS] = {0, 0}, grant_d2[NHARTS] = {0, 0};
+  bool     busy_q = false;
+  uint32_t src_q = 0;
+  uint64_t fails = 0;
+
+  // grant_w: bit h = a write or CBO of hart h is granted in this cycle
+  void cycle(uint64_t c, uint32_t grant_w, uint32_t l2_state, bool l2_write,
+             uint32_t l2_src, uint32_t drained) {
+    bool busy = l2_state != 0 && l2_state != 10 && l2_write;   // not S_IDLE, not S_INIT
+    for (int h = 0; h < NHARTS; h++) {
+      out[h] += grant_d2[h];
+      grant_d2[h] = grant_d1[h];
+      grant_d1[h] = (grant_w >> h) & 1U;
+      if (busy_q && !busy && (src_q == static_cast<uint32_t>(NHARTS + h) ||
+                              src_q == static_cast<uint32_t>(2 * NHARTS + 1 + h)))
+        out[h]--;
+      if ((drained >> h) & 1U) {
+        if (out[h] != 0) {
+          if (fails < 5)
+            std::fprintf(stderr, "ASSERT FAIL [B1 drained with writes outside] h=%d cyc=%llu writes=%lld\n",
+                         h, (unsigned long long)c, (long long)out[h]);
+          fails++;
+        }
+      }
+    }
+    busy_q = busy;
+    src_q = l2_src;
+  }
+};
+
+// B2: a request of the arbiter below L1D.  Bit r of pend: CBO of hart r, or
+// L1I of hart r - NHARTS, waits and is not hidden by the lock.
+struct TurnMon {
+  unsigned cnt[2 * NHARTS] = {0};
+  uint32_t pend_q = 0;
+  uint64_t fails = 0;
+
+  void cycle(uint64_t c, uint32_t pend, bool l1d_grant, bool low_grant) {
+    for (int r = 0; r < 2 * NHARTS; r++) {
+      if (low_grant) {
+        cnt[r] = 0;
+      } else if (l1d_grant && ((pend_q >> r) & 1U)) {
+        // the grant was decided in the cycle before, with pend_q
+        if (++cnt[r] == 2) {
+          if (fails < 5)
+            std::fprintf(stderr, "ASSERT FAIL [B2 L1D twice before a waiting %s of hart %d] cyc=%llu\n",
+                         r < NHARTS ? "CBO" : "L1I", r % NHARTS, (unsigned long long)c);
+          fails++;
+        }
+      }
+      if (!((pend >> r) & 1U)) cnt[r] = 0;
+    }
+    pend_q = pend;
+  }
+};
+
+// Interrupt latency of hart 0 against +irqlat
+struct IrqLat {
+  uint64_t trap_bound = 0, clear_bound = 0, need = 0;
+  uint64_t reqs = 0, traps = 0, trap_max = 0, clear_max = 0, req_cyc = 0, fails = 0;
+  bool enabled = false, armed = false, req_q = false, wait_trap = false, wait_clear = false;
+
+  bool cycle(uint64_t c, bool req, bool trap) {
+    if (armed && req && !req_q && !wait_trap && !wait_clear) {
+      reqs++; req_cyc = c; wait_trap = true; wait_clear = true;
+    }
+    if (wait_trap && trap) {
+      traps++; wait_trap = false;
+      if (c - req_cyc > trap_max) trap_max = c - req_cyc;
+    }
+    if (wait_clear && !req) {
+      wait_clear = false;
+      if (c - req_cyc > clear_max) clear_max = c - req_cyc;
+    }
+    req_q = req;
+    bool late = (wait_trap && c - req_cyc > trap_bound) || (wait_clear && c - req_cyc > clear_bound);
+    if (late) {
+      std::fprintf(stderr, "ASSERT FAIL [interrupt late] cyc=%llu request=%llu waited=%llu %s\n",
+                   (unsigned long long)c, (unsigned long long)reqs,
+                   (unsigned long long)(c - req_cyc), wait_trap ? "for the trap" : "for the handler");
+      fails++;
+    }
+    return late;
+  }
+
+  void report() {
+    std::printf("IRQLAT requests=%llu traps=%llu trap_max=%llu clear_max=%llu\n",
+                (unsigned long long)reqs, (unsigned long long)traps,
+                (unsigned long long)trap_max, (unsigned long long)clear_max);
+    if (traps < need) {
+      std::fprintf(stderr, "ASSERT FAIL [interrupts measured] %llu of %llu\n",
+                   (unsigned long long)traps, (unsigned long long)need);
+      fails++;
+    }
+  }
+};
+
 struct HartObs {
   uint64_t ma_accepted = 0;
   uint64_t ma_resp     = 0;
@@ -313,6 +429,7 @@ int main(int argc, char **argv) {
   bool irqchk = false;
   bool need_port_block = false;
   uint64_t irq_handler = 0;
+  IrqLat irqlat;
 
   for (int i = 1; i < argc; i++) {
     if (!std::strncmp(argv[i], "+bin=", 5)) bin = argv[i] + 5;
@@ -329,6 +446,14 @@ int main(int argc, char **argv) {
     else if (!std::strncmp(argv[i], "+irqchk=", 8)) irqchk = std::atoi(argv[i] + 8) != 0;
     else if (!std::strncmp(argv[i], "+irq_handler=", 13)) irq_handler = std::strtoull(argv[i] + 13, nullptr, 0);
     else if (!std::strncmp(argv[i], "+check_harts=", 13)) check_harts = static_cast<uint32_t>(std::strtoul(argv[i] + 13, nullptr, 0));
+    else if (!std::strncmp(argv[i], "+irqlat=", 8)) {
+      unsigned long long t = 0, cl = 0, n = 0;
+      if (std::sscanf(argv[i] + 8, "%llu,%llu,%llu", &t, &cl, &n) != 3) {
+        std::fprintf(stderr, "ERROR: %s\n", argv[i]);
+        return 2;
+      }
+      irqlat.enabled = true; irqlat.trap_bound = t; irqlat.clear_bound = cl; irqlat.need = n;
+    }
   }
   g_rng = rand_seed;
 
@@ -369,6 +494,9 @@ int main(int argc, char **argv) {
 
   HartObs obs[NHARTS];
   IrqChk irq;
+  DrainMon drain;
+  TurnMon turn;
+  uint64_t chk_addr = 0;
   Trace trace;
   trace.main.reserve(65536);
 
@@ -591,6 +719,10 @@ int main(int argc, char **argv) {
     if (agu_resp)   obs[h].ma_resp++;
     obs[h].ma_killed += killed_cnt;
     obs[h].retired += ret_cnt + fp_ret;
+    if (irqlat.enabled && h == 0) {
+      bool req = ((r->sukuna_top__DOT__mtip | r->sukuna_top__DOT__msip) & 1U) != 0;
+      if (irqlat.cycle(cycles, req, tr_v && tr_irq)) done = true;
+    }
     if (irqchk && h == 0) {
       auto *ex0 = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
       auto in_handler = [&](uint64_t pc) { return pc >= irq_handler && pc < irq_handler + 8; };
@@ -756,6 +888,18 @@ int main(int argc, char **argv) {
       }
       if ((waddr & ~15ULL) == 0x10000100ULL && (strb & 0x00ffU)) {
         std::printf("R %016llx\n", (unsigned long long)lo);
+        irqlat.armed = irqlat.enabled;
+      }
+      if ((waddr & ~15ULL) == CHK_ADDR && (strb & 0x00ffU)) chk_addr = lo;
+      if ((waddr & ~15ULL) == CHK_ADDR && (strb & 0xff00U)) {
+        uint64_t got = 0;
+        for (int b = 0; b < 8; b++) got |= static_cast<uint64_t>(rd8(chk_addr + b)) << (8 * b);
+        if (got != hi) {
+          std::fprintf(stderr, "ASSERT FAIL [memory check] cyc=%llu addr=0x%llx got=0x%llx want=0x%llx\n",
+                       (unsigned long long)cycles, (unsigned long long)chk_addr,
+                       (unsigned long long)got, (unsigned long long)hi);
+          assert_fails++;
+        }
       }
       if ((waddr & ~15ULL) == 0x10000100ULL && (strb & 0xff00U)) {
         exit_code = hi;
@@ -782,6 +926,23 @@ int main(int argc, char **argv) {
     /* Observe pipeline right before rising clock edge */
     observe_hart(0);
     observe_hart(1);
+
+    {
+      uint32_t l1d_g  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__l1d_grant_q;
+      uint32_t cbo_g  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__cbo_grant_q;
+      uint32_t l1i_g  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__l1i_grant_q;
+      uint32_t is_wr  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__l2_req_write_q;
+      uint32_t mask   = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__lock_mask_q;
+      uint32_t cbo_v  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__cbo_req_valid_i;
+      uint32_t l1i_v  = r->sukuna_top__DOT__u_core__DOT__u_l1_subsys__DOT__u_l2_arb__DOT__l1i_req_valid_i;
+      drain.cycle(cycles, (is_wr ? l1d_g : 0U) | cbo_g,
+                  r->sukuna_top__DOT__u_l2_cache__DOT__state_q,
+                  r->sukuna_top__DOT__u_l2_cache__DOT__req_write_q ||
+                    r->sukuna_top__DOT__u_l2_cache__DOT__req_cbo_op_q != 0,
+                  r->sukuna_top__DOT__u_l2_cache__DOT__req_src_q,
+                  r->sukuna_top__DOT__u_core__DOT__l1d_sbuf_all_empty_q);
+      turn.cycle(cycles, (cbo_v & mask) | (l1i_v << NHARTS), l1d_g != 0, (cbo_g | l1i_g) != 0);
+    }
 
     u->m_axi_arready = arready; u->m_axi_rvalid = rvalid; u->m_axi_rlast = rlast;
     u->m_axi_rresp = rresp; u->m_axi_rid = 0;
@@ -872,6 +1033,11 @@ int main(int argc, char **argv) {
     irq.report();
     assert_fails += irq.fails;
   }
+  if (irqlat.enabled) {
+    irqlat.report();
+    assert_fails += irqlat.fails;
+  }
+  assert_fails += drain.fails + turn.fails;
   if (need_port_block) {
     /* FP loads that had to wait for the FP register write port */
     std::printf("port-blocked replays: %u, uncached responses held: %u\n", port_blocked, unc_held);

@@ -9,7 +9,7 @@ JOBS ?= 1
 GCC  := riscv64-linux-gnu-gcc
 OBJC := riscv64-linux-gnu-objcopy
 
-.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self
+.PHONY: all clean run fp-check agu-lr-snoop l1-tlb-refill retire-test retire-directed retire-rnd retire-drain retire-irqlat retire-litmus mmu-oracle lockstep-mmu lockstep-uncached lockstep-l2-biu lockstep-wb lockstep-csr lockstep-top lockstep-all fp-pipe fp-pipe-self
 
 all: run fp-check
 
@@ -423,8 +423,23 @@ $(WORK)/retire_cnt.bin: livelock/cnt.S sw/link.ld
 	  -o $(WORK)/retire_cnt.elf livelock/cnt.S
 	$(OBJC) -O binary $(WORK)/retire_cnt.elf $(WORK)/retire_cnt.bin
 
+# Two harts, one storing without a pause: the other must finish each operation
+# and take its interrupts in bounded time, and see its own stores in order.
+# Every retire run also checks the store drain status and the L2 arbiter.
+DRAIN_LIMIT  ?= 1000
+IRQ_TRAP_MAX ?= 200
+IRQ_DONE_MAX ?= 1500
+retire-drain: $(WORK)/obj_retire/Vretire_top
+	bash livelock/drain.sh $(WORK)/obj_retire/Vretire_top $(WORK)/drain $(DRAIN_LIMIT)
+
+retire-irqlat: $(WORK)/obj_retire/Vretire_top
+	bash livelock/irqlat.sh $(WORK)/obj_retire/Vretire_top $(WORK)/irqlat $(IRQ_TRAP_MAX) $(IRQ_DONE_MAX)
+
+retire-litmus: $(WORK)/obj_retire/Vretire_top
+	bash livelock/litmus.sh $(WORK)/obj_retire/Vretire_top $(WORK)/litmus
+
 LIVE_LIMIT ?= 1000
-retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin
+retire-live: $(WORK)/obj_retire/Vretire_top $(WORK)/retire_cnt.bin retire-drain retire-irqlat retire-litmus
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=1 +wdelay=1 +max=1000000 +check_harts=3
 	$(WORK)/obj_retire/Vretire_top +bin=$(WORK)/retire_cnt.bin +rdelay=9 +wdelay=5 +max=1000000 +check_harts=3
 	bash livelock/live.sh $(WORK)/obj_retire/Vretire_top $(WORK)/live $(LIVE_LIMIT)
