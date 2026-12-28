@@ -85,13 +85,13 @@ module sukuna_stage_ex #(
   // Enable Bits & Slot Order from ID
   input  wire                   slot1_is_older_i,
   input  wire [XLEN-1:0]        ex_m_pc4_i,        // PC + 4 of the main-pipe instruction
-  input  wire                   s1_older_s1_lo_i,
-  input  wire                   s1_older_s1_hi_i,
-  input  wire                   s1_older_s2_lo_i,
-  input  wire                   s1_older_s2_hi_i,
+  input  wire [3:0]             s1_older_s1_i,
+  input  wire [3:0]             s1_older_s2_i,
   input  wire                   int_en_l0_i,
   input  wire                   int_en_l1_i,
   input  wire                   ma_en_l0_i,
+  input  wire [3:0]             ma_en_l0_base_i,
+  input  wire [3:0]             ma_en_l0_wdata_i,
   input  wire                   ma_en_l1_i,
   input  wire                   l0_is_fp_i,
   input  wire                   l0_is_sys_i,
@@ -109,6 +109,7 @@ module sukuna_stage_ex #(
   input  wire                   ex_waits_ma_i,
   input  wire                   ex_br_or_jal_imm1_i,
   input  wire                   ex_is_jalr_i,
+  input  wire                   ex_m_is_jalr_raw_i,
   input  wire                   ex_is_jump_i,
   input  wire                   ex_is_jump_lo_i,
   input  wire                   ex_is_jump_hi_i,
@@ -291,19 +292,18 @@ module sukuna_stage_ex #(
   output wire                   ex_wb_l1_writes_fpr_o,
   output wire                   ex_wb_slot1_older_o,
 
-  // Pre-decoded Forwarding Select Inputs from ID (replicated per operand copy)
-  input  wire [3:0]             fwd_sel_l0_rs1_a_i,
-  input  wire [3:0]             fwd_sel_l0_rs2_a_i,
-  input  wire [3:0]             fwd_sel_l1_rs1_a_i,
-  input  wire [3:0]             fwd_sel_l1_rs2_a_i,
-  input  wire [3:0]             fwd_sel_l0_rs1_b_i,
-  input  wire [3:0]             fwd_sel_l0_rs2_b_i,
-  input  wire [3:0]             fwd_sel_l1_rs1_b_i,
-  input  wire [3:0]             fwd_sel_l1_rs2_b_i,
-  input  wire [7:0]             fwd_sel_l0_rs1_br_i,
-  input  wire [7:0]             fwd_sel_l0_rs2_br_i,
-  input  wire [7:0]             fwd_sel_l1_rs1_br_i,
-  input  wire [7:0]             fwd_sel_l1_rs2_br_i,
+  // Pre-decoded pipe-keyed forwarding selects from ID (replicated per 16-bit slice)
+  input  wire [7:0]             fwd_sel_m_rs1_a_i,
+  input  wire [7:0]             fwd_sel_m_rs2_a_i,
+  input  wire [7:0]             fwd_sel_m_rs1_br_i,
+  input  wire [7:0]             fwd_sel_m_rs2_br_i,
+  input  wire [7:0]             fwd_sel_m_rs1_b_i,
+  input  wire [7:0]             fwd_sel_m_rs2_b_i,
+  input  wire [7:0]             fwd_sel_m_rs1_mul_i,
+  input  wire [1:0]             fwd_sel_m_rs1_sh_i,
+  input  wire [3:0]             fwd_sel_m_rs2_sh_i,
+  input  wire [7:0]             fwd_sel_ma_rs1_i,
+  input  wire [7:0]             fwd_sel_ma_rs2_i,
   input  wire [1:0]             fwd_sel_fpr_rs1_i,
   input  wire [1:0]             fwd_sel_fpr_rs2_i,
   input  wire [1:0]             fwd_sel_fpr_rs3_i,
@@ -333,280 +333,184 @@ module sukuna_stage_ex #(
   wire [XLEN-1:0] int_wb_data;
   wire [XLEN-1:0] ma_wb_data;
 
+  // Pipe-keyed MA capture state: [0]=m_rs1, [1]=m_rs2, [2]=ma_rs1, [3]=ma_rs2, [6:4]=fpr_rs{3:1}
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_q;
   reg [XLEN-1:0] ma_cap_data_q [0:6];
-  // Copies of ma_cap_vld_q per 16-bit slice: s{0..3} feed copy A and FPR,
-  // b_s{0..3} feed copy B, br_s{0..3} feed branch compares, and sh feeds shifter control
-  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s0_q;
-  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s1_q;
-  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s2_q;
-  (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s3_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s0_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s1_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s2_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s3_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_br_s0_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_br_s1_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_br_s2_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_br_s3_q;
-  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_sh_q;
-  // WB-hold capture flip-flops declared here for forwarding mux leaf cells
+  // Per 16-bit slice copies of ma_cap_vld_q for main-pipe, AGU-pipe, and FPR
+  (* dont_touch = "true" *) reg [1:0] m_ma_cap_vld_s0_q;
+  (* dont_touch = "true" *) reg [1:0] m_ma_cap_vld_s1_q;
+  (* dont_touch = "true" *) reg [1:0] m_ma_cap_vld_s2_q;
+  (* dont_touch = "true" *) reg [1:0] m_ma_cap_vld_s3_q;
+  (* dont_touch = "true" *) reg [1:0] ma_ma_cap_vld_s0_q;
+  (* dont_touch = "true" *) reg [1:0] ma_ma_cap_vld_s1_q;
+  (* dont_touch = "true" *) reg [1:0] ma_ma_cap_vld_s2_q;
+  (* dont_touch = "true" *) reg [1:0] ma_ma_cap_vld_s3_q;
+  (* dont_touch = "true" *) reg [2:0] fp_ma_cap_vld_s0_q;
+  (* dont_touch = "true" *) reg [2:0] fp_ma_cap_vld_s1_q;
+  (* dont_touch = "true" *) reg [2:0] fp_ma_cap_vld_s2_q;
+  (* dont_touch = "true" *) reg [2:0] fp_ma_cap_vld_s3_q;
+  // WB-hold capture flip-flops per 16-bit slice for main-pipe (A/BR, B/MUL) and AGU
   reg            wb_hold_cap_q;
   (* dont_touch = "true" *) reg [3:0] wb_hold_cap_a_q;
   (* dont_touch = "true" *) reg [3:0] wb_hold_cap_b_q;
-  (* dont_touch = "true" *) reg [3:0] wb_hold_cap_br_s0_q;
-  (* dont_touch = "true" *) reg [3:0] wb_hold_cap_br_s1_q;
-  (* dont_touch = "true" *) reg [3:0] wb_hold_cap_br_s2_q;
-  (* dont_touch = "true" *) reg [3:0] wb_hold_cap_br_s3_q;
-  (* dont_touch = "true" *) reg       wb_hold_cap_sh_q;
+  (* dont_touch = "true" *) reg [3:0] wb_hold_cap_ma_q;
   reg [XLEN-1:0] wb_hold_data_q;
   wire [XLEN-1:0] int_out_result;
 
-  wire [1:0] fwd_sel_l0_rs1_ctrl = fwd_sel_l0_rs1_a_i[1:0];
-  wire [1:0] fwd_sel_l0_rs2_ctrl = fwd_sel_l0_rs2_a_i[1:0];
-  wire [1:0] fwd_sel_l1_rs1_ctrl = fwd_sel_l1_rs1_a_i[1:0];
-  wire [1:0] fwd_sel_l1_rs2_ctrl = fwd_sel_l1_rs2_a_i[1:0];
+  wire [1:0] fwd_sel_m_rs1_ctrl  = fwd_sel_m_rs1_a_i[1:0];
+  wire [1:0] fwd_sel_m_rs2_ctrl  = fwd_sel_m_rs2_a_i[1:0];
+  wire [1:0] fwd_sel_ma_rs1_ctrl = fwd_sel_ma_rs1_i[1:0];
+  wire [1:0] fwd_sel_ma_rs2_ctrl = fwd_sel_ma_rs2_i[1:0];
 
   wire [XLEN-1:0] eff_ma_wb [4:6];
   genvar ck;
   generate
     for (ck = 4; ck < 7; ck = ck + 1) begin : gen_eff_ma_wb
-      assign eff_ma_wb[ck] = {ma_cap_vld_s3_q[ck] ? ma_cap_data_q[ck][63:48] : ma_wb_data[63:48],
-                              ma_cap_vld_s2_q[ck] ? ma_cap_data_q[ck][47:32] : ma_wb_data[47:32],
-                              ma_cap_vld_s1_q[ck] ? ma_cap_data_q[ck][31:16] : ma_wb_data[31:16],
-                              ma_cap_vld_s0_q[ck] ? ma_cap_data_q[ck][15:0]  : ma_wb_data[15:0]};
+      assign eff_ma_wb[ck] = {fp_ma_cap_vld_s3_q[ck-4] ? ma_cap_data_q[ck][63:48] : ma_wb_data[63:48],
+                              fp_ma_cap_vld_s2_q[ck-4] ? ma_cap_data_q[ck][47:32] : ma_wb_data[47:32],
+                              fp_ma_cap_vld_s1_q[ck-4] ? ma_cap_data_q[ck][31:16] : ma_wb_data[31:16],
+                              fp_ma_cap_vld_s0_q[ck-4] ? ma_cap_data_q[ck][15:0]  : ma_wb_data[15:0]};
     end
   endgenerate
 
-  wire [3:0] ma_cap_a      [0:3];
-  wire [3:0] ma_cap_b      [0:3];
-  wire [3:0] ma_cap_br     [0:3];
-  wire [3:0] wb_hold_cap_br[0:3];
+  wire [3:0] m_ma_cap_vec  [0:1];
+  wire [3:0] ma_ma_cap_vec [0:1];
   genvar mci;
   generate
-    for (mci = 0; mci < 4; mci = mci + 1) begin : gen_ma_cap_vec
-      assign ma_cap_a[mci]       = {ma_cap_vld_s3_q[mci],    ma_cap_vld_s2_q[mci],    ma_cap_vld_s1_q[mci],    ma_cap_vld_s0_q[mci]};
-      assign ma_cap_b[mci]       = {ma_cap_vld_b_s3_q[mci],  ma_cap_vld_b_s2_q[mci],  ma_cap_vld_b_s1_q[mci],  ma_cap_vld_b_s0_q[mci]};
-      assign ma_cap_br[mci]      = {ma_cap_vld_br_s3_q[mci], ma_cap_vld_br_s2_q[mci], ma_cap_vld_br_s1_q[mci], ma_cap_vld_br_s0_q[mci]};
-      assign wb_hold_cap_br[mci] = {wb_hold_cap_br_s3_q[mci], wb_hold_cap_br_s2_q[mci], wb_hold_cap_br_s1_q[mci], wb_hold_cap_br_s0_q[mci]};
+    for (mci = 0; mci < 2; mci = mci + 1) begin : gen_ma_cap_vec
+      assign m_ma_cap_vec[mci]  = {m_ma_cap_vld_s3_q[mci],  m_ma_cap_vld_s2_q[mci],
+                                   m_ma_cap_vld_s1_q[mci],  m_ma_cap_vld_s0_q[mci]};
+      assign ma_ma_cap_vec[mci] = {ma_ma_cap_vld_s3_q[mci], ma_ma_cap_vld_s2_q[mci],
+                                   ma_ma_cap_vld_s1_q[mci], ma_ma_cap_vld_s0_q[mci]};
     end
   endgenerate
 
-  // The GPR operands are selected independently by three copies of 2-LUT6 bit
-  // mux cells with separate forwarding selects, capture-valid, and WB-hold FFs.
-  // Copy A feeds addsub, logic ops, and branch target; copy B (_b) feeds shifter
-  // data, multiplier, divider, CSR/FP requests, and AGU; copy BR (_br) feeds
-  // dedicated per-slot branch comparators.
-  wire [XLEN-1:0] fwd_l0_src1;
-  wire [XLEN-1:0] fwd_l0_src2;
-  wire [XLEN-1:0] fwd_l1_src1;
-  wire [XLEN-1:0] fwd_l1_src2;
-  wire [XLEN-1:0] fwd_l0_src1_b;
-  wire [XLEN-1:0] fwd_l0_src2_b;
-  wire [XLEN-1:0] fwd_l1_src1_b;
-  wire [XLEN-1:0] fwd_l1_src2_b;
-  wire [XLEN-1:0] fwd_l0_src1_br;
-  wire [XLEN-1:0] fwd_l0_src2_br;
-  wire [XLEN-1:0] fwd_l1_src1_br;
-  wire [XLEN-1:0] fwd_l1_src2_br;
-  wire [XLEN-1:0] fwd_l0_src1_ma,    fwd_l0_src2_ma,    fwd_l1_src1_ma,    fwd_l1_src2_ma;
-  wire [XLEN-1:0] fwd_l0_src1_b_ma,  fwd_l0_src2_b_ma,  fwd_l1_src1_b_ma,  fwd_l1_src2_b_ma;
-  wire [XLEN-1:0] fwd_l0_src1_br_ma, fwd_l0_src2_br_ma, fwd_l1_src1_br_ma, fwd_l1_src2_br_ma;
+  // Two-level pipe-keyed GPR forwarding:
+  // Level 1 pre-selects slot register sources, MA capture vs WB, and INT hold vs result.
+  // Level 2 selects reg / MA / INT independently for ALU, branch compare, shifter/div,
+  // multiplier, and AGU.
+  wire [XLEN-1:0] m_reg_s1, m_reg_s2, m_ma_s1, m_ma_s2, m_int_a, m_int_b;
+  wire [XLEN-1:0] ma_reg_s1, ma_reg_s2, ma_ma_s1, ma_ma_s2, ma_int;
+  wire [XLEN-1:0] m_src1, m_src2;
+  wire [XLEN-1:0] m_src1_br, m_src2_br;
+  wire [XLEN-1:0] m_src1_b, m_src2_b;
+  wire [XLEN-1:0] m_src1_mul;
+  wire [XLEN-1:0] ma_base_fwd, ma_wdata_gpr;
 
   genvar fb;
   generate
     for (fb = 0; fb < XLEN; fb = fb + 1) begin : gen_fwd_gpr
-      localparam integer SL   = fb / 16;
-      localparam integer HALF = fb / 32;
+      localparam integer SL = fb / 16;
 
-      // Copy A
-      sukuna_ex_fwd_ma_lut u_l0s1_a_ma (
-        .sel_i(fwd_sel_l0_rs1_a_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_a[0][SL]),
-        .ma_cap_data_i(ma_cap_data_q[0][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l0_src1_i[fb]), .y_o(fwd_l0_src1_ma[fb])
+      // Level 1: main-pipe source pairs
+      sukuna_ex_mux2_lut u_m_reg_s1 (
+        .s_i(s1_older_s1_i[SL]), .a_i(l0_src1_i[fb]), .b_i(l1_src1_i[fb]), .y_o(m_reg_s1[fb])
       );
-      sukuna_ex_fwd_int_lut u_l0s1_a_int (
-        .sel_i(fwd_sel_l0_rs1_a_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_a_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l0_src1_ma[fb]), .y_o(fwd_l0_src1[fb])
+      sukuna_ex_mux2_lut u_m_reg_s2 (
+        .s_i(s1_older_s2_i[SL]), .a_i(l0_src2_i[fb]), .b_i(l1_src2_i[fb]), .y_o(m_reg_s2[fb])
       );
-
-      sukuna_ex_fwd_ma_lut u_l0s2_a_ma (
-        .sel_i(fwd_sel_l0_rs2_a_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_a[1][SL]),
-        .ma_cap_data_i(ma_cap_data_q[1][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l0_src2_i[fb]), .y_o(fwd_l0_src2_ma[fb])
+      sukuna_ex_mux2_lut u_m_ma_s1 (
+        .s_i(m_ma_cap_vec[0][SL]), .a_i(ma_wb_data[fb]), .b_i(ma_cap_data_q[0][fb]), .y_o(m_ma_s1[fb])
       );
-      sukuna_ex_fwd_int_lut u_l0s2_a_int (
-        .sel_i(fwd_sel_l0_rs2_a_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_a_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l0_src2_ma[fb]), .y_o(fwd_l0_src2[fb])
+      sukuna_ex_mux2_lut u_m_ma_s2 (
+        .s_i(m_ma_cap_vec[1][SL]), .a_i(ma_wb_data[fb]), .b_i(ma_cap_data_q[1][fb]), .y_o(m_ma_s2[fb])
+      );
+      sukuna_ex_mux2_lut u_m_int_a (
+        .s_i(wb_hold_cap_a_q[SL]), .a_i(int_out_result[fb]), .b_i(wb_hold_data_q[fb]), .y_o(m_int_a[fb])
+      );
+      sukuna_ex_mux2_lut u_m_int_b (
+        .s_i(wb_hold_cap_b_q[SL]), .a_i(int_out_result[fb]), .b_i(wb_hold_data_q[fb]), .y_o(m_int_b[fb])
       );
 
-      sukuna_ex_fwd_ma_lut u_l1s1_a_ma (
-        .sel_i(fwd_sel_l1_rs1_a_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_a[2][SL]),
-        .ma_cap_data_i(ma_cap_data_q[2][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l1_src1_i[fb]), .y_o(fwd_l1_src1_ma[fb])
+      // Level 1: AGU-pipe source pairs
+      sukuna_ex_mux2_lut u_ma_reg_s1 (
+        .s_i(ma_en_l0_base_i[SL]), .a_i(l1_src1_i[fb]), .b_i(l0_src1_i[fb]), .y_o(ma_reg_s1[fb])
       );
-      sukuna_ex_fwd_int_lut u_l1s1_a_int (
-        .sel_i(fwd_sel_l1_rs1_a_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_a_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l1_src1_ma[fb]), .y_o(fwd_l1_src1[fb])
+      sukuna_ex_mux2_lut u_ma_reg_s2 (
+        .s_i(ma_en_l0_wdata_i[SL]), .a_i(l1_src2_i[fb]), .b_i(l0_src2_i[fb]), .y_o(ma_reg_s2[fb])
       );
-
-      sukuna_ex_fwd_ma_lut u_l1s2_a_ma (
-        .sel_i(fwd_sel_l1_rs2_a_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_a[3][SL]),
-        .ma_cap_data_i(ma_cap_data_q[3][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l1_src2_i[fb]), .y_o(fwd_l1_src2_ma[fb])
+      sukuna_ex_mux2_lut u_ma_ma_s1 (
+        .s_i(ma_ma_cap_vec[0][SL]), .a_i(ma_wb_data[fb]), .b_i(ma_cap_data_q[2][fb]), .y_o(ma_ma_s1[fb])
       );
-      sukuna_ex_fwd_int_lut u_l1s2_a_int (
-        .sel_i(fwd_sel_l1_rs2_a_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_a_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l1_src2_ma[fb]), .y_o(fwd_l1_src2[fb])
+      sukuna_ex_mux2_lut u_ma_ma_s2 (
+        .s_i(ma_ma_cap_vec[1][SL]), .a_i(ma_wb_data[fb]), .b_i(ma_cap_data_q[3][fb]), .y_o(ma_ma_s2[fb])
+      );
+      sukuna_ex_mux2_lut u_ma_int (
+        .s_i(wb_hold_cap_ma_q[SL]), .a_i(int_out_result[fb]), .b_i(wb_hold_data_q[fb]), .y_o(ma_int[fb])
       );
 
-      // Copy B
-      sukuna_ex_fwd_ma_lut u_l0s1_b_ma (
-        .sel_i(fwd_sel_l0_rs1_b_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_b[0][SL]),
-        .ma_cap_data_i(ma_cap_data_q[0][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l0_src1_i[fb]), .y_o(fwd_l0_src1_b_ma[fb])
+      // Level 2: Copy A (ALU addsub, logic, branch target)
+      sukuna_ex_fwd_sel3_lut u_m_s1_a (
+        .sel_i(fwd_sel_m_rs1_a_i[SL*2 +: 2]),
+        .int_d_i(m_int_a[fb]), .ma_d_i(m_ma_s1[fb]), .reg_d_i(m_reg_s1[fb]),
+        .y_o(m_src1[fb])
       );
-      sukuna_ex_fwd_int_lut u_l0s1_b_int (
-        .sel_i(fwd_sel_l0_rs1_b_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_b_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l0_src1_b_ma[fb]), .y_o(fwd_l0_src1_b[fb])
-      );
-
-      sukuna_ex_fwd_ma_lut u_l0s2_b_ma (
-        .sel_i(fwd_sel_l0_rs2_b_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_b[1][SL]),
-        .ma_cap_data_i(ma_cap_data_q[1][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l0_src2_i[fb]), .y_o(fwd_l0_src2_b_ma[fb])
-      );
-      sukuna_ex_fwd_int_lut u_l0s2_b_int (
-        .sel_i(fwd_sel_l0_rs2_b_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_b_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l0_src2_b_ma[fb]), .y_o(fwd_l0_src2_b[fb])
+      sukuna_ex_fwd_sel3_lut u_m_s2_a (
+        .sel_i(fwd_sel_m_rs2_a_i[SL*2 +: 2]),
+        .int_d_i(m_int_a[fb]), .ma_d_i(m_ma_s2[fb]), .reg_d_i(m_reg_s2[fb]),
+        .y_o(m_src2[fb])
       );
 
-      sukuna_ex_fwd_ma_lut u_l1s1_b_ma (
-        .sel_i(fwd_sel_l1_rs1_b_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_b[2][SL]),
-        .ma_cap_data_i(ma_cap_data_q[2][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l1_src1_i[fb]), .y_o(fwd_l1_src1_b_ma[fb])
+      // Level 2: Copy BR (dedicated branch comparator)
+      sukuna_ex_fwd_sel3_lut u_m_s1_br (
+        .sel_i(fwd_sel_m_rs1_br_i[SL*2 +: 2]),
+        .int_d_i(m_int_a[fb]), .ma_d_i(m_ma_s1[fb]), .reg_d_i(m_reg_s1[fb]),
+        .y_o(m_src1_br[fb])
       );
-      sukuna_ex_fwd_int_lut u_l1s1_b_int (
-        .sel_i(fwd_sel_l1_rs1_b_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_b_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l1_src1_b_ma[fb]), .y_o(fwd_l1_src1_b[fb])
-      );
-
-      sukuna_ex_fwd_ma_lut u_l1s2_b_ma (
-        .sel_i(fwd_sel_l1_rs2_b_i[HALF*2 +: 2]), .ma_cap_vld_i(ma_cap_b[3][SL]),
-        .ma_cap_data_i(ma_cap_data_q[3][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l1_src2_i[fb]), .y_o(fwd_l1_src2_b_ma[fb])
-      );
-      sukuna_ex_fwd_int_lut u_l1s2_b_int (
-        .sel_i(fwd_sel_l1_rs2_b_i[HALF*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_b_q[SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l1_src2_b_ma[fb]), .y_o(fwd_l1_src2_b[fb])
+      sukuna_ex_fwd_sel3_lut u_m_s2_br (
+        .sel_i(fwd_sel_m_rs2_br_i[SL*2 +: 2]),
+        .int_d_i(m_int_a[fb]), .ma_d_i(m_ma_s2[fb]), .reg_d_i(m_reg_s2[fb]),
+        .y_o(m_src2_br[fb])
       );
 
-      // Copy BR (dedicated branch compare)
-      sukuna_ex_fwd_ma_lut u_l0s1_br_ma (
-        .sel_i(fwd_sel_l0_rs1_br_i[SL*2 +: 2]), .ma_cap_vld_i(ma_cap_br[0][SL]),
-        .ma_cap_data_i(ma_cap_data_q[0][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l0_src1_i[fb]), .y_o(fwd_l0_src1_br_ma[fb])
+      // Level 2: Copy B (shifter data, divider, CSR/FP) and rs2 for multiplier/divider
+      sukuna_ex_fwd_sel3_lut u_m_s1_b (
+        .sel_i(fwd_sel_m_rs1_b_i[SL*2 +: 2]),
+        .int_d_i(m_int_b[fb]), .ma_d_i(m_ma_s1[fb]), .reg_d_i(m_reg_s1[fb]),
+        .y_o(m_src1_b[fb])
       );
-      sukuna_ex_fwd_int_lut u_l0s1_br_int (
-        .sel_i(fwd_sel_l0_rs1_br_i[SL*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_br[0][SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l0_src1_br_ma[fb]), .y_o(fwd_l0_src1_br[fb])
-      );
-
-      sukuna_ex_fwd_ma_lut u_l0s2_br_ma (
-        .sel_i(fwd_sel_l0_rs2_br_i[SL*2 +: 2]), .ma_cap_vld_i(ma_cap_br[1][SL]),
-        .ma_cap_data_i(ma_cap_data_q[1][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l0_src2_i[fb]), .y_o(fwd_l0_src2_br_ma[fb])
-      );
-      sukuna_ex_fwd_int_lut u_l0s2_br_int (
-        .sel_i(fwd_sel_l0_rs2_br_i[SL*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_br[1][SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l0_src2_br_ma[fb]), .y_o(fwd_l0_src2_br[fb])
+      sukuna_ex_fwd_sel3_lut u_m_s2_b (
+        .sel_i(fwd_sel_m_rs2_b_i[SL*2 +: 2]),
+        .int_d_i(m_int_b[fb]), .ma_d_i(m_ma_s2[fb]), .reg_d_i(m_reg_s2[fb]),
+        .y_o(m_src2_b[fb])
       );
 
-      sukuna_ex_fwd_ma_lut u_l1s1_br_ma (
-        .sel_i(fwd_sel_l1_rs1_br_i[SL*2 +: 2]), .ma_cap_vld_i(ma_cap_br[2][SL]),
-        .ma_cap_data_i(ma_cap_data_q[2][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l1_src1_i[fb]), .y_o(fwd_l1_src1_br_ma[fb])
-      );
-      sukuna_ex_fwd_int_lut u_l1s1_br_int (
-        .sel_i(fwd_sel_l1_rs1_br_i[SL*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_br[2][SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l1_src1_br_ma[fb]), .y_o(fwd_l1_src1_br[fb])
+      // Level 2: Copy MUL (dedicated multiplier rs1)
+      sukuna_ex_fwd_sel3_lut u_m_s1_mul (
+        .sel_i(fwd_sel_m_rs1_mul_i[SL*2 +: 2]),
+        .int_d_i(m_int_b[fb]), .ma_d_i(m_ma_s1[fb]), .reg_d_i(m_reg_s1[fb]),
+        .y_o(m_src1_mul[fb])
       );
 
-      sukuna_ex_fwd_ma_lut u_l1s2_br_ma (
-        .sel_i(fwd_sel_l1_rs2_br_i[SL*2 +: 2]), .ma_cap_vld_i(ma_cap_br[3][SL]),
-        .ma_cap_data_i(ma_cap_data_q[3][fb]), .ma_wb_data_i(ma_wb_data[fb]),
-        .reg_src_i(l1_src2_i[fb]), .y_o(fwd_l1_src2_br_ma[fb])
+      // Level 2: Copy AGU (dedicated MA base and store data)
+      sukuna_ex_fwd_sel3_lut u_ma_base (
+        .sel_i(fwd_sel_ma_rs1_i[SL*2 +: 2]),
+        .int_d_i(ma_int[fb]), .ma_d_i(ma_ma_s1[fb]), .reg_d_i(ma_reg_s1[fb]),
+        .y_o(ma_base_fwd[fb])
       );
-      sukuna_ex_fwd_int_lut u_l1s2_br_int (
-        .sel_i(fwd_sel_l1_rs2_br_i[SL*2 +: 2]), .wb_hold_cap_i(wb_hold_cap_br[3][SL]),
-        .wb_hold_data_i(wb_hold_data_q[fb]), .int_res_i(int_out_result[fb]),
-        .ma_or_reg_i(fwd_l1_src2_br_ma[fb]), .y_o(fwd_l1_src2_br[fb])
+      sukuna_ex_fwd_sel3_lut u_ma_wdata (
+        .sel_i(fwd_sel_ma_rs2_i[SL*2 +: 2]),
+        .int_d_i(ma_int[fb]), .ma_d_i(ma_ma_s2[fb]), .reg_d_i(ma_reg_s2[fb]),
+        .y_o(ma_wdata_gpr[fb])
       );
     end
   endgenerate
 
-  // Dedicated forwarding copies for shifter control (src1 bit 31 and src2 bits 5:0)
-  wire       fwd_sh_l0_src1_b31_ma, fwd_sh_l0_src1_b31;
-  wire       fwd_sh_l1_src1_b31_ma, fwd_sh_l1_src1_b31;
-  wire [5:0] fwd_sh_l0_src2_ma,     fwd_sh_l0_src2;
-  wire [5:0] fwd_sh_l1_src2_ma,     fwd_sh_l1_src2;
-
-  sukuna_ex_fwd_ma_lut u_sh_l0s1_b31_ma (
-    .sel_i(fwd_sel_l0_rs1_b_i[1:0]), .ma_cap_vld_i(ma_cap_vld_sh_q[0]),
-    .ma_cap_data_i(ma_cap_data_q[0][31]), .ma_wb_data_i(ma_wb_data[31]),
-    .reg_src_i(l0_src1_i[31]), .y_o(fwd_sh_l0_src1_b31_ma)
-  );
-  sukuna_ex_fwd_int_lut u_sh_l0s1_b31_int (
-    .sel_i(fwd_sel_l0_rs1_b_i[1:0]), .wb_hold_cap_i(wb_hold_cap_sh_q),
-    .wb_hold_data_i(wb_hold_data_q[31]), .int_res_i(int_out_result[31]),
-    .ma_or_reg_i(fwd_sh_l0_src1_b31_ma), .y_o(fwd_sh_l0_src1_b31)
-  );
-
-  sukuna_ex_fwd_ma_lut u_sh_l1s1_b31_ma (
-    .sel_i(fwd_sel_l1_rs1_b_i[1:0]), .ma_cap_vld_i(ma_cap_vld_sh_q[2]),
-    .ma_cap_data_i(ma_cap_data_q[2][31]), .ma_wb_data_i(ma_wb_data[31]),
-    .reg_src_i(l1_src1_i[31]), .y_o(fwd_sh_l1_src1_b31_ma)
-  );
-  sukuna_ex_fwd_int_lut u_sh_l1s1_b31_int (
-    .sel_i(fwd_sel_l1_rs1_b_i[1:0]), .wb_hold_cap_i(wb_hold_cap_sh_q),
-    .wb_hold_data_i(wb_hold_data_q[31]), .int_res_i(int_out_result[31]),
-    .ma_or_reg_i(fwd_sh_l1_src1_b31_ma), .y_o(fwd_sh_l1_src1_b31)
-  );
-
-  genvar sfb;
+  // Replicated bit-31 copies for multiplier word sign extension
+  wire [3:0] m_src1_mul_b31;
+  wire [3:0] m_src2_mul_b31;
+  genvar mb;
   generate
-    for (sfb = 0; sfb < 6; sfb = sfb + 1) begin : gen_fwd_sh_s2
-      sukuna_ex_fwd_ma_lut u_sh_l0s2_ma (
-        .sel_i(fwd_sel_l0_rs2_b_i[1:0]), .ma_cap_vld_i(ma_cap_vld_sh_q[1]),
-        .ma_cap_data_i(ma_cap_data_q[1][sfb]), .ma_wb_data_i(ma_wb_data[sfb]),
-        .reg_src_i(l0_src2_i[sfb]), .y_o(fwd_sh_l0_src2_ma[sfb])
+    for (mb = 0; mb < 4; mb = mb + 1) begin : gen_mul_b31
+      sukuna_ex_fwd_sel3_lut u_mul_s1_b31 (
+        .sel_i(fwd_sel_m_rs1_mul_i[3:2]),
+        .int_d_i(m_int_b[31]), .ma_d_i(m_ma_s1[31]), .reg_d_i(m_reg_s1[31]),
+        .y_o(m_src1_mul_b31[mb])
       );
-      sukuna_ex_fwd_int_lut u_sh_l0s2_int (
-        .sel_i(fwd_sel_l0_rs2_b_i[1:0]), .wb_hold_cap_i(wb_hold_cap_sh_q),
-        .wb_hold_data_i(wb_hold_data_q[sfb]), .int_res_i(int_out_result[sfb]),
-        .ma_or_reg_i(fwd_sh_l0_src2_ma[sfb]), .y_o(fwd_sh_l0_src2[sfb])
-      );
-
-      sukuna_ex_fwd_ma_lut u_sh_l1s2_ma (
-        .sel_i(fwd_sel_l1_rs2_b_i[1:0]), .ma_cap_vld_i(ma_cap_vld_sh_q[3]),
-        .ma_cap_data_i(ma_cap_data_q[3][sfb]), .ma_wb_data_i(ma_wb_data[sfb]),
-        .reg_src_i(l1_src2_i[sfb]), .y_o(fwd_sh_l1_src2_ma[sfb])
-      );
-      sukuna_ex_fwd_int_lut u_sh_l1s2_int (
-        .sel_i(fwd_sel_l1_rs2_b_i[1:0]), .wb_hold_cap_i(wb_hold_cap_sh_q),
-        .wb_hold_data_i(wb_hold_data_q[sfb]), .int_res_i(int_out_result[sfb]),
-        .ma_or_reg_i(fwd_sh_l1_src2_ma[sfb]), .y_o(fwd_sh_l1_src2[sfb])
+      sukuna_ex_fwd_sel3_lut u_mul_s2_b31 (
+        .sel_i(fwd_sel_m_rs2_b_i[3:2]),
+        .int_d_i(m_int_b[31]), .ma_d_i(m_ma_s2[31]), .reg_d_i(m_reg_s2[31]),
+        .y_o(m_src2_mul_b31[mb])
       );
     end
   endgenerate
@@ -623,18 +527,6 @@ module sukuna_stage_ex #(
   wire [4:0]      m_rd          = slot1_is_older_i ? l1_rd_i          : l0_rd_i;
   wire [4:0]      m_rs1         = slot1_is_older_i ? l1_rs1_i         : l0_rs1_i;
   wire [4:0]      m_rs2         = slot1_is_older_i ? l1_rs2_i         : l0_rs2_i;
-  (* keep = "true" *)
-  wire [XLEN-1:0] m_src1        = {s1_older_s1_hi_i ? fwd_l1_src1[XLEN-1:32] : fwd_l0_src1[XLEN-1:32],
-                                   s1_older_s1_lo_i ? fwd_l1_src1[31:0]      : fwd_l0_src1[31:0]};
-  (* keep = "true" *)
-  wire [XLEN-1:0] m_src2        = {s1_older_s2_hi_i ? fwd_l1_src2[XLEN-1:32] : fwd_l0_src2[XLEN-1:32],
-                                   s1_older_s2_lo_i ? fwd_l1_src2[31:0]      : fwd_l0_src2[31:0]};
-  (* keep = "true" *)
-  wire [XLEN-1:0] m_src1_b      = {s1_older_s1_hi_i ? fwd_l1_src1_b[XLEN-1:32] : fwd_l0_src1_b[XLEN-1:32],
-                                   s1_older_s1_lo_i ? fwd_l1_src1_b[31:0]      : fwd_l0_src1_b[31:0]};
-  (* keep = "true" *)
-  wire [XLEN-1:0] m_src2_b      = {s1_older_s2_hi_i ? fwd_l1_src2_b[XLEN-1:32] : fwd_l0_src2_b[XLEN-1:32],
-                                   s1_older_s2_lo_i ? fwd_l1_src2_b[31:0]      : fwd_l0_src2_b[31:0]};
   wire [XLEN-1:0] m_imm         = slot1_is_older_i ? l1_imm_i         : l0_imm_i;
   wire [4:0]      m_alu_op      = slot1_is_older_i ? l1_alu_op_i      : l0_alu_op_i;
   wire [7:0]      m_mem_op      = slot1_is_older_i ? l1_mem_op_i      : l0_mem_op_i;
@@ -645,32 +537,49 @@ module sukuna_stage_ex #(
   wire [2:0]      m_br_type     = slot1_is_older_i ? l1_br_type_i     : l0_br_type_i;
   wire [1:0]      m_jump_type   = slot1_is_older_i ? l1_jump_type_i   : l0_jump_type_i;
   wire            m_is_word     = slot1_is_older_i ? l1_is_word_i     : l0_is_word_i;
-  // Shifter control selection: src1 bit 31, src2[2:0], and four copies of
-  // {!m_is_word && src2[5], src2[4:3]}
-  (* keep = "true" *) wire       m_src1_sh_b31 = s1_older_s1_lo_i ? fwd_sh_l1_src1_b31  : fwd_sh_l0_src1_b31;
-  (* keep = "true" *) wire [2:0] m_src2_sh_lo  = s1_older_s2_lo_i ? fwd_sh_l1_src2[2:0] : fwd_sh_l0_src2[2:0];
-  wire [2:0] m_src2_sh_hi [0:3];
-  genvar shg, shb;
+
+  // Dedicated Level-2 shifter control copies: src1[31], src2[2:0], and eight copies
+  // of {!m_is_word && src2[5], src2[4:3]}
+  wire       m_src1_sh_b31;
+  wire [2:0] m_src2_sh_lo;
+  wire [2:0] m_src2_sh_hi [0:7];
+
+  sukuna_ex_fwd_sel3_lut u_m_sh_s1_b31 (
+    .sel_i(fwd_sel_m_rs1_sh_i),
+    .int_d_i(m_int_b[31]), .ma_d_i(m_ma_s1[31]), .reg_d_i(m_reg_s1[31]),
+    .y_o(m_src1_sh_b31)
+  );
+
+  genvar shl, shg, shb;
   generate
-    for (shg = 0; shg < 4; shg = shg + 1) begin : gen_m_src2_sh_hi
+    for (shl = 0; shl < 3; shl = shl + 1) begin : gen_m_src2_sh_lo
+      sukuna_ex_fwd_sel3_lut u_sh_lo (
+        .sel_i(fwd_sel_m_rs2_sh_i[1:0]),
+        .int_d_i(m_int_b[shl]), .ma_d_i(m_ma_s2[shl]), .reg_d_i(m_reg_s2[shl]),
+        .y_o(m_src2_sh_lo[shl])
+      );
+    end
+    for (shg = 0; shg < 8; shg = shg + 1) begin : gen_m_src2_sh_hi
+      localparam integer SH_SEL_OFF = (shg / 4) * 2;
       for (shb = 0; shb < 2; shb = shb + 1) begin : gen_bit
-        sukuna_ex_mux2_lut u_mux (
-          .s_i(s1_older_s2_lo_i),
-          .a_i(fwd_sh_l0_src2[3 + shb]),
-          .b_i(fwd_sh_l1_src2[3 + shb]),
+        sukuna_ex_fwd_sel3_lut u_sh_hi_bit (
+          .sel_i(fwd_sel_m_rs2_sh_i[SH_SEL_OFF +: 2]),
+          .int_d_i(m_int_b[3 + shb]), .ma_d_i(m_ma_s2[3 + shb]), .reg_d_i(m_reg_s2[3 + shb]),
           .y_o(m_src2_sh_hi[shg][shb])
         );
       end
-      sukuna_ex_mux2_andn_lut u_amt5 (
-        .s_i (s1_older_s2_lo_i),
-        .a_i (fwd_sh_l0_src2[5]),
-        .b_i (fwd_sh_l1_src2[5]),
+      sukuna_ex_fwd_sel3_andn_lut u_amt5 (
+        .sel_i(fwd_sel_m_rs2_sh_i[SH_SEL_OFF +: 2]),
+        .int_d_i(m_int_b[5]), .ma_d_i(m_ma_s2[5]), .reg_d_i(m_reg_s2[5]),
         .en_ni(m_is_word),
-        .y_o (m_src2_sh_hi[shg][2])
+        .y_o(m_src2_sh_hi[shg][2])
       );
     end
   endgenerate
-  wire [11:0] m_src2_sh_hi_bus = {m_src2_sh_hi[3], m_src2_sh_hi[2], m_src2_sh_hi[1], m_src2_sh_hi[0]};
+  wire [23:0] m_src2_sh_hi_bus = {
+    m_src2_sh_hi[7], m_src2_sh_hi[6], m_src2_sh_hi[5], m_src2_sh_hi[4],
+    m_src2_sh_hi[3], m_src2_sh_hi[2], m_src2_sh_hi[1], m_src2_sh_hi[0]
+  };
   wire            m_is_fp       = slot1_is_older_i ? l1_is_fp_i       : l0_is_fp_i;
   wire            m_is_sys      = slot1_is_older_i ? l1_is_sys_i      : l0_is_sys_i;
   wire            m_fp_uses_rm  = slot1_is_older_i ? l1_fp_uses_rm_i  : l0_fp_uses_rm_i;
@@ -738,10 +647,10 @@ module sukuna_stage_ex #(
   genvar fk;
   generate
     for (fk = 4; fk < 7; fk = fk + 1) begin : gen_eff_fp_res
-      assign eff_fp_res[fk] = {ma_cap_vld_s3_q[fk] ? ma_cap_data_q[fk][63:48] : fp_unit_res_q[63:48],
-                               ma_cap_vld_s2_q[fk] ? ma_cap_data_q[fk][47:32] : fp_unit_res_q[47:32],
-                               ma_cap_vld_s1_q[fk] ? ma_cap_data_q[fk][31:16] : fp_unit_res_q[31:16],
-                               ma_cap_vld_s0_q[fk] ? ma_cap_data_q[fk][15:0]  : fp_unit_res_q[15:0]};
+      assign eff_fp_res[fk] = {fp_ma_cap_vld_s3_q[fk-4] ? ma_cap_data_q[fk][63:48] : fp_unit_res_q[63:48],
+                               fp_ma_cap_vld_s2_q[fk-4] ? ma_cap_data_q[fk][47:32] : fp_unit_res_q[47:32],
+                               fp_ma_cap_vld_s1_q[fk-4] ? ma_cap_data_q[fk][31:16] : fp_unit_res_q[31:16],
+                               fp_ma_cap_vld_s0_q[fk-4] ? ma_cap_data_q[fk][15:0]  : fp_unit_res_q[15:0]};
     end
   endgenerate
 
@@ -871,94 +780,44 @@ module sukuna_stage_ex #(
                                                                               {XLEN{1'b0}};
 
   // --------------------------------------------------------------------------
-  // Control Flow: Dedicated Per-Slot Branch Compares & Outcome Selection
+  // Control Flow: Single Main-Pipe Branch Comparator & Merged Outcome LUTs
   // --------------------------------------------------------------------------
   wire is_branch0 = m_valid && (m_br_type != `BR_NONE);
   wire is_jump0   = ex_is_jump_i;
 
-  wire br_cmp_eq_s0 = (fwd_l0_src1_br == fwd_l0_src2_br);
-  wire br_cmp_eq_s1 = (fwd_l1_src1_br == fwd_l1_src2_br);
-  wire br_cmp_ltu_s0;
-  wire br_cmp_ltu_s1;
-  wire [XLEN-1:0] _unused_br_sub_s0_d;
-  wire [XLEN-1:0] _unused_br_sub_s1_d;
+  wire br_cmp_eq = (m_src1_br == m_src2_br);
+  wire br_cmp_ltu;
+  wire [XLEN-1:0] _unused_br_sub_d;
 
   am_sub #(
     .W      (XLEN),
     .USE_DSP(0)
-  ) u_br_sub_s0 (
-    .a (fwd_l0_src1_br),
-    .b (fwd_l0_src2_br),
+  ) u_br_sub (
+    .a (m_src1_br),
+    .b (m_src2_br),
     .bi(1'b0),
-    .d (_unused_br_sub_s0_d),
-    .bo(br_cmp_ltu_s0)
+    .d (_unused_br_sub_d),
+    .bo(br_cmp_ltu)
   );
 
-  am_sub #(
-    .W      (XLEN),
-    .USE_DSP(0)
-  ) u_br_sub_s1 (
-    .a (fwd_l1_src1_br),
-    .b (fwd_l1_src2_br),
-    .bi(1'b0),
-    .d (_unused_br_sub_s1_d),
-    .bo(br_cmp_ltu_s1)
-  );
-
-  (* keep = "true" *) wire l0_is_jump_br = (l0_jump_type_i != `JUMP_NONE);
-  (* keep = "true" *) wire l1_is_jump_br = (l1_jump_type_i != `JUMP_NONE);
-  wire br_s1_s0 = fwd_l0_src1_br[XLEN-1];
-  wire br_s2_s0 = fwd_l0_src2_br[XLEN-1];
-  wire br_s1_s1 = fwd_l1_src1_br[XLEN-1];
-  wire br_s2_s1 = fwd_l1_src2_br[XLEN-1];
+  wire br_s1_sign = m_src1_br[XLEN-1];
+  wire br_s2_sign = m_src2_br[XLEN-1];
 
   // Pre-computed branch outcomes indexed by {cmp_eq, cmp_ltu}
-  (* keep = "true" *) wire br_s0_f00 = l0_is_jump_br || (l0_br_type_i == `BR_BNE) || (l0_br_type_i == `BR_BGEU) ||
-                                       ((l0_br_type_i == `BR_BLT) &&  br_s1_s0 && !br_s2_s0) ||
-                                       ((l0_br_type_i == `BR_BGE) && (!br_s1_s0 || br_s2_s0));
-  (* keep = "true" *) wire br_s0_f01 = l0_is_jump_br || (l0_br_type_i == `BR_BNE) || (l0_br_type_i == `BR_BLTU) ||
-                                       ((l0_br_type_i == `BR_BLT) && (br_s1_s0 || !br_s2_s0)) ||
-                                       ((l0_br_type_i == `BR_BGE) && !br_s1_s0 &&  br_s2_s0);
-  (* keep = "true" *) wire br_s0_f10 = l0_is_jump_br || (l0_br_type_i == `BR_BEQ) || (l0_br_type_i == `BR_BGEU) ||
-                                       ((l0_br_type_i == `BR_BLT) &&  br_s1_s0 && !br_s2_s0) ||
-                                       ((l0_br_type_i == `BR_BGE) && (!br_s1_s0 || br_s2_s0));
-  (* keep = "true" *) wire br_s0_f11 = l0_is_jump_br || (l0_br_type_i == `BR_BEQ) || (l0_br_type_i == `BR_BLTU) ||
-                                       ((l0_br_type_i == `BR_BLT) && (br_s1_s0 || !br_s2_s0)) ||
-                                       ((l0_br_type_i == `BR_BGE) && !br_s1_s0 &&  br_s2_s0);
+  (* keep = "true" *) wire br_f00 = is_jump0 || (m_br_type == `BR_BNE) || (m_br_type == `BR_BGEU) ||
+                                    ((m_br_type == `BR_BLT) &&  br_s1_sign && !br_s2_sign) ||
+                                    ((m_br_type == `BR_BGE) && (!br_s1_sign || br_s2_sign));
+  (* keep = "true" *) wire br_f01 = is_jump0 || (m_br_type == `BR_BNE) || (m_br_type == `BR_BLTU) ||
+                                    ((m_br_type == `BR_BLT) && (br_s1_sign || !br_s2_sign)) ||
+                                    ((m_br_type == `BR_BGE) && !br_s1_sign &&  br_s2_sign);
+  (* keep = "true" *) wire br_f10 = is_jump0 || (m_br_type == `BR_BEQ) || (m_br_type == `BR_BGEU) ||
+                                    ((m_br_type == `BR_BLT) &&  br_s1_sign && !br_s2_sign) ||
+                                    ((m_br_type == `BR_BGE) && (!br_s1_sign || br_s2_sign));
+  (* keep = "true" *) wire br_f11 = is_jump0 || (m_br_type == `BR_BEQ) || (m_br_type == `BR_BLTU) ||
+                                    ((m_br_type == `BR_BLT) && (br_s1_sign || !br_s2_sign)) ||
+                                    ((m_br_type == `BR_BGE) && !br_s1_sign &&  br_s2_sign);
 
-  (* keep = "true" *) wire br_s1_f00 = l1_is_jump_br || (l1_br_type_i == `BR_BNE) || (l1_br_type_i == `BR_BGEU) ||
-                                       ((l1_br_type_i == `BR_BLT) &&  br_s1_s1 && !br_s2_s1) ||
-                                       ((l1_br_type_i == `BR_BGE) && (!br_s1_s1 || br_s2_s1));
-  (* keep = "true" *) wire br_s1_f01 = l1_is_jump_br || (l1_br_type_i == `BR_BNE) || (l1_br_type_i == `BR_BLTU) ||
-                                       ((l1_br_type_i == `BR_BLT) && (br_s1_s1 || !br_s2_s1)) ||
-                                       ((l1_br_type_i == `BR_BGE) && !br_s1_s1 &&  br_s2_s1);
-  (* keep = "true" *) wire br_s1_f10 = l1_is_jump_br || (l1_br_type_i == `BR_BEQ) || (l1_br_type_i == `BR_BGEU) ||
-                                       ((l1_br_type_i == `BR_BLT) &&  br_s1_s1 && !br_s2_s1) ||
-                                       ((l1_br_type_i == `BR_BGE) && (!br_s1_s1 || br_s2_s1));
-  (* keep = "true" *) wire br_s1_f11 = l1_is_jump_br || (l1_br_type_i == `BR_BEQ) || (l1_br_type_i == `BR_BLTU) ||
-                                       ((l1_br_type_i == `BR_BLT) && (br_s1_s1 || !br_s2_s1)) ||
-                                       ((l1_br_type_i == `BR_BGE) && !br_s1_s1 &&  br_s2_s1);
-
-  wire br_take_s0;
-  wire br_take_s1;
-  sukuna_ex_mux4_lut u_br_take_s0 (
-    .s0_i (br_cmp_ltu_s0),
-    .s1_i (br_cmp_eq_s0),
-    .d00_i(br_s0_f00),
-    .d01_i(br_s0_f01),
-    .d10_i(br_s0_f10),
-    .d11_i(br_s0_f11),
-    .y_o  (br_take_s0)
-  );
-  sukuna_ex_mux4_lut u_br_take_s1 (
-    .s0_i (br_cmp_ltu_s1),
-    .s1_i (br_cmp_eq_s1),
-    .d00_i(br_s1_f00),
-    .d01_i(br_s1_f01),
-    .d10_i(br_s1_f10),
-    .d11_i(br_s1_f11),
-    .y_o  (br_take_s1)
-  );
+  wire br_take = br_cmp_eq ? (br_cmp_ltu ? br_f11 : br_f10) : (br_cmp_ltu ? br_f01 : br_f00);
 
   (* keep = "true" *) wire br_go_no_stall = m_valid && !priv_has_exc && !flush_pipe_i && !interrupt_pending_i;
 
@@ -1013,6 +872,9 @@ module sukuna_stage_ex #(
     .src2_i          (int_src2),
     .src1_b_i        (int_src1_b),
     .src2_b_i        (int_src2_b),
+    .src1_mul_i      (m_src1_mul),
+    .src1_mul_b31_i  (m_src1_mul_b31),
+    .src2_mul_b31_i  (m_src2_mul_b31),
     .src1_sh_b31_i   (m_src1_sh_b31),
     .src2_sh_lo_i    (m_src2_sh_lo),
     .src2_sh_hi_i    (m_src2_sh_hi_bus),
@@ -1039,7 +901,7 @@ module sukuna_stage_ex #(
   );
 
   // Branch / Jump Redirection Target Generation
-  wire [XLEN-1:0] branch_base = (m_jump_type == `JUMP_JALR) ? m_src1 : m_pc;
+  wire [XLEN-1:0] branch_base = ex_m_is_jalr_raw_i ? m_src1 : m_pc;
   wire [XLEN-1:0] calc_target_pc;
 
   am_add #(
@@ -1055,44 +917,54 @@ module sukuna_stage_ex #(
 
   // Target bit[1] alignment check for IALIGN=32 misaligned branch/jump trap
   assign br_target_bit1      = (branch_base[1] ^ m_imm[1]) ^ (branch_base[0] & m_imm[0]);
-  assign br_target_raw       = (m_jump_type == `JUMP_JALR) ? {calc_target_pc[XLEN-1:1], 1'b0} : calc_target_pc;
+  assign br_target_raw       = ex_m_is_jalr_raw_i ? {calc_target_pc[XLEN-1:1], 1'b0} : calc_target_pc;
   wire br_misal_pre          = m_valid && !m_fetch_fault && !m_acc_fault && !m_illegal &&
                                (is_branch0 || is_jump0) && br_target_bit1;
 
   wire ex_stall_n_br;
   (* keep = "true" *) wire br_misal_go_no_stall = !flush_i && !interrupt_pending_i && br_misal_pre;
+  (* keep = "true" *) wire br_r00 = trap_flush_i || (ex_stall_n_br && br_go_no_stall && br_f00);
+  (* keep = "true" *) wire br_r01 = trap_flush_i || (ex_stall_n_br && br_go_no_stall && br_f01);
+  (* keep = "true" *) wire br_r10 = trap_flush_i || (ex_stall_n_br && br_go_no_stall && br_f10);
+  (* keep = "true" *) wire br_r11 = trap_flush_i || (ex_stall_n_br && br_go_no_stall && br_f11);
+  (* keep = "true" *) wire br_m00 = ex_stall_n_br && br_misal_go_no_stall && br_f00;
+  (* keep = "true" *) wire br_m01 = ex_stall_n_br && br_misal_go_no_stall && br_f01;
+  (* keep = "true" *) wire br_m10 = ex_stall_n_br && br_misal_go_no_stall && br_f10;
+  (* keep = "true" *) wire br_m11 = ex_stall_n_br && br_misal_go_no_stall && br_f11;
+
   wire br_redirect_valid_int;
   wire br_flush_pipe_int;
   wire br_misal_d;
 
-  sukuna_ex_br_flush_lut u_br_redirect_lut (
-    .trap_flush_i(trap_flush_i),
-    .stall_n_i   (ex_stall_n_br),
-    .go_i        (br_go_no_stall),
-    .s1_older_i  (slot1_is_older_i),
-    .take_s0_i   (br_take_s0),
-    .take_s1_i   (br_take_s1),
-    .y_o         (br_redirect_valid_int)
+  sukuna_ex_mux4_lut u_br_redirect_lut (
+    .s0_i (br_cmp_ltu),
+    .s1_i (br_cmp_eq),
+    .d00_i(br_r00),
+    .d01_i(br_r01),
+    .d10_i(br_r10),
+    .d11_i(br_r11),
+    .y_o  (br_redirect_valid_int)
   );
-  sukuna_ex_br_flush_lut u_br_flush_lut (
-    .trap_flush_i(trap_flush_i),
-    .stall_n_i   (ex_stall_n_br),
-    .go_i        (br_go_no_stall),
-    .s1_older_i  (slot1_is_older_i),
-    .take_s0_i   (br_take_s0),
-    .take_s1_i   (br_take_s1),
-    .y_o         (br_flush_pipe_int)
+  sukuna_ex_mux4_lut u_br_flush_lut (
+    .s0_i (br_cmp_ltu),
+    .s1_i (br_cmp_eq),
+    .d00_i(br_r00),
+    .d01_i(br_r01),
+    .d10_i(br_r10),
+    .d11_i(br_r11),
+    .y_o  (br_flush_pipe_int)
   );
-  sukuna_ex_br_misal_lut u_br_misal_lut (
-    .stall_n_i (ex_stall_n_br),
-    .go_i      (br_misal_go_no_stall),
-    .s1_older_i(slot1_is_older_i),
-    .take_s0_i (br_take_s0),
-    .take_s1_i (br_take_s1),
-    .y_o       (br_misal_d)
+  sukuna_ex_mux4_lut u_br_misal_lut (
+    .s0_i (br_cmp_ltu),
+    .s1_i (br_cmp_eq),
+    .d00_i(br_m00),
+    .d01_i(br_m01),
+    .d10_i(br_m10),
+    .d11_i(br_m11),
+    .y_o  (br_misal_d)
   );
 
-  assign branch_mispredict_o = ex_stall_n_br && br_go_no_stall && (slot1_is_older_i ? br_take_s1 : br_take_s0);
+  assign branch_mispredict_o = ex_stall_n_br && br_go_no_stall && br_take;
   assign br_redirect_valid_o = br_redirect_valid_int;
   assign br_flush_pipe_o     = br_flush_pipe_int;
   assign branch_target_o     = br_target_raw;
@@ -1105,10 +977,10 @@ module sukuna_stage_ex #(
   wire [7:0]      ma_raw_op = ma_en_l0_i ? l0_mem_op_i : l1_mem_op_i;
   wire [7:0]      ma_op     = cbo_inval_as_flush ? {`AMO_CBO_FLUSH, ma_raw_op[3:0]} : ma_raw_op;
   wire [4:0]      ma_rd     = ma_en_l0_i ? l0_rd_i     : l1_rd_i;
-  wire [XLEN-1:0] ma_base   = ma_en_l0_i ? fwd_l0_src1_b : fwd_l1_src1_b;
+  wire [XLEN-1:0] ma_base   = ma_base_fwd;
   wire [XLEN-1:0] ma_offset = ma_en_l0_i ? l0_imm_i    : l1_imm_i;
   wire            ma_is_fp_store = (ma_raw_op[7:4] == `AMO_FP) && ma_raw_op[3];
-  wire [XLEN-1:0] ma_wdata  = ma_is_fp_store ? fwd_fpr_src2 : (ma_en_l0_i ? fwd_l0_src2_b : fwd_l1_src2_b);
+  wire [XLEN-1:0] ma_wdata  = ma_is_fp_store ? fwd_fpr_src2 : ma_wdata_gpr;
 
   // Preempt eligible EX instructions when async IRQ is pending (drain in-flight MA & WB CSR/sys first!)
   // Moves IRQ acceptance to l0_force_irq_q so WB irq_taken is 1 FF (breaks ma_busy -> u_wb -> trap_flush!)
@@ -1631,6 +1503,14 @@ module sukuna_stage_ex #(
   reg [XLEN-1:0] int_pc_plus4_q;
   reg [XLEN-1:0] l0_tval_q;
 
+  // Pipe-keyed ALN load match bits for MA capture release
+  wire [3:0] lu_m_al_pipe = {
+    ma_en_l0_i       ? lu_m_al[1] : lu_m_al[3],
+    ma_en_l0_i       ? lu_m_al[0] : lu_m_al[2],
+    slot1_is_older_i ? lu_m_al[3] : lu_m_al[1],
+    slot1_is_older_i ? lu_m_al[2] : lu_m_al[0]
+  };
+
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       wb_l0_pending_q      <= 1'b0;
@@ -1638,11 +1518,7 @@ module sukuna_stage_ex #(
       wb_hold_cap_q        <= 1'b0;
       wb_hold_cap_a_q      <= 4'd0;
       wb_hold_cap_b_q      <= 4'd0;
-      wb_hold_cap_br_s0_q  <= 4'd0;
-      wb_hold_cap_br_s1_q  <= 4'd0;
-      wb_hold_cap_br_s2_q  <= 4'd0;
-      wb_hold_cap_br_s3_q  <= 4'd0;
-      wb_hold_cap_sh_q     <= 1'b0;
+      wb_hold_cap_ma_q     <= 4'd0;
       wb_hold_pc_q         <= {XLEN{1'b0}};
       wb_hold_seq_q        <= 5'd0;
       wb_hold_rd_q         <= 5'd0;
@@ -1650,19 +1526,18 @@ module sukuna_stage_ex #(
       lu_wait_q            <= 7'd0;
       lu_wait_any_q        <= 1'b0;
       ma_cap_vld_q         <= 7'd0;
-      ma_cap_vld_s0_q      <= 7'd0;
-      ma_cap_vld_s1_q      <= 7'd0;
-      ma_cap_vld_s2_q      <= 7'd0;
-      ma_cap_vld_s3_q      <= 7'd0;
-      ma_cap_vld_b_s0_q    <= 4'd0;
-      ma_cap_vld_b_s1_q    <= 4'd0;
-      ma_cap_vld_b_s2_q    <= 4'd0;
-      ma_cap_vld_b_s3_q    <= 4'd0;
-      ma_cap_vld_br_s0_q   <= 4'd0;
-      ma_cap_vld_br_s1_q   <= 4'd0;
-      ma_cap_vld_br_s2_q   <= 4'd0;
-      ma_cap_vld_br_s3_q   <= 4'd0;
-      ma_cap_vld_sh_q      <= 4'd0;
+      m_ma_cap_vld_s0_q    <= 2'd0;
+      m_ma_cap_vld_s1_q    <= 2'd0;
+      m_ma_cap_vld_s2_q    <= 2'd0;
+      m_ma_cap_vld_s3_q    <= 2'd0;
+      ma_ma_cap_vld_s0_q   <= 2'd0;
+      ma_ma_cap_vld_s1_q   <= 2'd0;
+      ma_ma_cap_vld_s2_q   <= 2'd0;
+      ma_ma_cap_vld_s3_q   <= 2'd0;
+      fp_ma_cap_vld_s0_q   <= 3'd0;
+      fp_ma_cap_vld_s1_q   <= 3'd0;
+      fp_ma_cap_vld_s2_q   <= 3'd0;
+      fp_ma_cap_vld_s3_q   <= 3'd0;
       ma_cap_data_q[0]     <= {XLEN{1'b0}};
       ma_cap_data_q[1]     <= {XLEN{1'b0}};
       ma_cap_data_q[2]     <= {XLEN{1'b0}};
@@ -1704,24 +1579,16 @@ module sukuna_stage_ex #(
     end else begin
       // 1-Entry WB Hold Buffer (cleared ONLY on trap_flush_i or commit; never on branch flush_pipe_q!)
       if (trap_flush_i) begin
-        wb_l0_pending_q     <= 1'b0;
-        wb_hold_cap_q       <= 1'b0;
-        wb_hold_cap_a_q     <= 4'd0;
-        wb_hold_cap_b_q     <= 4'd0;
-        wb_hold_cap_br_s0_q <= 4'd0;
-        wb_hold_cap_br_s1_q <= 4'd0;
-        wb_hold_cap_br_s2_q <= 4'd0;
-        wb_hold_cap_br_s3_q <= 4'd0;
-        wb_hold_cap_sh_q    <= 1'b0;
+        wb_l0_pending_q  <= 1'b0;
+        wb_hold_cap_q    <= 1'b0;
+        wb_hold_cap_a_q  <= 4'd0;
+        wb_hold_cap_b_q  <= 4'd0;
+        wb_hold_cap_ma_q <= 4'd0;
       end else if (wb_hold) begin
-        wb_l0_pending_q     <= 1'b1;
-        wb_hold_cap_a_q     <= 4'hF;
-        wb_hold_cap_b_q     <= 4'hF;
-        wb_hold_cap_br_s0_q <= 4'hF;
-        wb_hold_cap_br_s1_q <= 4'hF;
-        wb_hold_cap_br_s2_q <= 4'hF;
-        wb_hold_cap_br_s3_q <= 4'hF;
-        wb_hold_cap_sh_q    <= 1'b1;
+        wb_l0_pending_q  <= 1'b1;
+        wb_hold_cap_a_q  <= 4'hF;
+        wb_hold_cap_b_q  <= 4'hF;
+        wb_hold_cap_ma_q <= 4'hF;
         if (!wb_hold_cap_q) begin
           wb_hold_cap_q  <= 1'b1;
           wb_hold_pc_q   <= int_pc_q;
@@ -1730,15 +1597,11 @@ module sukuna_stage_ex #(
           wb_hold_data_q <= int_out_result;
         end
       end else begin
-        wb_hold_cap_q       <= 1'b0;
-        wb_hold_cap_a_q     <= 4'd0;
-        wb_hold_cap_b_q     <= 4'd0;
-        wb_hold_cap_br_s0_q <= 4'd0;
-        wb_hold_cap_br_s1_q <= 4'd0;
-        wb_hold_cap_br_s2_q <= 4'd0;
-        wb_hold_cap_br_s3_q <= 4'd0;
-        wb_hold_cap_sh_q    <= 1'b0;
-        wb_l0_pending_q     <= l0_overlap_fire;
+        wb_hold_cap_q    <= 1'b0;
+        wb_hold_cap_a_q  <= 4'd0;
+        wb_hold_cap_b_q  <= 4'd0;
+        wb_hold_cap_ma_q <= 4'd0;
+        wb_l0_pending_q  <= l0_overlap_fire;
         if (l0_overlap_fire) begin
           wb_l0_wait_seq_q <= ma_issue_seq;
         end
@@ -1747,43 +1610,41 @@ module sukuna_stage_ex #(
       lu_wait_q     <= flush_i ? 7'd0 : (ex_freeze ? lu_wait_next : id_wait_entry_i);
       lu_wait_any_q <= (!flush_i && (ex_freeze ? lu_wait_next_any : id_wait_entry_any)) || fp_wait_any_next;
 
-      // ma_cap_vld_q[k] = 0: this cycle's BUF holds the newest value of source k.
+      // ma_cap_vld_q[k] = 0: this cycle's BUF holds the newest value of pipe source k.
       // A matching load in ALN is in BUF next cycle, so it is taken again
       if (flush_i || !ex_freeze) begin
         ma_cap_vld_q       <= 7'd0;
-        ma_cap_vld_s0_q    <= 7'd0;
-        ma_cap_vld_s1_q    <= 7'd0;
-        ma_cap_vld_s2_q    <= 7'd0;
-        ma_cap_vld_s3_q    <= 7'd0;
-        ma_cap_vld_b_s0_q  <= 4'd0;
-        ma_cap_vld_b_s1_q  <= 4'd0;
-        ma_cap_vld_b_s2_q  <= 4'd0;
-        ma_cap_vld_b_s3_q  <= 4'd0;
-        ma_cap_vld_br_s0_q <= 4'd0;
-        ma_cap_vld_br_s1_q <= 4'd0;
-        ma_cap_vld_br_s2_q <= 4'd0;
-        ma_cap_vld_br_s3_q <= 4'd0;
-        ma_cap_vld_sh_q    <= 4'd0;
+        m_ma_cap_vld_s0_q  <= 2'd0;
+        m_ma_cap_vld_s1_q  <= 2'd0;
+        m_ma_cap_vld_s2_q  <= 2'd0;
+        m_ma_cap_vld_s3_q  <= 2'd0;
+        ma_ma_cap_vld_s0_q <= 2'd0;
+        ma_ma_cap_vld_s1_q <= 2'd0;
+        ma_ma_cap_vld_s2_q <= 2'd0;
+        ma_ma_cap_vld_s3_q <= 2'd0;
+        fp_ma_cap_vld_s0_q <= 3'd0;
+        fp_ma_cap_vld_s1_q <= 3'd0;
+        fp_ma_cap_vld_s2_q <= 3'd0;
+        fp_ma_cap_vld_s3_q <= 3'd0;
       end else begin
-        ma_cap_vld_q       <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s0_q    <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s1_q    <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s2_q    <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s3_q    <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_b_s0_q  <= ~lu_m_al[3:0];
-        ma_cap_vld_b_s1_q  <= ~lu_m_al[3:0];
-        ma_cap_vld_b_s2_q  <= ~lu_m_al[3:0];
-        ma_cap_vld_b_s3_q  <= ~lu_m_al[3:0];
-        ma_cap_vld_br_s0_q <= ~lu_m_al[3:0];
-        ma_cap_vld_br_s1_q <= ~lu_m_al[3:0];
-        ma_cap_vld_br_s2_q <= ~lu_m_al[3:0];
-        ma_cap_vld_br_s3_q <= ~lu_m_al[3:0];
-        ma_cap_vld_sh_q    <= ~lu_m_al[3:0];
+        ma_cap_vld_q       <= ~{lu_m_al[6:4] | fp_hit[2:0], lu_m_al_pipe};
+        m_ma_cap_vld_s0_q  <= ~lu_m_al_pipe[1:0];
+        m_ma_cap_vld_s1_q  <= ~lu_m_al_pipe[1:0];
+        m_ma_cap_vld_s2_q  <= ~lu_m_al_pipe[1:0];
+        m_ma_cap_vld_s3_q  <= ~lu_m_al_pipe[1:0];
+        ma_ma_cap_vld_s0_q <= ~lu_m_al_pipe[3:2];
+        ma_ma_cap_vld_s1_q <= ~lu_m_al_pipe[3:2];
+        ma_ma_cap_vld_s2_q <= ~lu_m_al_pipe[3:2];
+        ma_ma_cap_vld_s3_q <= ~lu_m_al_pipe[3:2];
+        fp_ma_cap_vld_s0_q <= ~(lu_m_al[6:4] | fp_hit[2:0]);
+        fp_ma_cap_vld_s1_q <= ~(lu_m_al[6:4] | fp_hit[2:0]);
+        fp_ma_cap_vld_s2_q <= ~(lu_m_al[6:4] | fp_hit[2:0]);
+        fp_ma_cap_vld_s3_q <= ~(lu_m_al[6:4] | fp_hit[2:0]);
       end
-      if (!ma_cap_vld_q[0] && (fwd_sel_l0_rs1_ctrl == FWD_MA_WB)) ma_cap_data_q[0] <= ma_wb_data;
-      if (!ma_cap_vld_q[1] && (fwd_sel_l0_rs2_ctrl == FWD_MA_WB)) ma_cap_data_q[1] <= ma_wb_data;
-      if (!ma_cap_vld_q[2] && (fwd_sel_l1_rs1_ctrl == FWD_MA_WB)) ma_cap_data_q[2] <= ma_wb_data;
-      if (!ma_cap_vld_q[3] && (fwd_sel_l1_rs2_ctrl == FWD_MA_WB)) ma_cap_data_q[3] <= ma_wb_data;
+      if (!ma_cap_vld_q[0] && (fwd_sel_m_rs1_ctrl  == FWD_MA_WB)) ma_cap_data_q[0] <= ma_wb_data;
+      if (!ma_cap_vld_q[1] && (fwd_sel_m_rs2_ctrl  == FWD_MA_WB)) ma_cap_data_q[1] <= ma_wb_data;
+      if (!ma_cap_vld_q[2] && (fwd_sel_ma_rs1_ctrl == FWD_MA_WB)) ma_cap_data_q[2] <= ma_wb_data;
+      if (!ma_cap_vld_q[3] && (fwd_sel_ma_rs2_ctrl == FWD_MA_WB)) ma_cap_data_q[3] <= ma_wb_data;
       if (!ma_cap_vld_q[4] && (fwd_sel_fpr_rs1_i != FWD_NONE))
         ma_cap_data_q[4] <= (fwd_sel_fpr_rs1_i == FWD_MA_WB) ? ma_wb_data : fp_unit_res_q;
       if (!ma_cap_vld_q[5] && (fwd_sel_fpr_rs2_i != FWD_NONE))
@@ -2044,18 +1905,23 @@ module sukuna_stage_ex #(
   wire stallchk_other      = fp_busy || lu_wait_any_q || wb_hold || non_ma_wait_f || ma_pipe_stall_f ||
                              ma_serial_stall_f || irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
 
-  wire [XLEN-1:0] orig_eff_ma_wb0 = ma_cap_vld_q[0] ? ma_cap_data_q[0] : ma_wb_data;
-  wire [XLEN-1:0] orig_eff_ma_wb1 = ma_cap_vld_q[1] ? ma_cap_data_q[1] : ma_wb_data;
-  wire [XLEN-1:0] orig_eff_ma_wb2 = ma_cap_vld_q[2] ? ma_cap_data_q[2] : ma_wb_data;
-  wire [XLEN-1:0] orig_eff_ma_wb3 = ma_cap_vld_q[3] ? ma_cap_data_q[3] : ma_wb_data;
-  wire [XLEN-1:0] orig_fwd_l0_src1 = (fwd_sel_l0_rs1_ctrl == FWD_INT_WB) ? int_wb_data     :
-                                     (fwd_sel_l0_rs1_ctrl == FWD_MA_WB)  ? orig_eff_ma_wb0 : l0_src1_i;
-  wire [XLEN-1:0] orig_fwd_l0_src2 = (fwd_sel_l0_rs2_ctrl == FWD_INT_WB) ? int_wb_data     :
-                                     (fwd_sel_l0_rs2_ctrl == FWD_MA_WB)  ? orig_eff_ma_wb1 : l0_src2_i;
-  wire [XLEN-1:0] orig_fwd_l1_src1 = (fwd_sel_l1_rs1_ctrl == FWD_INT_WB) ? int_wb_data     :
-                                     (fwd_sel_l1_rs1_ctrl == FWD_MA_WB)  ? orig_eff_ma_wb2 : l1_src1_i;
-  wire [XLEN-1:0] orig_fwd_l1_src2 = (fwd_sel_l1_rs2_ctrl == FWD_INT_WB) ? int_wb_data     :
-                                     (fwd_sel_l1_rs2_ctrl == FWD_MA_WB)  ? orig_eff_ma_wb3 : l1_src2_i;
+  wire [XLEN-1:0] orig_eff_ma_wb0  = ma_cap_vld_q[0] ? ma_cap_data_q[0] : ma_wb_data;
+  wire [XLEN-1:0] orig_eff_ma_wb1  = ma_cap_vld_q[1] ? ma_cap_data_q[1] : ma_wb_data;
+  wire [XLEN-1:0] orig_eff_ma_wb2  = ma_cap_vld_q[2] ? ma_cap_data_q[2] : ma_wb_data;
+  wire [XLEN-1:0] orig_eff_ma_wb3  = ma_cap_vld_q[3] ? ma_cap_data_q[3] : ma_wb_data;
+  wire [XLEN-1:0] orig_m_reg_s1    = slot1_is_older_i ? l1_src1_i : l0_src1_i;
+  wire [XLEN-1:0] orig_m_reg_s2    = slot1_is_older_i ? l1_src2_i : l0_src2_i;
+  wire [XLEN-1:0] orig_ma_reg_s1   = ma_en_l0_i ? l0_src1_i : l1_src1_i;
+  wire [XLEN-1:0] orig_ma_reg_s2   = ma_en_l0_i ? l0_src2_i : l1_src2_i;
+  wire [XLEN-1:0] orig_m_src1      = (fwd_sel_m_rs1_ctrl  == FWD_INT_WB) ? int_wb_data     :
+                                     (fwd_sel_m_rs1_ctrl  == FWD_MA_WB)  ? orig_eff_ma_wb0 : orig_m_reg_s1;
+  wire [XLEN-1:0] orig_m_src2      = (fwd_sel_m_rs2_ctrl  == FWD_INT_WB) ? int_wb_data     :
+                                     (fwd_sel_m_rs2_ctrl  == FWD_MA_WB)  ? orig_eff_ma_wb1 : orig_m_reg_s2;
+  wire [XLEN-1:0] orig_ma_base     = (fwd_sel_ma_rs1_ctrl == FWD_INT_WB) ? int_wb_data     :
+                                     (fwd_sel_ma_rs1_ctrl == FWD_MA_WB)  ? orig_eff_ma_wb2 : orig_ma_reg_s1;
+  wire [XLEN-1:0] orig_ma_wdata    = (fwd_sel_ma_rs2_ctrl == FWD_INT_WB) ? int_wb_data     :
+                                     (fwd_sel_ma_rs2_ctrl == FWD_MA_WB)  ? orig_eff_ma_wb3 : orig_ma_reg_s2;
+  wire [XLEN-1:0] orig_branch_base = (m_jump_type == `JUMP_JALR) ? orig_m_src1 : m_pc;
   wire            orig_cmp_eq      = (m_src1 == m_src2);
   wire            orig_cmp_ltu     = (m_src1 < m_src2);
   wire            orig_cmp_lt      = (m_src1[XLEN-1] != m_src2[XLEN-1]) ? m_src1[XLEN-1] : orig_cmp_ltu;
@@ -2106,45 +1972,38 @@ module sukuna_stage_ex #(
                  l1i_stall_early_o, stall_early_eu_l1i, l1i_stall_ma_pipe_o, stall_ma_pipe_l1i);
         $fatal(1, "stage_ex l1i stall pre-term equivalence failed");
       end
-      if ((fwd_sel_l0_rs1_a_i[3:2] !== fwd_sel_l0_rs1_ctrl) || (fwd_sel_l0_rs1_b_i !== {2{fwd_sel_l0_rs1_ctrl}}) ||
-          (fwd_sel_l0_rs1_br_i     !== {4{fwd_sel_l0_rs1_ctrl}}) ||
-          (fwd_sel_l0_rs2_a_i[3:2] !== fwd_sel_l0_rs2_ctrl) || (fwd_sel_l0_rs2_b_i !== {2{fwd_sel_l0_rs2_ctrl}}) ||
-          (fwd_sel_l0_rs2_br_i     !== {4{fwd_sel_l0_rs2_ctrl}}) ||
-          (fwd_sel_l1_rs1_a_i[3:2] !== fwd_sel_l1_rs1_ctrl) || (fwd_sel_l1_rs1_b_i !== {2{fwd_sel_l1_rs1_ctrl}}) ||
-          (fwd_sel_l1_rs1_br_i     !== {4{fwd_sel_l1_rs1_ctrl}}) ||
-          (fwd_sel_l1_rs2_a_i[3:2] !== fwd_sel_l1_rs2_ctrl) || (fwd_sel_l1_rs2_b_i !== {2{fwd_sel_l1_rs2_ctrl}}) ||
-          (fwd_sel_l1_rs2_br_i     !== {4{fwd_sel_l1_rs2_ctrl}})) begin
+      if ((fwd_sel_m_rs1_a_i   !== {4{fwd_sel_m_rs1_ctrl}}) || (fwd_sel_m_rs1_br_i  !== {4{fwd_sel_m_rs1_ctrl}}) ||
+          (fwd_sel_m_rs1_b_i   !== {4{fwd_sel_m_rs1_ctrl}}) || (fwd_sel_m_rs1_mul_i !== {4{fwd_sel_m_rs1_ctrl}}) ||
+          (fwd_sel_m_rs1_sh_i  !== fwd_sel_m_rs1_ctrl)      ||
+          (fwd_sel_m_rs2_a_i   !== {4{fwd_sel_m_rs2_ctrl}}) || (fwd_sel_m_rs2_br_i  !== {4{fwd_sel_m_rs2_ctrl}}) ||
+          (fwd_sel_m_rs2_b_i   !== {4{fwd_sel_m_rs2_ctrl}}) || (fwd_sel_m_rs2_sh_i  !== {2{fwd_sel_m_rs2_ctrl}}) ||
+          (fwd_sel_ma_rs1_i    !== {4{fwd_sel_ma_rs1_ctrl}}) || (fwd_sel_ma_rs2_i   !== {4{fwd_sel_ma_rs2_ctrl}})) begin
         $fatal(1, "stage_ex: fwd_sel copy mismatch");
       end
-      if ((ma_cap_vld_s0_q !== ma_cap_vld_q) || (ma_cap_vld_s1_q !== ma_cap_vld_q) ||
-          (ma_cap_vld_s2_q !== ma_cap_vld_q) || (ma_cap_vld_s3_q !== ma_cap_vld_q) ||
-          (ma_cap_vld_b_s0_q  !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s1_q  !== ma_cap_vld_q[3:0]) ||
-          (ma_cap_vld_b_s2_q  !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s3_q  !== ma_cap_vld_q[3:0]) ||
-          (ma_cap_vld_br_s0_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_br_s1_q !== ma_cap_vld_q[3:0]) ||
-          (ma_cap_vld_br_s2_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_br_s3_q !== ma_cap_vld_q[3:0]) ||
-          (ma_cap_vld_sh_q    !== ma_cap_vld_q[3:0])) begin
+      if ((m_ma_cap_vld_s0_q  !== ma_cap_vld_q[1:0]) || (m_ma_cap_vld_s1_q  !== ma_cap_vld_q[1:0]) ||
+          (m_ma_cap_vld_s2_q  !== ma_cap_vld_q[1:0]) || (m_ma_cap_vld_s3_q  !== ma_cap_vld_q[1:0]) ||
+          (ma_ma_cap_vld_s0_q !== ma_cap_vld_q[3:2]) || (ma_ma_cap_vld_s1_q !== ma_cap_vld_q[3:2]) ||
+          (ma_ma_cap_vld_s2_q !== ma_cap_vld_q[3:2]) || (ma_ma_cap_vld_s3_q !== ma_cap_vld_q[3:2]) ||
+          (fp_ma_cap_vld_s0_q !== ma_cap_vld_q[6:4]) || (fp_ma_cap_vld_s1_q !== ma_cap_vld_q[6:4]) ||
+          (fp_ma_cap_vld_s2_q !== ma_cap_vld_q[6:4]) || (fp_ma_cap_vld_s3_q !== ma_cap_vld_q[6:4])) begin
         $fatal(1, "stage_ex: ma_cap_vld copy mismatch");
       end
-      if ((wb_hold_cap_a_q     !== {4{wb_hold_cap_q}}) || (wb_hold_cap_b_q     !== {4{wb_hold_cap_q}}) ||
-          (wb_hold_cap_br_s0_q !== {4{wb_hold_cap_q}}) || (wb_hold_cap_br_s1_q !== {4{wb_hold_cap_q}}) ||
-          (wb_hold_cap_br_s2_q !== {4{wb_hold_cap_q}}) || (wb_hold_cap_br_s3_q !== {4{wb_hold_cap_q}}) ||
-          (wb_hold_cap_sh_q    !== wb_hold_cap_q)) begin
+      if ((wb_hold_cap_a_q  !== {4{wb_hold_cap_q}}) || (wb_hold_cap_b_q  !== {4{wb_hold_cap_q}}) ||
+          (wb_hold_cap_ma_q !== {4{wb_hold_cap_q}})) begin
         $fatal(1, "stage_ex: wb_hold_cap copy mismatch");
       end
-      if ((m_src1_b !== m_src1) || (m_src2_b !== m_src2) ||
-          (fwd_l0_src1 !== orig_fwd_l0_src1) || (fwd_l0_src2 !== orig_fwd_l0_src2) ||
-          (fwd_l1_src1 !== orig_fwd_l1_src1) || (fwd_l1_src2 !== orig_fwd_l1_src2) ||
-          (fwd_l0_src1_b  !== fwd_l0_src1) || (fwd_l0_src2_b  !== fwd_l0_src2) ||
-          (fwd_l1_src1_b  !== fwd_l1_src1) || (fwd_l1_src2_b  !== fwd_l1_src2) ||
-          (fwd_l0_src1_br !== fwd_l0_src1) || (fwd_l0_src2_br !== fwd_l0_src2) ||
-          (fwd_l1_src1_br !== fwd_l1_src1) || (fwd_l1_src2_br !== fwd_l1_src2)) begin
+      if ((m_src1 !== orig_m_src1) || (m_src2 !== orig_m_src2) ||
+          (m_src1_b !== orig_m_src1) || (m_src2_b !== orig_m_src2) ||
+          (m_src1_br !== orig_m_src1) || (m_src2_br !== orig_m_src2) ||
+          (m_src1_mul !== orig_m_src1) ||
+          (m_src1_mul_b31 !== {4{orig_m_src1[31]}}) || (m_src2_mul_b31 !== {4{orig_m_src2[31]}}) ||
+          (ma_valid && ((ma_base_fwd !== orig_ma_base) || (ma_wdata_gpr !== orig_ma_wdata))) ||
+          (branch_base !== orig_branch_base)) begin
         $fatal(1, "stage_ex: operand copy mismatch");
       end
-      if ((br_cmp_eq_s0  !== (fwd_l0_src1 == fwd_l0_src2)) || (br_cmp_eq_s1  !== (fwd_l1_src1 == fwd_l1_src2)) ||
-          (br_cmp_ltu_s0 !== (fwd_l0_src1 <  fwd_l0_src2)) || (br_cmp_ltu_s1 !== (fwd_l1_src1 <  fwd_l1_src2)) ||
-          ((slot1_is_older_i ? br_cmp_eq_s1  : br_cmp_eq_s0)  !== orig_cmp_eq) ||
-          ((slot1_is_older_i ? br_cmp_ltu_s1 : br_cmp_ltu_s0) !== orig_cmp_ltu) ||
-          (m_valid && ((slot1_is_older_i ? br_take_s1 : br_take_s0) !== orig_br_taken)) ||
+      if ((br_cmp_eq  !== orig_cmp_eq)  ||
+          (br_cmp_ltu !== orig_cmp_ltu) ||
+          (m_valid && (br_take !== orig_br_taken)) ||
           (ex_stall_n_br       !== !ex_freeze) ||
           (branch_mispredict_o !== orig_br_mispredict) ||
           (br_redirect_valid_o !== orig_br_redirect) ||
@@ -2155,11 +2014,8 @@ module sukuna_stage_ex #(
                  br_flush_pipe_o, orig_br_redirect, br_misal_d, orig_br_misal_d);
         $fatal(1, "stage_ex: branch evaluation equivalence failed");
       end
-      if ((fwd_sh_l0_src1_b31 !== fwd_l0_src1[31]) || (fwd_sh_l1_src1_b31 !== fwd_l1_src1[31]) ||
-          (fwd_sh_l0_src2 !== fwd_l0_src2[5:0]) || (fwd_sh_l1_src2 !== fwd_l1_src2[5:0]) ||
-          (m_src1_sh_b31 !== m_src1[31]) || (m_src2_sh_lo !== m_src2[2:0]) ||
-          (m_src2_sh_hi[0] !== orig_sh_amt_hi) || (m_src2_sh_hi[1] !== orig_sh_amt_hi) ||
-          (m_src2_sh_hi[2] !== orig_sh_amt_hi) || (m_src2_sh_hi[3] !== orig_sh_amt_hi)) begin
+      if ((m_src1_sh_b31 !== m_src1[31]) || (m_src2_sh_lo !== m_src2[2:0]) ||
+          (m_src2_sh_hi_bus !== {8{orig_sh_amt_hi}})) begin
         $fatal(1, "stage_ex: shifter control operand copy mismatch");
       end
       if ((non_ma_wait_f !== trapchk_non_ma_wait) || (sys_ma_stall_f !== trapchk_sys_ma_wait)) begin
@@ -2172,9 +2028,10 @@ module sukuna_stage_ex #(
                  ex_stall_o, other_ex_stall, int_busy || stallchk_other, stallchk_other, m_pc);
         $fatal(1, "stage_ex stall equivalence failed");
       end
-      if ((s1_older_s1_lo_i !== slot1_is_older_i) || (s1_older_s1_hi_i !== slot1_is_older_i) ||
-          (s1_older_s2_lo_i !== slot1_is_older_i) || (s1_older_s2_hi_i !== slot1_is_older_i)) begin
-        $fatal(1, "stage_ex: replicated slot1_is_older mismatch");
+      if ((s1_older_s1_i !== {4{slot1_is_older_i}}) || (s1_older_s2_i !== {4{slot1_is_older_i}}) ||
+          (ma_en_l0_base_i !== {4{ma_en_l0_base_i[0]}}) || (ma_en_l0_wdata_i !== ma_en_l0_base_i) ||
+          (ma_valid && (ma_en_l0_base_i !== {4{ma_en_l0_i}}))) begin
+        $fatal(1, "stage_ex: replicated slot select mismatch");
       end
       if (lu_wait_any_q !== ((|lu_wait_q) || (|fp_wait_q) || fp_port_wait_q)) begin
         $fatal(1, "stage_ex: lu_wait_any_q mismatch");
@@ -2196,13 +2053,13 @@ module sukuna_stage_ex #(
           (stall_early_eu_l1i !== stall_early_eu) || (stall_ma_pipe_l1i !== stall_ma_pipe)) begin
         $fatal(1, "stage_ex: AGU state copy mismatch");
       end
-      if ((lu_wait_q[0] && (fwd_sel_l0_rs1_ctrl != FWD_MA_WB)) ||
-          (lu_wait_q[1] && (fwd_sel_l0_rs2_ctrl != FWD_MA_WB)) ||
-          (lu_wait_q[2] && (fwd_sel_l1_rs1_ctrl != FWD_MA_WB)) ||
-          (lu_wait_q[3] && (fwd_sel_l1_rs2_ctrl != FWD_MA_WB)) ||
-          (lu_wait_q[4] && (fwd_sel_fpr_rs1_i   != FWD_MA_WB)) ||
-          (lu_wait_q[5] && (fwd_sel_fpr_rs2_i   != FWD_MA_WB)) ||
-          (lu_wait_q[6] && (fwd_sel_fpr_rs3_i   != FWD_MA_WB))) begin
+      if (((slot1_is_older_i ? lu_wait_q[2] : lu_wait_q[0]) && (fwd_sel_m_rs1_ctrl != FWD_MA_WB)) ||
+          ((slot1_is_older_i ? lu_wait_q[3] : lu_wait_q[1]) && (fwd_sel_m_rs2_ctrl != FWD_MA_WB)) ||
+          ((ma_en_l0_i || ma_en_l1_i) && (ma_en_l0_i ? lu_wait_q[0] : lu_wait_q[2]) && (fwd_sel_ma_rs1_ctrl != FWD_MA_WB)) ||
+          ((ma_en_l0_i || ma_en_l1_i) && (ma_en_l0_i ? lu_wait_q[1] : lu_wait_q[3]) && (fwd_sel_ma_rs2_ctrl != FWD_MA_WB)) ||
+          (lu_wait_q[4] && (fwd_sel_fpr_rs1_i != FWD_MA_WB)) ||
+          (lu_wait_q[5] && (fwd_sel_fpr_rs2_i != FWD_MA_WB)) ||
+          (lu_wait_q[6] && (fwd_sel_fpr_rs3_i != FWD_MA_WB))) begin
         $fatal(1, "stage_ex: lu_wait_q active without FWD_MA_WB");
       end
       if (!ex_freeze && !flush_i && ((lu_wait_q != 7'd0) || (fp_wait_q != 4'd0) || fp_port_wait_q)) begin
@@ -2213,25 +2070,27 @@ module sukuna_stage_ex #(
   // Every used MA_WB source reads the BUF cycle of its load, now or captured
   wire ma_gpr_out = ma_out_valid && !ma_out_writes_fpr;
   wire ma_fpr_out = ma_out_valid &&  ma_out_writes_fpr;
+  wire [4:0] ma_rs1_chk = ma_en_l0_i ? l0_rs1_i : l1_rs1_i;
+  wire [4:0] ma_rs2_chk = ma_en_l0_i ? l0_rs2_i : l1_rs2_i;
   wire [6:0] buf_m = {
     ma_fpr_out && (ma_out_rd == fpr_rs3_i),
     ma_fpr_out && (ma_out_rd == fpr_rs2_i),
     ma_fpr_out && (ma_out_rd == fpr_rs1_i),
-    ma_gpr_out && (ma_out_rd == l1_rs2_i),
-    ma_gpr_out && (ma_out_rd == l1_rs1_i),
-    ma_gpr_out && (ma_out_rd == l0_rs2_i),
-    ma_gpr_out && (ma_out_rd == l0_rs1_i)
+    ma_gpr_out && (ma_out_rd == ma_rs2_chk),
+    ma_gpr_out && (ma_out_rd == ma_rs1_chk),
+    ma_gpr_out && (ma_out_rd == m_rs2),
+    ma_gpr_out && (ma_out_rd == m_rs1)
   };
   wire [6:0] sel_ma_wb = {
     fwd_sel_fpr_rs3_i   == FWD_MA_WB,
     fwd_sel_fpr_rs2_i   == FWD_MA_WB,
     fwd_sel_fpr_rs1_i   == FWD_MA_WB,
-    fwd_sel_l1_rs2_ctrl == FWD_MA_WB,
-    fwd_sel_l1_rs1_ctrl == FWD_MA_WB,
-    fwd_sel_l0_rs2_ctrl == FWD_MA_WB,
-    fwd_sel_l0_rs1_ctrl == FWD_MA_WB
+    fwd_sel_ma_rs2_ctrl == FWD_MA_WB,
+    fwd_sel_ma_rs1_ctrl == FWD_MA_WB,
+    fwd_sel_m_rs2_ctrl  == FWD_MA_WB,
+    fwd_sel_m_rs1_ctrl  == FWD_MA_WB
   };
-  wire [6:0] src_live = {{3{m_valid}}, {2{l1_valid_i}}, {2{l0_valid_i}}};
+  wire [6:0] src_live = {{3{m_valid}}, {2{ma_valid}}, {2{m_valid}}};
   reg [6:0] cap_seen_q;
   wire [6:0] cap_seen = (ma_cap_vld_q & cap_seen_q) | (~ma_cap_vld_q & buf_m);
   always @(posedge clk_i or negedge rst_ni) begin
@@ -2380,11 +2239,11 @@ module sukuna_stage_ex #(
   wire       ld_accept     = ma_req_valid && ma_accept_rdy;
   wire       ld_is_fpr     = (ma_op[7:4] == `AMO_FP) && !ma_op[3];
   wire [6:0] ld_exp_vld    = {fpr_ld_q[fpr_rs3_i], fpr_ld_q[fpr_rs2_i], fpr_ld_q[fpr_rs1_i],
-                              gpr_ld_q[l1_rs2_i], gpr_ld_q[l1_rs1_i],
-                              gpr_ld_q[l0_rs2_i], gpr_ld_q[l0_rs1_i]};
+                              gpr_ld_q[ma_rs2_chk], gpr_ld_q[ma_rs1_chk],
+                              gpr_ld_q[m_rs2], gpr_ld_q[m_rs1]};
   wire [34:0] ld_exp_seq   = {fpr_ld_seq_q[fpr_rs3_i], fpr_ld_seq_q[fpr_rs2_i], fpr_ld_seq_q[fpr_rs1_i],
-                              gpr_ld_seq_q[l1_rs2_i], gpr_ld_seq_q[l1_rs1_i],
-                              gpr_ld_seq_q[l0_rs2_i], gpr_ld_seq_q[l0_rs1_i]};
+                              gpr_ld_seq_q[ma_rs2_chk], gpr_ld_seq_q[ma_rs1_chk],
+                              gpr_ld_seq_q[m_rs2], gpr_ld_seq_q[m_rs1]};
   reg        cap_tag_vld_q [0:6];
   reg [4:0]  cap_tag_seq_q [0:6];
   integer    src_k;
@@ -2408,9 +2267,11 @@ module sukuna_stage_ex #(
   assign u_chk_dec_uses1 = chkm_fpr1;
   assign u_chk_dec_uses2 = chkm_fpr2;
   assign u_chk_dec_uses3 = chkm_fpr3;
-  wire [6:0] src_read  = {chkm_fpr3, chkm_fpr2, chkm_fpr1,
-                          !chk1_exc && !chk1_no_rs2, !chk1_exc && !chk1_no_rs1,
-                          !chk0_exc && !chk0_no_rs2, !chk0_exc && !chk0_no_rs1};
+  wire       chkm_r1   = slot1_is_older_i ? (!chk1_exc && !chk1_no_rs1) : (!chk0_exc && !chk0_no_rs1);
+  wire       chkm_r2   = slot1_is_older_i ? (!chk1_exc && !chk1_no_rs2) : (!chk0_exc && !chk0_no_rs2);
+  wire       chkma_r1  = ma_en_l0_i ? (!chk0_exc && !chk0_no_rs1) : (!chk1_exc && !chk1_no_rs1);
+  wire       chkma_r2  = ma_en_l0_i ? (!chk0_exc && !chk0_no_rs2) : (!chk1_exc && !chk1_no_rs2);
+  wire [6:0] src_read  = {chkm_fpr3, chkm_fpr2, chkm_fpr1, chkma_r2, chkma_r1, chkm_r2, chkm_r1};
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       gpr_ld_q <= 32'd0;
@@ -2447,8 +2308,8 @@ module sukuna_stage_ex #(
     end
   end
 
-  wire any_gpr_fwd_int = (fwd_sel_l0_rs1_ctrl == FWD_INT_WB) || (fwd_sel_l0_rs2_ctrl == FWD_INT_WB) ||
-                         (fwd_sel_l1_rs1_ctrl == FWD_INT_WB) || (fwd_sel_l1_rs2_ctrl == FWD_INT_WB);
+  wire any_gpr_fwd_int = (m_valid && ((fwd_sel_m_rs1_ctrl == FWD_INT_WB) || (fwd_sel_m_rs2_ctrl == FWD_INT_WB))) ||
+                         (ma_valid && ((fwd_sel_ma_rs1_ctrl == FWD_INT_WB) || (fwd_sel_ma_rs2_ctrl == FWD_INT_WB)));
   wire any_fpr_fwd_int = (fwd_sel_fpr_rs1_i == FWD_INT_WB) || (fwd_sel_fpr_rs2_i == FWD_INT_WB) ||
                          (fwd_sel_fpr_rs3_i == FWD_INT_WB);
   // The first FPR source that takes the FPU result
@@ -2522,10 +2383,10 @@ module sukuna_stage_ex #(
   reg [31:0] cov_br_beq_q, cov_br_bne_q, cov_br_blt_q, cov_br_bge_q, cov_br_bltu_q, cov_br_bgeu_q;
   reg [31:0] cov_br_s0_q, cov_br_s1_q, cov_br_misal_q, cov_jalr_carry_q;
   reg [31:0] cov_br_fwd_int_q, cov_br_fwd_ma_q, cov_br_fwd_cap_q, cov_br_fwd_hold_q, cov_fence_i_q;
-  wire [1:0] cov_m_sel1 = slot1_is_older_i ? fwd_sel_l1_rs1_ctrl : fwd_sel_l0_rs1_ctrl;
-  wire [1:0] cov_m_sel2 = slot1_is_older_i ? fwd_sel_l1_rs2_ctrl : fwd_sel_l0_rs2_ctrl;
-  wire       cov_m_cap1 = slot1_is_older_i ? ma_cap_vld_q[2]     : ma_cap_vld_q[0];
-  wire       cov_m_cap2 = slot1_is_older_i ? ma_cap_vld_q[3]     : ma_cap_vld_q[1];
+  wire [1:0] cov_m_sel1 = fwd_sel_m_rs1_ctrl;
+  wire [1:0] cov_m_sel2 = fwd_sel_m_rs2_ctrl;
+  wire       cov_m_cap1 = ma_cap_vld_q[0];
+  wire       cov_m_cap2 = ma_cap_vld_q[1];
   wire       cov_br_fire = !ex_freeze && !flush_i && is_branch0 && !priv_has_exc && !interrupt_pending_i;
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -2640,34 +2501,35 @@ module sukuna_stage_ex #(
 `endif
 
   wire _unused = &{1'b0, stall_i, l0_use_imm_i, l0_use_pc_i,
-                   _unused_br_sub_s0_d, _unused_br_sub_s1_d,
+                   _unused_br_sub_d, m_jump_type,
                    m_rs2, l1_rs1_i, l1_rs2_i, l0_uses_gpr_rs2_i, l0_writes_gpr_i,
                    1'b0};
 
 endmodule
 
 (* dont_touch = "true" *)
-module sukuna_ex_fwd_ma_lut (
+module sukuna_ex_fwd_sel3_lut (
   input  wire [1:0] sel_i,
-  input  wire       ma_cap_vld_i,
-  input  wire       ma_cap_data_i,
-  input  wire       ma_wb_data_i,
-  input  wire       reg_src_i,
+  input  wire       int_d_i,
+  input  wire       ma_d_i,
+  input  wire       reg_d_i,
   output wire       y_o
 );
-  assign y_o = (sel_i == 2'd2) ? (ma_cap_vld_i ? ma_cap_data_i : ma_wb_data_i) : reg_src_i;
+  assign y_o = (sel_i == 2'd1) ? int_d_i :
+               (sel_i == 2'd2) ? ma_d_i  : reg_d_i;
 endmodule
 
 (* dont_touch = "true" *)
-module sukuna_ex_fwd_int_lut (
+module sukuna_ex_fwd_sel3_andn_lut (
   input  wire [1:0] sel_i,
-  input  wire       wb_hold_cap_i,
-  input  wire       wb_hold_data_i,
-  input  wire       int_res_i,
-  input  wire       ma_or_reg_i,
+  input  wire       int_d_i,
+  input  wire       ma_d_i,
+  input  wire       reg_d_i,
+  input  wire       en_ni,
   output wire       y_o
 );
-  assign y_o = (sel_i == 2'd1) ? (wb_hold_cap_i ? wb_hold_data_i : int_res_i) : ma_or_reg_i;
+  assign y_o = !en_ni && ((sel_i == 2'd1) ? int_d_i :
+                          (sel_i == 2'd2) ? ma_d_i  : reg_d_i);
 endmodule
 
 (* dont_touch = "true" *)
@@ -2678,17 +2540,6 @@ module sukuna_ex_mux2_lut (
   output wire y_o
 );
   assign y_o = s_i ? b_i : a_i;
-endmodule
-
-(* dont_touch = "true" *)
-module sukuna_ex_mux2_andn_lut (
-  input  wire s_i,
-  input  wire a_i,
-  input  wire b_i,
-  input  wire en_ni,
-  output wire y_o
-);
-  assign y_o = !en_ni && (s_i ? b_i : a_i);
 endmodule
 
 (* dont_touch = "true" *)
@@ -2724,29 +2575,4 @@ module sukuna_ex_mux4_lut (
   output wire y_o
 );
   assign y_o = s1_i ? (s0_i ? d11_i : d10_i) : (s0_i ? d01_i : d00_i);
-endmodule
-
-(* dont_touch = "true" *)
-module sukuna_ex_br_flush_lut (
-  input  wire trap_flush_i,
-  input  wire stall_n_i,
-  input  wire go_i,
-  input  wire s1_older_i,
-  input  wire take_s0_i,
-  input  wire take_s1_i,
-  output wire y_o
-);
-  assign y_o = trap_flush_i || (stall_n_i && go_i && (s1_older_i ? take_s1_i : take_s0_i));
-endmodule
-
-(* dont_touch = "true" *)
-module sukuna_ex_br_misal_lut (
-  input  wire stall_n_i,
-  input  wire go_i,
-  input  wire s1_older_i,
-  input  wire take_s0_i,
-  input  wire take_s1_i,
-  output wire y_o
-);
-  assign y_o = stall_n_i && go_i && (s1_older_i ? take_s1_i : take_s0_i);
 endmodule

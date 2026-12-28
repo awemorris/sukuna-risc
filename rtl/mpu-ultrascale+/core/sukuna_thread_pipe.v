@@ -257,23 +257,25 @@ module sukuna_thread_pipe #(
   wire            ex_l0_fp_uses_rm, ex_l1_fp_uses_rm;
   wire            ex_slot1_is_older;
   wire [XLEN-1:0] ex_m_pc4;
-  wire            ex_s1_older_s1_lo, ex_s1_older_s1_hi, ex_s1_older_s2_lo, ex_s1_older_s2_hi;
+  wire [3:0]      ex_s1_older_s1, ex_s1_older_s2;
   wire            ex_int_en_l0, ex_int_en_l1, ex_ma_en_l0, ex_ma_en_l1;
+  wire [3:0]      ex_ma_en_l0_base, ex_ma_en_l0_wdata;
   wire            ex_l0_is_fp, ex_l0_is_sys, ex_l1_is_fp, ex_l1_is_sys, ex_l0_uses_gpr_rs2, ex_l0_writes_gpr;
   wire [4:0]      ex_l0_rs1, ex_l0_rs2, ex_l1_rs1, ex_l1_rs2;
   wire [4:0]      ex_fpr_rs1, ex_fpr_rs2, ex_fpr_rs3;
   wire [4:0]      ex_l0_seq, ex_l1_seq;
-  wire            ex_valid, ex_has_ma, ex_is_serial_ma, ex_is_csr, ex_sys_or_id_exc, ex_waits_ma, ex_br_or_jal_imm1, ex_is_jalr;
+  wire            ex_valid, ex_has_ma, ex_is_serial_ma, ex_is_csr, ex_sys_or_id_exc, ex_waits_ma, ex_br_or_jal_imm1, ex_is_jalr, ex_m_is_jalr_raw;
   wire            ex_is_jump, ex_is_jump_lo, ex_is_jump_hi, ex_ext_wb_stat;
   wire            ex_addsub_lo_stat, ex_addsub_hi_stat, ex_addw_hi_stat;
 
   // Forwarding Selects (ID -> EX) & MA0/MA1/MA2A/MA2B Status (EX -> ID)
-  wire [3:0]      fwd_sel_l0_rs1_a,  fwd_sel_l0_rs2_a;
-  wire [3:0]      fwd_sel_l1_rs1_a,  fwd_sel_l1_rs2_a;
-  wire [3:0]      fwd_sel_l0_rs1_b,  fwd_sel_l0_rs2_b;
-  wire [3:0]      fwd_sel_l1_rs1_b,  fwd_sel_l1_rs2_b;
-  wire [7:0]      fwd_sel_l0_rs1_br, fwd_sel_l0_rs2_br;
-  wire [7:0]      fwd_sel_l1_rs1_br, fwd_sel_l1_rs2_br;
+  wire [7:0]      fwd_sel_m_rs1_a,  fwd_sel_m_rs2_a;
+  wire [7:0]      fwd_sel_m_rs1_br, fwd_sel_m_rs2_br;
+  wire [7:0]      fwd_sel_m_rs1_b,  fwd_sel_m_rs2_b;
+  wire [7:0]      fwd_sel_m_rs1_mul;
+  wire [1:0]      fwd_sel_m_rs1_sh;
+  wire [3:0]      fwd_sel_m_rs2_sh;
+  wire [7:0]      fwd_sel_ma_rs1,   fwd_sel_ma_rs2;
   wire [1:0]      fwd_sel_fpr_rs1, fwd_sel_fpr_rs2, fwd_sel_fpr_rs3;
   wire            ma_s1_valid, ma_s1_is_fp, ma_s1_has_gpr_rd;
   wire [4:0]      ma_s1_rd;
@@ -611,13 +613,13 @@ module sukuna_thread_pipe #(
     .ex_l1_fp_uses_rm_o   (ex_l1_fp_uses_rm),
     .ex_slot1_is_older_o  (ex_slot1_is_older),
     .ex_m_pc4_o           (ex_m_pc4),
-    .ex_s1_older_s1_lo_o  (ex_s1_older_s1_lo),
-    .ex_s1_older_s1_hi_o  (ex_s1_older_s1_hi),
-    .ex_s1_older_s2_lo_o  (ex_s1_older_s2_lo),
-    .ex_s1_older_s2_hi_o  (ex_s1_older_s2_hi),
+    .ex_s1_older_s1_o     (ex_s1_older_s1),
+    .ex_s1_older_s2_o     (ex_s1_older_s2),
     .ex_int_en_l0_o       (ex_int_en_l0),
     .ex_int_en_l1_o       (ex_int_en_l1),
     .ex_ma_en_l0_o        (ex_ma_en_l0),
+    .ex_ma_en_l0_base_o   (ex_ma_en_l0_base),
+    .ex_ma_en_l0_wdata_o  (ex_ma_en_l0_wdata),
     .ex_ma_en_l1_o        (ex_ma_en_l1),
     .ex_l0_is_fp_o        (ex_l0_is_fp),
     .ex_l0_is_sys_o       (ex_l0_is_sys),
@@ -632,18 +634,17 @@ module sukuna_thread_pipe #(
     .ex_fpr_rs1_o         (ex_fpr_rs1),
     .ex_fpr_rs2_o         (ex_fpr_rs2),
     .ex_fpr_rs3_o         (ex_fpr_rs3),
-    .ex_fwd_sel_l0_rs1_a_o (fwd_sel_l0_rs1_a),
-    .ex_fwd_sel_l0_rs2_a_o (fwd_sel_l0_rs2_a),
-    .ex_fwd_sel_l1_rs1_a_o (fwd_sel_l1_rs1_a),
-    .ex_fwd_sel_l1_rs2_a_o (fwd_sel_l1_rs2_a),
-    .ex_fwd_sel_l0_rs1_b_o (fwd_sel_l0_rs1_b),
-    .ex_fwd_sel_l0_rs2_b_o (fwd_sel_l0_rs2_b),
-    .ex_fwd_sel_l1_rs1_b_o (fwd_sel_l1_rs1_b),
-    .ex_fwd_sel_l1_rs2_b_o (fwd_sel_l1_rs2_b),
-    .ex_fwd_sel_l0_rs1_br_o(fwd_sel_l0_rs1_br),
-    .ex_fwd_sel_l0_rs2_br_o(fwd_sel_l0_rs2_br),
-    .ex_fwd_sel_l1_rs1_br_o(fwd_sel_l1_rs1_br),
-    .ex_fwd_sel_l1_rs2_br_o(fwd_sel_l1_rs2_br),
+    .ex_fwd_sel_m_rs1_a_o  (fwd_sel_m_rs1_a),
+    .ex_fwd_sel_m_rs2_a_o  (fwd_sel_m_rs2_a),
+    .ex_fwd_sel_m_rs1_br_o (fwd_sel_m_rs1_br),
+    .ex_fwd_sel_m_rs2_br_o (fwd_sel_m_rs2_br),
+    .ex_fwd_sel_m_rs1_b_o  (fwd_sel_m_rs1_b),
+    .ex_fwd_sel_m_rs2_b_o  (fwd_sel_m_rs2_b),
+    .ex_fwd_sel_m_rs1_mul_o(fwd_sel_m_rs1_mul),
+    .ex_fwd_sel_m_rs1_sh_o (fwd_sel_m_rs1_sh),
+    .ex_fwd_sel_m_rs2_sh_o (fwd_sel_m_rs2_sh),
+    .ex_fwd_sel_ma_rs1_o   (fwd_sel_ma_rs1),
+    .ex_fwd_sel_ma_rs2_o   (fwd_sel_ma_rs2),
     .ex_fwd_sel_fpr_rs1_o  (fwd_sel_fpr_rs1),
     .ex_fwd_sel_fpr_rs2_o  (fwd_sel_fpr_rs2),
     .ex_fwd_sel_fpr_rs3_o  (fwd_sel_fpr_rs3),
@@ -657,6 +658,7 @@ module sukuna_thread_pipe #(
     .ex_waits_ma_o        (ex_waits_ma),
     .ex_br_or_jal_imm1_o  (ex_br_or_jal_imm1),
     .ex_is_jalr_o         (ex_is_jalr),
+    .ex_m_is_jalr_raw_o   (ex_m_is_jalr_raw),
     .ex_is_jump_o         (ex_is_jump),
     .ex_is_jump_lo_o      (ex_is_jump_lo),
     .ex_is_jump_hi_o      (ex_is_jump_hi),
@@ -743,13 +745,13 @@ module sukuna_thread_pipe #(
     .slot1_is_older_i      (ex_slot1_is_older),
     .ex_m_pc4_i            (ex_m_pc4),
     .redirect_pc_i         (redirect_pc_q),
-    .s1_older_s1_lo_i      (ex_s1_older_s1_lo),
-    .s1_older_s1_hi_i      (ex_s1_older_s1_hi),
-    .s1_older_s2_lo_i      (ex_s1_older_s2_lo),
-    .s1_older_s2_hi_i      (ex_s1_older_s2_hi),
+    .s1_older_s1_i         (ex_s1_older_s1),
+    .s1_older_s2_i         (ex_s1_older_s2),
     .int_en_l0_i           (ex_int_en_l0),
     .int_en_l1_i           (ex_int_en_l1),
     .ma_en_l0_i            (ex_ma_en_l0),
+    .ma_en_l0_base_i       (ex_ma_en_l0_base),
+    .ma_en_l0_wdata_i      (ex_ma_en_l0_wdata),
     .ma_en_l1_i            (ex_ma_en_l1),
     .l0_is_fp_i            (ex_l0_is_fp),
     .l0_is_sys_i           (ex_l0_is_sys),
@@ -767,6 +769,7 @@ module sukuna_thread_pipe #(
     .ex_waits_ma_i         (ex_waits_ma),
     .ex_br_or_jal_imm1_i   (ex_br_or_jal_imm1),
     .ex_is_jalr_i          (ex_is_jalr),
+    .ex_m_is_jalr_raw_i    (ex_m_is_jalr_raw),
     .ex_is_jump_i          (ex_is_jump),
     .ex_is_jump_lo_i       (ex_is_jump_lo),
     .ex_is_jump_hi_i       (ex_is_jump_hi),
@@ -914,18 +917,17 @@ module sukuna_thread_pipe #(
     .ex_wb_l1_tval_o       (ex_wb_l1_tval),
     .ex_wb_l1_writes_fpr_o (ex_wb_l1_writes_fpr),
     .ex_wb_slot1_older_o   (ex_wb_slot1_older),
-    .fwd_sel_l0_rs1_a_i    (fwd_sel_l0_rs1_a),
-    .fwd_sel_l0_rs2_a_i    (fwd_sel_l0_rs2_a),
-    .fwd_sel_l1_rs1_a_i    (fwd_sel_l1_rs1_a),
-    .fwd_sel_l1_rs2_a_i    (fwd_sel_l1_rs2_a),
-    .fwd_sel_l0_rs1_b_i    (fwd_sel_l0_rs1_b),
-    .fwd_sel_l0_rs2_b_i    (fwd_sel_l0_rs2_b),
-    .fwd_sel_l1_rs1_b_i    (fwd_sel_l1_rs1_b),
-    .fwd_sel_l1_rs2_b_i    (fwd_sel_l1_rs2_b),
-    .fwd_sel_l0_rs1_br_i   (fwd_sel_l0_rs1_br),
-    .fwd_sel_l0_rs2_br_i   (fwd_sel_l0_rs2_br),
-    .fwd_sel_l1_rs1_br_i   (fwd_sel_l1_rs1_br),
-    .fwd_sel_l1_rs2_br_i   (fwd_sel_l1_rs2_br),
+    .fwd_sel_m_rs1_a_i     (fwd_sel_m_rs1_a),
+    .fwd_sel_m_rs2_a_i     (fwd_sel_m_rs2_a),
+    .fwd_sel_m_rs1_br_i    (fwd_sel_m_rs1_br),
+    .fwd_sel_m_rs2_br_i    (fwd_sel_m_rs2_br),
+    .fwd_sel_m_rs1_b_i     (fwd_sel_m_rs1_b),
+    .fwd_sel_m_rs2_b_i     (fwd_sel_m_rs2_b),
+    .fwd_sel_m_rs1_mul_i   (fwd_sel_m_rs1_mul),
+    .fwd_sel_m_rs1_sh_i    (fwd_sel_m_rs1_sh),
+    .fwd_sel_m_rs2_sh_i    (fwd_sel_m_rs2_sh),
+    .fwd_sel_ma_rs1_i      (fwd_sel_ma_rs1),
+    .fwd_sel_ma_rs2_i      (fwd_sel_ma_rs2),
     .fwd_sel_fpr_rs1_i     (fwd_sel_fpr_rs1),
     .fwd_sel_fpr_rs2_i     (fwd_sel_fpr_rs2),
     .fwd_sel_fpr_rs3_i     (fwd_sel_fpr_rs3),
