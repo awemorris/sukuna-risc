@@ -316,17 +316,24 @@ module sukuna_stage_ex #(
   localparam FWD_MA_WB  = 2'd2;
 
   wire [XLEN-1:0] int_wb_data;
+  wire [XLEN-1:0] int_wb_data_a;
+  wire [XLEN-1:0] int_wb_data_b;
   wire [XLEN-1:0] ma_wb_data;
 
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_q;
   reg [XLEN-1:0] ma_cap_data_q [0:6];
-  // Copies of ma_cap_vld_q that select the operand bits [15:0], [31:16],
-  // [47:32] and [63:48]
+  // Copies of ma_cap_vld_q per 16-bit slice: s{0..3} feed copy A and FPR,
+  // b_s{0..3} feed copy B
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s0_q;
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s1_q;
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s2_q;
   (* dont_touch = "true" *) reg [6:0] ma_cap_vld_s3_q;
+  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s0_q;
+  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s1_q;
+  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s2_q;
+  (* dont_touch = "true" *) reg [3:0] ma_cap_vld_b_s3_q;
   wire [XLEN-1:0] eff_ma_wb [0:6];
+  wire [XLEN-1:0] eff_ma_wb_b [0:3];
   genvar ck;
   generate
     for (ck = 0; ck < 7; ck = ck + 1) begin : gen_eff_ma_wb
@@ -336,34 +343,44 @@ module sukuna_stage_ex #(
                               ma_cap_vld_s0_q[ck] ? ma_cap_data_q[ck][15:0]  : ma_wb_data[15:0]};
     end
   endgenerate
+  genvar ckb;
+  generate
+    for (ckb = 0; ckb < 4; ckb = ckb + 1) begin : gen_eff_ma_wb_b
+      assign eff_ma_wb_b[ckb] = {ma_cap_vld_b_s3_q[ckb] ? ma_cap_data_q[ckb][63:48] : ma_wb_data[63:48],
+                                 ma_cap_vld_b_s2_q[ckb] ? ma_cap_data_q[ckb][47:32] : ma_wb_data[47:32],
+                                 ma_cap_vld_b_s1_q[ckb] ? ma_cap_data_q[ckb][31:16] : ma_wb_data[31:16],
+                                 ma_cap_vld_b_s0_q[ckb] ? ma_cap_data_q[ckb][15:0]  : ma_wb_data[15:0]};
+    end
+  endgenerate
 
-  // The GPR operands are selected twice. The first copy feeds only the adder,
-  // the compares and the branch target; the second copy (_b) feeds the shifter,
+  // The GPR operands are selected independently by two copies with separate
+  // capture-valid and WB-hold-capture flip-flops. Copy A feeds the adder,
+  // compares, logic ops and branch target; copy B (_b) feeds the shifter,
   // multiplier, divider, CSR and FP requests and the memory access unit
-  wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb[0] :
-                                l0_src1_i;
-  wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb[1] :
-                                l0_src2_i;
-  wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb[2] :
-                                l1_src1_i;
-  wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb[3] :
-                                l1_src2_i;
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data_a :
+                                                    (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb[0]  :
+                                                    l0_src1_i;
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data_a :
+                                                    (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb[1]  :
+                                                    l0_src2_i;
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data_a :
+                                                    (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb[2]  :
+                                                    l1_src1_i;
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data_a :
+                                                    (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb[3]  :
+                                                    l1_src2_i;
 
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src1_b = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                                      (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb[0] :
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src1_b = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data_b  :
+                                                      (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb_b[0] :
                                                       l0_src1_i;
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src2_b = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                                      (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb[1] :
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l0_src2_b = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data_b  :
+                                                      (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb_b[1] :
                                                       l0_src2_i;
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src1_b = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data :
-                                                      (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb[2] :
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src1_b = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data_b  :
+                                                      (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb_b[2] :
                                                       l1_src1_i;
-  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src2_b = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data :
-                                                      (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb[3] :
+  (* keep = "true" *) wire [XLEN-1:0] fwd_l1_src2_b = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data_b  :
+                                                      (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb_b[3] :
                                                       l1_src2_i;
 
   // EX-entry main-pipe selection driven by FF slot1_is_older_i
@@ -1099,6 +1116,8 @@ module sukuna_stage_ex #(
   reg            wb_l0_pending_q;
   reg [2:0]      wb_l0_wait_seq_q;
   reg            wb_hold_cap_q;
+  (* dont_touch = "true" *) reg [3:0] wb_hold_cap_a_q;
+  (* dont_touch = "true" *) reg [3:0] wb_hold_cap_b_q;
   reg [XLEN-1:0] wb_hold_pc_q;
   reg [4:0]      wb_hold_seq_q;
   reg [4:0]      wb_hold_rd_q;
@@ -1251,6 +1270,8 @@ module sukuna_stage_ex #(
       wb_l0_pending_q      <= 1'b0;
       wb_l0_wait_seq_q     <= 3'd0;
       wb_hold_cap_q        <= 1'b0;
+      wb_hold_cap_a_q      <= 4'd0;
+      wb_hold_cap_b_q      <= 4'd0;
       wb_hold_pc_q         <= {XLEN{1'b0}};
       wb_hold_seq_q        <= 5'd0;
       wb_hold_rd_q         <= 5'd0;
@@ -1262,6 +1283,10 @@ module sukuna_stage_ex #(
       ma_cap_vld_s1_q      <= 7'd0;
       ma_cap_vld_s2_q      <= 7'd0;
       ma_cap_vld_s3_q      <= 7'd0;
+      ma_cap_vld_b_s0_q    <= 4'd0;
+      ma_cap_vld_b_s1_q    <= 4'd0;
+      ma_cap_vld_b_s2_q    <= 4'd0;
+      ma_cap_vld_b_s3_q    <= 4'd0;
       ma_cap_data_q[0]     <= {XLEN{1'b0}};
       ma_cap_data_q[1]     <= {XLEN{1'b0}};
       ma_cap_data_q[2]     <= {XLEN{1'b0}};
@@ -1304,8 +1329,12 @@ module sukuna_stage_ex #(
       if (trap_flush_i) begin
         wb_l0_pending_q <= 1'b0;
         wb_hold_cap_q   <= 1'b0;
+        wb_hold_cap_a_q <= 4'd0;
+        wb_hold_cap_b_q <= 4'd0;
       end else if (wb_hold) begin
         wb_l0_pending_q <= 1'b1;
+        wb_hold_cap_a_q <= 4'hF;
+        wb_hold_cap_b_q <= 4'hF;
         if (!wb_hold_cap_q) begin
           wb_hold_cap_q  <= 1'b1;
           wb_hold_pc_q   <= int_pc_q;
@@ -1315,6 +1344,8 @@ module sukuna_stage_ex #(
         end
       end else begin
         wb_hold_cap_q   <= 1'b0;
+        wb_hold_cap_a_q <= 4'd0;
+        wb_hold_cap_b_q <= 4'd0;
         wb_l0_pending_q <= l0_overlap_fire;
         if (l0_overlap_fire) begin
           wb_l0_wait_seq_q <= ma_issue_seq;
@@ -1327,17 +1358,25 @@ module sukuna_stage_ex #(
       // ma_cap_vld_q[k] = 0: this cycle's BUF holds the newest value of source k.
       // A matching load in ALN is in BUF next cycle, so it is taken again
       if (flush_i || !ex_freeze) begin
-        ma_cap_vld_q    <= 7'd0;
-        ma_cap_vld_s0_q <= 7'd0;
-        ma_cap_vld_s1_q <= 7'd0;
-        ma_cap_vld_s2_q <= 7'd0;
-        ma_cap_vld_s3_q <= 7'd0;
+        ma_cap_vld_q      <= 7'd0;
+        ma_cap_vld_s0_q   <= 7'd0;
+        ma_cap_vld_s1_q   <= 7'd0;
+        ma_cap_vld_s2_q   <= 7'd0;
+        ma_cap_vld_s3_q   <= 7'd0;
+        ma_cap_vld_b_s0_q <= 4'd0;
+        ma_cap_vld_b_s1_q <= 4'd0;
+        ma_cap_vld_b_s2_q <= 4'd0;
+        ma_cap_vld_b_s3_q <= 4'd0;
       end else begin
-        ma_cap_vld_q    <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s0_q <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s1_q <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s2_q <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
-        ma_cap_vld_s3_q <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
+        ma_cap_vld_q      <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
+        ma_cap_vld_s0_q   <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
+        ma_cap_vld_s1_q   <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
+        ma_cap_vld_s2_q   <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
+        ma_cap_vld_s3_q   <= ~(lu_m_al | {fp_hit[2:0], 4'd0});
+        ma_cap_vld_b_s0_q <= ~lu_m_al[3:0];
+        ma_cap_vld_b_s1_q <= ~lu_m_al[3:0];
+        ma_cap_vld_b_s2_q <= ~lu_m_al[3:0];
+        ma_cap_vld_b_s3_q <= ~lu_m_al[3:0];
       end
       if (!ma_cap_vld_q[0] && (fwd_sel_l0_rs1_i  == FWD_MA_WB)) ma_cap_data_q[0] <= ma_wb_data;
       if (!ma_cap_vld_q[1] && (fwd_sel_l0_rs2_i  == FWD_MA_WB)) ma_cap_data_q[1] <= ma_wb_data;
@@ -1430,7 +1469,15 @@ module sukuna_stage_ex #(
   end
 
   // Single unified Lane-0 WB data register (selects held WB buffer when captured)
-  assign int_wb_data = wb_hold_cap_q ? wb_hold_data_q : int_out_result;
+  assign int_wb_data   = wb_hold_cap_q ? wb_hold_data_q : int_out_result;
+  assign int_wb_data_a = {wb_hold_cap_a_q[3] ? wb_hold_data_q[63:48] : int_out_result[63:48],
+                          wb_hold_cap_a_q[2] ? wb_hold_data_q[47:32] : int_out_result[47:32],
+                          wb_hold_cap_a_q[1] ? wb_hold_data_q[31:16] : int_out_result[31:16],
+                          wb_hold_cap_a_q[0] ? wb_hold_data_q[15:0]  : int_out_result[15:0]};
+  assign int_wb_data_b = {wb_hold_cap_b_q[3] ? wb_hold_data_q[63:48] : int_out_result[63:48],
+                          wb_hold_cap_b_q[2] ? wb_hold_data_q[47:32] : int_out_result[47:32],
+                          wb_hold_cap_b_q[1] ? wb_hold_data_q[31:16] : int_out_result[31:16],
+                          wb_hold_cap_b_q[0] ? wb_hold_data_q[15:0]  : int_out_result[15:0]};
 
   // Decouple wb_hold from ex_wb_l0_valid_o so wb_hold never enters WB irq_ready -> trap_flush -> flush_ex!
   // (When !ma_busy_i, wb_hold is guaranteed 0; u_wb gates l0_can_commit with !l0_hold_i.)
@@ -1600,13 +1647,29 @@ module sukuna_stage_ex #(
   wire stallchk_other      = fp_busy || lu_wait_any_q || wb_hold || non_ma_wait_f || ma_pipe_stall_f ||
                              ma_serial_stall_f || irq_drain_stall_f || sys_ma_stall_f || csr_stall_f;
 
+  wire [XLEN-1:0] orig_fwd_l0_src1 = (fwd_sel_l0_rs1_i == FWD_INT_WB) ? int_wb_data  :
+                                     (fwd_sel_l0_rs1_i == FWD_MA_WB)  ? eff_ma_wb[0] : l0_src1_i;
+  wire [XLEN-1:0] orig_fwd_l0_src2 = (fwd_sel_l0_rs2_i == FWD_INT_WB) ? int_wb_data  :
+                                     (fwd_sel_l0_rs2_i == FWD_MA_WB)  ? eff_ma_wb[1] : l0_src2_i;
+  wire [XLEN-1:0] orig_fwd_l1_src1 = (fwd_sel_l1_rs1_i == FWD_INT_WB) ? int_wb_data  :
+                                     (fwd_sel_l1_rs1_i == FWD_MA_WB)  ? eff_ma_wb[2] : l1_src1_i;
+  wire [XLEN-1:0] orig_fwd_l1_src2 = (fwd_sel_l1_rs2_i == FWD_INT_WB) ? int_wb_data  :
+                                     (fwd_sel_l1_rs2_i == FWD_MA_WB)  ? eff_ma_wb[3] : l1_src2_i;
+
   always @(posedge clk_i) begin
     if (rst_ni) begin
       if ((ma_cap_vld_s0_q !== ma_cap_vld_q) || (ma_cap_vld_s1_q !== ma_cap_vld_q) ||
-          (ma_cap_vld_s2_q !== ma_cap_vld_q) || (ma_cap_vld_s3_q !== ma_cap_vld_q)) begin
+          (ma_cap_vld_s2_q !== ma_cap_vld_q) || (ma_cap_vld_s3_q !== ma_cap_vld_q) ||
+          (ma_cap_vld_b_s0_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s1_q !== ma_cap_vld_q[3:0]) ||
+          (ma_cap_vld_b_s2_q !== ma_cap_vld_q[3:0]) || (ma_cap_vld_b_s3_q !== ma_cap_vld_q[3:0])) begin
         $fatal(1, "stage_ex: ma_cap_vld copy mismatch");
       end
+      if ((wb_hold_cap_a_q !== {4{wb_hold_cap_q}}) || (wb_hold_cap_b_q !== {4{wb_hold_cap_q}})) begin
+        $fatal(1, "stage_ex: wb_hold_cap copy mismatch");
+      end
       if ((m_src1_b !== m_src1) || (m_src2_b !== m_src2) ||
+          (fwd_l0_src1 !== orig_fwd_l0_src1) || (fwd_l0_src2 !== orig_fwd_l0_src2) ||
+          (fwd_l1_src1 !== orig_fwd_l1_src1) || (fwd_l1_src2 !== orig_fwd_l1_src2) ||
           (fwd_l0_src1_b !== fwd_l0_src1) || (fwd_l0_src2_b !== fwd_l0_src2) ||
           (fwd_l1_src1_b !== fwd_l1_src1) || (fwd_l1_src2_b !== fwd_l1_src2)) begin
         $fatal(1, "stage_ex: operand copy mismatch");
