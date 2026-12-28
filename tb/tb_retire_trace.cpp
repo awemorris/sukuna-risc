@@ -2,6 +2,12 @@
  * Cycle-independent retire-stream comparator & live pipeline invariant monitor
  * for Sukuna-RISC (sukuna_top). Zero RTL edits required (uses tb_retire_trace.vlt).
  *
+ * The retire stream is kept in several parts.  A write of an FP register goes to
+ * the part of its hart and register: the writes of one register are in program
+ * order, the writes of different registers need not be.  FP arithmetic appears
+ * only there, an FP load there and in the ordered part, which holds everything
+ * else.
+ *
  * Modes:
  *   +bin=<file>                Binary loaded at 0x8000_0000
  *   +max=<cycles>              Cycle limit (default 4000000)
@@ -76,6 +82,100 @@ struct RetireEvent {
     return same_core(o) && suppressed == o.suppressed;
   }
 };
+
+constexpr int NHARTS = 2;
+
+// Events in program order, and the writes of each FP register of each hart
+struct Trace {
+  std::vector<RetireEvent> main;
+  std::vector<RetireEvent> fpr[NHARTS][32];
+
+  size_t fpr_count() const {
+    size_t n = 0;
+    for (const auto &h : fpr)
+      for (const auto &v : h) n += v.size();
+    return n;
+  }
+};
+
+bool write_events(FILE *out, const std::vector<RetireEvent> &v) {
+  uint64_t cnt = v.size();
+  if (std::fwrite(&cnt, sizeof(cnt), 1, out) != 1) return false;
+  return cnt == 0 || std::fwrite(v.data(), sizeof(RetireEvent), cnt, out) == cnt;
+}
+
+bool read_events(FILE *in, std::vector<RetireEvent> &v) {
+  uint64_t cnt = 0;
+  if (std::fread(&cnt, sizeof(cnt), 1, in) != 1) return false;
+  v.resize(cnt);
+  return cnt == 0 || std::fread(v.data(), sizeof(RetireEvent), cnt, in) == cnt;
+}
+
+bool write_trace(FILE *out, const Trace &t) {
+  if (!write_events(out, t.main)) return false;
+  for (const auto &h : t.fpr)
+    for (const auto &v : h)
+      if (!write_events(out, v)) return false;
+  return true;
+}
+
+bool read_trace(FILE *in, Trace &t) {
+  if (!read_events(in, t.main)) return false;
+  for (auto &h : t.fpr)
+    for (auto &v : h)
+      if (!read_events(in, v)) return false;
+  return true;
+}
+
+void print_event(const char *who, const RetireEvent &e) {
+  std::fprintf(stderr,
+    "  %s: kind=%u h=%u pc=0x%llx rd=%u fpr=%u ffl=%u strb=0x%x irq=%u sup=%u val=0x%llx addr=0x%llx\n",
+    who, e.kind, e.hart, (unsigned long long)e.pc, e.rd, e.is_fpr, e.fflags, e.strb, e.is_irq, e.suppressed,
+    (unsigned long long)e.val, (unsigned long long)e.addr);
+}
+
+// Compares one part.  A suppressed lane-1 write may differ from the reference
+// only if the next event of the part is a younger write of the same GPR.
+bool check_events(const char *part, const std::vector<RetireEvent> &gold,
+                  const std::vector<RetireEvent> &dut) {
+  size_t lim = std::min(gold.size(), dut.size());
+  for (size_t i = 0; i < lim; i++) {
+    const auto &g = gold[i];
+    const auto &d = dut[i];
+    bool ok = (g == d);
+    if (!ok && g.same_core(d) && g.suppressed != d.suppressed) {
+      if (d.kind == EV_INST && !d.is_fpr && d.rd != 0 && (i + 1) < dut.size()) {
+        const auto &nxt = dut[i + 1];
+        if (nxt.kind == EV_INST && nxt.hart == d.hart && !nxt.is_fpr && nxt.rd == d.rd)
+          ok = true;
+      }
+    }
+    if (!ok) {
+      std::fprintf(stderr, "RETIRE TRACE MISMATCH in %s at event %zu:\n", part, i);
+      print_event("GOLD", g);
+      print_event("DUT ", d);
+      return false;
+    }
+  }
+  if (gold.size() != dut.size()) {
+    std::fprintf(stderr, "RETIRE TRACE LENGTH MISMATCH in %s: gold=%zu dut=%zu\n",
+                 part, gold.size(), dut.size());
+    return false;
+  }
+  return true;
+}
+
+bool check_trace(const Trace &gold, const Trace &dut) {
+  if (!check_events("the ordered part", gold.main, dut.main)) return false;
+  for (int h = 0; h < NHARTS; h++) {
+    for (int rd = 0; rd < 32; rd++) {
+      char part[32];
+      std::snprintf(part, sizeof(part), "f%d of hart %d", rd, h);
+      if (!check_events(part, gold.fpr[h][rd], dut.fpr[h][rd])) return false;
+    }
+  }
+  return true;
+}
 
 uint64_t g_rng = 1;
 uint64_t xrand() {
@@ -211,6 +311,7 @@ int main(int argc, char **argv) {
   uint64_t rand_seed = 1;
   uint32_t check_harts = 1;
   bool irqchk = false;
+  bool need_port_block = false;
   uint64_t irq_handler = 0;
 
   for (int i = 1; i < argc; i++) {
@@ -223,6 +324,7 @@ int main(int argc, char **argv) {
       rand_seed = std::strtoull(argv[i] + 10, nullptr, 0);
       if (rand_seed == 0) rand_seed = 1;
     } else if (!std::strncmp(argv[i], "+record=", 8)) record_path = argv[i] + 8;
+    else if (!std::strcmp(argv[i], "+need_port_block")) need_port_block = true;
     else if (!std::strncmp(argv[i], "+check=", 7)) check_path = argv[i] + 7;
     else if (!std::strncmp(argv[i], "+irqchk=", 8)) irqchk = std::atoi(argv[i] + 8) != 0;
     else if (!std::strncmp(argv[i], "+irq_handler=", 13)) irq_handler = std::strtoull(argv[i] + 13, nullptr, 0);
@@ -265,10 +367,10 @@ int main(int argc, char **argv) {
   uint64_t cycles = 0;
   uint64_t assert_fails = 0;
 
-  HartObs obs[2];
+  HartObs obs[NHARTS];
   IrqChk irq;
-  std::vector<RetireEvent> trace;
-  trace.reserve(65536);
+  Trace trace;
+  trace.main.reserve(65536);
 
   u->clk_i = 0; u->rst_ni = 0; u->enable_i = 1; u->ext_irq_i = 0;
   u->m_axi_arready = 0; u->m_axi_rvalid = 0; u->m_axi_awready = 0; u->m_axi_wready = 0; u->m_axi_bvalid = 0;
@@ -287,6 +389,11 @@ int main(int argc, char **argv) {
     bool l0_c, l1_c, rf_w0, rf_w1, l1_wfpr, fpr_w, ffl_w, tr_v, tr_irq, old_l1, l1_exc;
     uint8_t rd0, rd1, l1_rd, frd, ffl, tr_cause, ret_cnt;
     uint64_t pc0, pc1, wd0, wd1, l1_data, fwd, tr_pc, tr_tval;
+
+    /* FP result register: an FP operation leaves EX before it writes */
+    bool r_we;
+    uint8_t r_rd, r_ffl, fp_ret;
+    uint64_t r_val, r_pc;
 
     /* Extract AGU & L1D signals */
     bool agu_accept;
@@ -327,6 +434,12 @@ int main(int argc, char **argv) {
       l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
+      r_we      = ex->r_we_q;
+      r_rd      = ex->r_rd_q;
+      r_val     = ex->fp_unit_res_q;
+      r_ffl     = ex->r_fflags_wen_q ? ex->r_fflags_q : 0;
+      r_pc      = ex->fp_pc_q[r_rd & 31];
+      fp_ret    = ex->fp_retire_o;
       agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
@@ -387,6 +500,12 @@ int main(int argc, char **argv) {
       l1_wfpr  = r->sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_wb__DOT__l1_writes_fpr_i;
 
       auto *ex = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__1__KET____DOT__u_thread__DOT__u_stage_ex;
+      r_we      = ex->r_we_q;
+      r_rd      = ex->r_rd_q;
+      r_val     = ex->fp_unit_res_q;
+      r_ffl     = ex->r_fflags_wen_q ? ex->r_fflags_q : 0;
+      r_pc      = ex->fp_pc_q[r_rd & 31];
+      fp_ret    = ex->fp_retire_o;
       agu_accept = ex->u_agu_eu__DOT__ex_accept_now;
       killed_cnt = ex->u_agu_eu__DOT__killed_younger_cnt;
       agu_resp  = ex->u_agu_eu__DOT__resp_valid_o;
@@ -437,6 +556,12 @@ int main(int argc, char **argv) {
       assert_fails++;
     }
 
+    if (r_we && l1_c && l1_wfpr) {
+      std::fprintf(stderr, "ASSERT FAIL [A8 two FP register writes] h=%d cyc=%llu r_pc=0x%llx pc1=0x%llx\n",
+                   h, (unsigned long long)cycles, (unsigned long long)r_pc, (unsigned long long)pc1);
+      assert_fails++;
+    }
+
     if (l1_c && !l1_wfpr && l1_rd != 0 && !rf_w1) {
       /* A7: Suppressed lane-1 GPR write is only valid when a younger lane-0 write targets the same rd */
       if (!(l0_c && old_l1 && rf_w0 && (rd0 == l1_rd))) {
@@ -465,7 +590,7 @@ int main(int argc, char **argv) {
     if (agu_accept) obs[h].ma_accepted++;
     if (agu_resp)   obs[h].ma_resp++;
     obs[h].ma_killed += killed_cnt;
-    obs[h].retired += ret_cnt;
+    obs[h].retired += ret_cnt + fp_ret;
     if (irqchk && h == 0) {
       auto *ex0 = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
       auto in_handler = [&](uint64_t pc) { return pc >= irq_handler && pc < irq_handler + 8; };
@@ -476,6 +601,22 @@ int main(int argc, char **argv) {
 
     if (((check_harts >> h) & 1U) == 0U)
       return;
+
+    /* A write of an FP register */
+    auto emit_fpr = [&](uint64_t pc, uint8_t reg, uint64_t val, uint8_t flags) {
+      RetireEvent ev{};
+      ev.kind   = EV_INST;
+      ev.hart   = static_cast<uint8_t>(h);
+      ev.pc     = pc;
+      ev.rd     = reg;
+      ev.is_fpr = 1;
+      ev.val    = val;
+      ev.fflags = flags;
+      trace.fpr[h][reg & 31].push_back(ev);
+    };
+
+    /* An FP operation is recorded when its result is written */
+    if (r_we) emit_fpr(r_pc, r_rd, r_val, r_ffl);
 
     /* Record retire events in architectural order */
     auto emit_l0 = [&]() {
@@ -488,12 +629,8 @@ int main(int argc, char **argv) {
       if (rf_w0) {
         ev.rd  = rd0;
         ev.val = wd0;
-      } else if (fpr_w && !(l1_c && !rf_w1)) {
-        ev.rd     = frd;
-        ev.is_fpr = 1;
-        ev.val    = fwd;
       }
-      trace.push_back(ev);
+      trace.main.push_back(ev);
     };
     auto emit_l1 = [&]() {
       if (!l1_c) return;
@@ -508,12 +645,13 @@ int main(int argc, char **argv) {
         ev.rd         = l1_rd;
         ev.val        = l1_data;
         ev.suppressed = 1;
-      } else if (fpr_w) {
+      } else if (l1_wfpr && fpr_w) {
         ev.rd     = frd;
         ev.is_fpr = 1;
         ev.val    = fwd;
+        emit_fpr(pc1, frd, fwd, 0);
       }
-      trace.push_back(ev);
+      trace.main.push_back(ev);
     };
     if (old_l1) { emit_l1(); emit_l0(); }
     else        { emit_l0(); emit_l1(); }
@@ -525,7 +663,7 @@ int main(int argc, char **argv) {
       ev.addr = (req_pa_w << 2) & ~7ULL;
       ev.val  = req_wd;
       ev.strb = req_be;
-      trace.push_back(ev);
+      trace.main.push_back(ev);
       obs[h].stores++;
     }
     if (unc_v && unc_rdy && unc_wr) {
@@ -535,7 +673,7 @@ int main(int argc, char **argv) {
       ev.addr = unc_addr;
       ev.val  = unc_wdata;
       ev.strb = unc_wstrb;
-      trace.push_back(ev);
+      trace.main.push_back(ev);
       obs[h].stores++;
     }
     if (tr_v) {
@@ -546,7 +684,7 @@ int main(int argc, char **argv) {
       ev.rd     = tr_cause;
       ev.pc     = tr_pc;
       ev.addr   = tr_tval;
-      trace.push_back(ev);
+      trace.main.push_back(ev);
       obs[h].traps++;
     }
   };
@@ -685,16 +823,19 @@ int main(int argc, char **argv) {
                 (unsigned long long)l1d_err_req);
   }
 
+  auto *ex_end = r->__PVT__sukuna_top__DOT__u_core__DOT__gen_threads__BRA__0__KET____DOT__u_thread__DOT__u_stage_ex;
+  uint32_t port_blocked = ex_end->u_agu_eu__DOT__mon_port_cnt_q;
+  uint32_t unc_held = ex_end->u_agu_eu__DOT__mon_unc_cnt_q;
   u->final();
   delete u;
 
   if (!done) {
     std::fprintf(stderr, "TIMEOUT after %llu cycles (events=%zu); last inst PCs:",
-                 (unsigned long long)cycles, trace.size());
+                 (unsigned long long)cycles, trace.main.size());
     int shown = 0;
-    for (size_t i = trace.size(); i > 0 && shown < 10; i--) {
-      if (trace[i - 1].kind == EV_INST) {
-        std::fprintf(stderr, " 0x%llx", (unsigned long long)trace[i - 1].pc);
+    for (size_t i = trace.main.size(); i > 0 && shown < 10; i--) {
+      if (trace.main[i - 1].kind == EV_INST) {
+        std::fprintf(stderr, " 0x%llx", (unsigned long long)trace.main[i - 1].pc);
         shown++;
       }
     }
@@ -703,10 +844,10 @@ int main(int argc, char **argv) {
   }
   if (exit_code != 0) {
     std::fprintf(stderr, "TEST EXIT %llu after %llu cycles (events=%zu); last 15 events:\n",
-                 (unsigned long long)exit_code, (unsigned long long)cycles, trace.size());
-    size_t start = trace.size() > 15 ? trace.size() - 15 : 0;
-    for (size_t i = start; i < trace.size(); i++) {
-      const auto &e = trace[i];
+                 (unsigned long long)exit_code, (unsigned long long)cycles, trace.main.size());
+    size_t start = trace.main.size() > 15 ? trace.main.size() - 15 : 0;
+    for (size_t i = start; i < trace.main.size(); i++) {
+      const auto &e = trace.main[i];
       std::fprintf(stderr, "  [%zu] kind=%u pc=0x%llx rd=%u val=0x%llx addr=0x%llx\n",
                    i, e.kind, (unsigned long long)e.pc, e.rd,
                    (unsigned long long)e.val, (unsigned long long)e.addr);
@@ -731,6 +872,14 @@ int main(int argc, char **argv) {
     irq.report();
     assert_fails += irq.fails;
   }
+  if (need_port_block) {
+    /* FP loads that had to wait for the FP register write port */
+    std::printf("port-blocked replays: %u, uncached responses held: %u\n", port_blocked, unc_held);
+    if (port_blocked == 0 || unc_held == 0) {
+      std::fprintf(stderr, "FAIL: an FP write port conflict of a load was not reached\n");
+      return 7;
+    }
+  }
   if (assert_fails != 0) {
     std::fprintf(stderr, "FAIL: %llu pipeline assertion failures\n", (unsigned long long)assert_fails);
     return 4;
@@ -739,12 +888,13 @@ int main(int argc, char **argv) {
   if (!record_path.empty()) {
     FILE *out = std::fopen(record_path.c_str(), "wb");
     if (!out) { std::fprintf(stderr, "ERROR: cannot write %s\n", record_path.c_str()); return 5; }
-    uint64_t cnt = trace.size();
-    std::fwrite(&cnt, sizeof(cnt), 1, out);
-    if (cnt > 0) std::fwrite(trace.data(), sizeof(RetireEvent), cnt, out);
-    std::fclose(out);
-    std::printf("RECORDED %llu retire events (cycles=%llu, h0_ret=%llu h0_st=%llu h0_tr=%llu)\n",
-                (unsigned long long)cnt, (unsigned long long)cycles,
+    bool written = write_trace(out, trace);
+    if (std::fclose(out) != 0 || !written) {
+      std::fprintf(stderr, "ERROR: cannot write %s\n", record_path.c_str());
+      return 5;
+    }
+    std::printf("RECORDED %zu retire events and %zu FP register writes (cycles=%llu, h0_ret=%llu h0_st=%llu h0_tr=%llu)\n",
+                trace.main.size(), trace.fpr_count(), (unsigned long long)cycles,
                 (unsigned long long)obs[0].retired, (unsigned long long)obs[0].stores,
                 (unsigned long long)obs[0].traps);
   }
@@ -752,48 +902,13 @@ int main(int argc, char **argv) {
   if (!check_path.empty()) {
     FILE *in = std::fopen(check_path.c_str(), "rb");
     if (!in) { std::fprintf(stderr, "ERROR: cannot read %s\n", check_path.c_str()); return 5; }
-    uint64_t gcnt = 0;
-    if (std::fread(&gcnt, sizeof(gcnt), 1, in) != 1) { std::fclose(in); return 5; }
-    std::vector<RetireEvent> gold(gcnt);
-    if (gcnt > 0 && std::fread(gold.data(), sizeof(RetireEvent), gcnt, in) != gcnt) {
-      std::fclose(in); return 5;
-    }
+    Trace gold;
+    bool loaded = read_trace(in, gold);
     std::fclose(in);
-
-    size_t lim = std::min(gold.size(), trace.size());
-    for (size_t i = 0; i < lim; i++) {
-      const auto &g = gold[i];
-      const auto &d = trace[i];
-      bool ok = (g == d);
-      if (!ok && g.same_core(d) && g.suppressed != d.suppressed) {
-        /* Suppressed lane-1 write may differ from baseline ONLY if the next event is a younger write to the same GPR */
-        if (d.kind == EV_INST && !d.is_fpr && d.rd != 0 && (i + 1) < trace.size()) {
-          const auto &nxt = trace[i + 1];
-          if (nxt.kind == EV_INST && nxt.hart == d.hart && !nxt.is_fpr && nxt.rd == d.rd) {
-            ok = true;
-          }
-        }
-      }
-      if (!ok) {
-        std::fprintf(stderr,
-          "RETIRE TRACE MISMATCH at event %zu:\n"
-          "  GOLD: kind=%u h=%u pc=0x%llx rd=%u fpr=%u ffl=%u strb=0x%x irq=%u sup=%u val=0x%llx addr=0x%llx\n"
-          "  DUT : kind=%u h=%u pc=0x%llx rd=%u fpr=%u ffl=%u strb=0x%x irq=%u sup=%u val=0x%llx addr=0x%llx\n",
-          i,
-          g.kind, g.hart, (unsigned long long)g.pc, g.rd, g.is_fpr, g.fflags, g.strb, g.is_irq, g.suppressed,
-          (unsigned long long)g.val, (unsigned long long)g.addr,
-          d.kind, d.hart, (unsigned long long)d.pc, d.rd, d.is_fpr, d.fflags, d.strb, d.is_irq, d.suppressed,
-          (unsigned long long)d.val, (unsigned long long)d.addr);
-        return 6;
-      }
-    }
-    if (gold.size() != trace.size()) {
-      std::fprintf(stderr, "RETIRE TRACE LENGTH MISMATCH: gold=%zu dut=%zu\n",
-                   gold.size(), trace.size());
-      return 6;
-    }
-    std::printf("PASS retire-trace MATCH: %zu events identical (cycles=%llu, asserts=0)\n",
-                trace.size(), (unsigned long long)cycles);
+    if (!loaded) { std::fprintf(stderr, "ERROR: short file %s\n", check_path.c_str()); return 5; }
+    if (!check_trace(gold, trace)) return 6;
+    std::printf("PASS retire-trace MATCH: %zu events and %zu FP register writes identical (cycles=%llu, asserts=0)\n",
+                trace.main.size(), trace.fpr_count(), (unsigned long long)cycles);
   } else if (record_path.empty()) {
     std::printf("PASS self-check (cycles=%llu, h0_ret=%llu h1_ret=%llu, asserts=0)\n",
                 (unsigned long long)cycles,

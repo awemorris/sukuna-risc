@@ -107,6 +107,8 @@ module sukuna_thread_pipe #(
 
   // Shared FPU Client Interface
   output wire                       fp_req_valid_o,
+  output wire                       fp_req_block_o,
+  output wire [7:0]                 fp_req_len_o,
   output wire [4:0]                 fp_req_rd_o,
   output wire [6:0]                 fp_req_funct7_o,
   output wire [2:0]                 fp_req_funct3_o,
@@ -115,13 +117,14 @@ module sukuna_thread_pipe #(
   output wire [XLEN-1:0]            fp_req_fpr2_o,
   output wire [XLEN-1:0]            fp_req_fpr3_o,
   output wire [XLEN-1:0]            fp_req_gpr1_o,
-  input  wire                       fp_grant_i,
+  input  wire                       fp_req_ready_i,
   input  wire                       fp_resp_valid_i,
-  input  wire [4:0]                 fp_resp_rd_i,
   input  wire [XLEN-1:0]            fp_resp_data_i,
   input  wire                       fp_resp_wfpr_i,
   input  wire                       fp_resp_wgpr_i,
-  input  wire [4:0]                 fp_resp_fflags_i
+  input  wire [4:0]                 fp_resp_fflags_i,
+  input  wire [4:0]                 fp_resp_rd_i,
+  input  wire [5:0]                 fp_fpr_slot_i      // see sukuna_fp_pipe fpr_slot_o
 );
 
   wire wb_fence_i_valid;
@@ -134,6 +137,15 @@ module sukuna_thread_pipe #(
   wire flush_if1, flush_if2, flush_id, flush_ex;
   wire ex_stall, ex_stall_n;
   wire [6:0] id_wait_entry;
+
+  // FPU bookkeeping between ID, EX, WB and the CSR unit
+  wire [31:0]     fpr_pend;
+  wire            fp_r_we, fp_r_fflags_wen;
+  wire [4:0]      fp_r_rd, fp_r_fflags;
+  wire [XLEN-1:0] fp_r_data;
+  wire [1:0]      fp_retire;
+  wire [3:0]      id_fp_wait;
+  wire            id_fp_load, ex_fp_load, ex_fp_int, ex_fflags_csr;
   wire id_can_pair_inv;
 
   // Trap and redirection wires
@@ -298,7 +310,6 @@ module sukuna_thread_pipe #(
   wire [XLEN-1:0] ex_wb_l0_csr_wdata;
   wire            ex_wb_l0_mret, ex_wb_l0_sret, ex_wb_l0_wfi;
   wire            ex_wb_l0_sfence, ex_wb_l0_fence_i;
-  wire            ex_wb_l0_writes_fpr;
   wire            ex_wb_l0_fp_fflags_wen;
   wire [4:0]      ex_wb_l0_fp_fflags;
   wire            ex_wb_l0_force_irq;
@@ -312,6 +323,7 @@ module sukuna_thread_pipe #(
   wire            rf_wen_p0, rf_wen_p1;
   wire [4:0]      rf_waddr_p0, rf_waddr_p1;
   wire [XLEN-1:0] rf_wdata_p0, rf_wdata_p1;
+  wire            wb_fpr_load_wen;
   wire            wb_fpr_wen;
   wire [4:0]      wb_fpr_waddr;
   wire [XLEN-1:0] wb_fpr_wdata;
@@ -509,10 +521,10 @@ module sukuna_thread_pipe #(
     .fpr_rdata_s0_rs2_i   (fpr_rdata_s0_rs2),
     .fpr_rdata_s1_rs1_i   (fpr_rdata_s1_rs1),
     .fpr_rdata_s1_rs2_i   (fpr_rdata_s1_rs2),
-    .fwd_ex_fpr_val_i     ((ex_wb_l0_valid && !ex_wb_l0_hold && ex_wb_l0_writes_fpr) || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
-    .fwd_ex_fpr_rd_i      (ex_wb_l1_writes_fpr ? ex_wb_l1_rd   : ex_wb_l0_rd_id),
-    .fwd_ex_fpr_data_i    (ex_wb_l1_writes_fpr ? ex_wb_l1_data : ex_wb_l0_data),
-    .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_hold && !ex_wb_l0_writes_fpr),
+    .fwd_ex_fpr_val_i     (fp_r_we || (ex_wb_l1_valid && ex_wb_l1_writes_fpr)),
+    .fwd_ex_fpr_rd_i      (fp_r_we ? fp_r_rd   : ex_wb_l1_rd),
+    .fwd_ex_fpr_data_i    (fp_r_we ? fp_r_data : ex_wb_l1_data),
+    .fwd_wb_l0_val_i      (ex_wb_l0_valid && !ex_wb_l0_hold),
     .fwd_wb_l0_rd_i       (ex_wb_l0_rd_id),
     .fwd_wb_l0_data_i     (ex_wb_l0_data),
     .fwd_wb_l1_val_i      (ex_wb_l1_valid && !ex_wb_l1_writes_fpr),
@@ -531,6 +543,12 @@ module sukuna_thread_pipe #(
     .ma_al_rd_i           (ma_al_rd),
     .ma_al_is_fp_i        (ma_al_is_fp),
     .ma_al_has_gpr_rd_i   (ma_al_has_gpr_rd),
+    .fpr_pend_i           (fpr_pend),
+    .fp_m_i               (fp_fpr_slot_i[0]),
+    .fp_m_rd_i            (fp_resp_rd_i),
+    .id_fp_wait_o         (id_fp_wait),
+    .id_fp_load_o         (id_fp_load),
+    .ex_fp_load_o         (ex_fp_load),
     .ex_l0_valid_o        (ex_l0_valid),
     .ex_l0_pc_o           (ex_l0_pc),
     .ex_l0_inst_o         (ex_l0_inst),
@@ -624,7 +642,9 @@ module sukuna_thread_pipe #(
     .ex_ext_wb_stat_o     (ex_ext_wb_stat),
     .ex_addsub_lo_stat_o  (ex_addsub_lo_stat),
     .ex_addsub_hi_stat_o  (ex_addsub_hi_stat),
-    .ex_addw_hi_stat_o    (ex_addw_hi_stat)
+    .ex_addw_hi_stat_o    (ex_addw_hi_stat),
+    .ex_fp_int_o          (ex_fp_int),
+    .ex_fflags_csr_o      (ex_fflags_csr)
   );
 
   // --------------------------------------------------------------------------
@@ -692,6 +712,11 @@ module sukuna_thread_pipe #(
     .fpr_rs2_i             (ex_fpr_rs2),
     .fpr_rs3_i             (ex_fpr_rs3),
     .id_wait_entry_i       (id_wait_entry),
+    .ex_fp_int_i           (ex_fp_int),
+    .ex_fflags_csr_i       (ex_fflags_csr),
+    .id_fp_wait_i          (id_fp_wait),
+    .id_fp_load_i          (id_fp_load),
+    .ex_fp_load_i          (ex_fp_load),
     .slot1_is_older_i      (ex_slot1_is_older),
     .ex_m_pc4_i            (ex_m_pc4),
     .redirect_pc_i         (redirect_pc_q),
@@ -731,6 +756,8 @@ module sukuna_thread_pipe #(
     .fpr_src3_i            (ex_l0_fpr_src3),
     .l0_fp_uses_rm_i       (ex_l0_fp_uses_rm),
     .fp_req_valid_o        (fp_req_valid_o),
+    .fp_req_block_o        (fp_req_block_o),
+    .fp_req_len_o          (fp_req_len_o),
     .fp_req_rd_o           (fp_req_rd_o),
     .fp_req_funct7_o       (fp_req_funct7_o),
     .fp_req_funct3_o       (fp_req_funct3_o),
@@ -739,13 +766,21 @@ module sukuna_thread_pipe #(
     .fp_req_fpr2_o         (fp_req_fpr2_o),
     .fp_req_fpr3_o         (fp_req_fpr3_o),
     .fp_req_gpr1_o         (fp_req_gpr1_o),
-    .fp_grant_i            (fp_grant_i),
+    .fp_req_ready_i        (fp_req_ready_i),
     .fp_resp_valid_i       (fp_resp_valid_i),
-    .fp_resp_rd_i          (fp_resp_rd_i),
     .fp_resp_data_i        (fp_resp_data_i),
     .fp_resp_wfpr_i        (fp_resp_wfpr_i),
     .fp_resp_wgpr_i        (fp_resp_wgpr_i),
     .fp_resp_fflags_i      (fp_resp_fflags_i),
+    .fp_resp_rd_i          (fp_resp_rd_i),
+    .fp_fpr_slot_i         (fp_fpr_slot_i),
+    .fpr_pend_o            (fpr_pend),
+    .fp_r_we_o             (fp_r_we),
+    .fp_r_rd_o             (fp_r_rd),
+    .fp_r_data_o           (fp_r_data),
+    .fp_r_fflags_wen_o     (fp_r_fflags_wen),
+    .fp_r_fflags_o         (fp_r_fflags),
+    .fp_retire_o           (fp_retire),
     .csr_req_valid_o       (csr_req_valid),
     .csr_raddr_o           (csr_raddr),
     .csr_rwen_o            (csr_rwen),
@@ -834,7 +869,6 @@ module sukuna_thread_pipe #(
     .ex_wb_l0_wfi_o        (ex_wb_l0_wfi),
     .ex_wb_l0_sfence_o     (ex_wb_l0_sfence),
     .ex_wb_l0_fence_i_o    (ex_wb_l0_fence_i),
-    .ex_wb_l0_writes_fpr_o (ex_wb_l0_writes_fpr),
     .ex_wb_l0_fp_fflags_wen_o(ex_wb_l0_fp_fflags_wen),
     .ex_wb_l0_fp_fflags_o  (ex_wb_l0_fp_fflags),
     .ex_wb_l0_force_irq_o  (ex_wb_l0_force_irq),
@@ -899,7 +933,6 @@ module sukuna_thread_pipe #(
     .l0_wfi_i           (ex_wb_l0_wfi),
     .l0_sfence_i        (ex_wb_l0_sfence),
     .l0_fence_i_i       (ex_wb_l0_fence_i),
-    .l0_writes_fpr_i    (ex_wb_l0_writes_fpr),
     .l0_fp_fflags_wen_i (ex_wb_l0_fp_fflags_wen),
     .l0_fp_fflags_i     (ex_wb_l0_fp_fflags),
     .l0_force_irq_i     (ex_wb_l0_force_irq),
@@ -913,6 +946,9 @@ module sukuna_thread_pipe #(
     .l1_cause_i         (ex_wb_l1_cause),
     .l1_tval_i          (ex_wb_l1_tval),
     .l1_writes_fpr_i    (ex_wb_l1_writes_fpr),
+    .fp_r_we_i          (fp_r_we),
+    .fp_r_rd_i          (fp_r_rd),
+    .fp_r_data_i        (fp_r_data),
     .slot1_older_i      (ex_wb_slot1_older),
     .ma_busy_i          (ex_ma_busy),
     .interrupt_pending_i(interrupt_pending),
@@ -942,6 +978,7 @@ module sukuna_thread_pipe #(
     .wfi_valid_o        (wb_wfi_valid),
     .sfence_valid_o     (wb_sfence_valid),
     .fence_i_valid_o    (wb_fence_i_valid),
+    .fpr_load_wen_o     (wb_fpr_load_wen),
     .fpr_wen_o          (wb_fpr_wen),
     .fpr_waddr_o        (wb_fpr_waddr),
     .fpr_wdata_o        (wb_fpr_wdata),
@@ -994,9 +1031,11 @@ module sukuna_thread_pipe #(
     .csr_commit_wdata_i (wb_csr_commit_wdata),
     .mtime_i            (mtime_i),
     .retired_cnt_i      (wb_retired_cnt),
-    .fpr_wen_i          (wb_fpr_wen),
-    .fp_fflags_wen_i    (wb_fp_fflags_wen),
-    .fp_fflags_i        (wb_fp_fflags),
+    .fp_retire_i        (fp_retire),
+    .fpr_load_wen_i     (wb_fpr_load_wen),
+    .fp_commit_flags_i  (wb_fp_fflags_wen && (|wb_fp_fflags)),
+    .fp_fflags_wen_i    (fp_r_fflags_wen),
+    .fp_fflags_i        (fp_r_fflags),
     .meip_i             (meip_i),
     .seip_i             (seip_i),
     .mtip_i             (mtip_i),

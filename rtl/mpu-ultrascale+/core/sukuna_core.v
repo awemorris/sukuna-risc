@@ -2,7 +2,7 @@
 // Sukuna Core Top-Level (Verilog 2005)
 // UltraScale+ Optimized Multi-Core, Shared FPU (NUM_HARTS: 1, 2, 3, ...; one hart per core):
 //   - NUM_HARTS x 5-Stage Core Pipelines (IF1 -> IF2 -> ID -> EX -> WB)
-//   - 1x Shared IEEE-754 FP64/FP32 Execution Unit (sukuna_fp_unit) w/ RR Arbiter
+//   - 1x Shared pipelined IEEE-754 FP64/FP32 unit (sukuna_fp_pipe), RR arbiter inside
 //   - Parameterized MMU Subsystem (ITLB, DTLB, Shared L2-TLB, Shared PTW)
 //   - Parameterized L1 Cache Subsystem (L1I, L1D, Coherence, L2 Arbiter)
 // ============================================================================
@@ -119,8 +119,11 @@ module sukuna_core #(
   wire [NUM_HARTS-1:0]                 snoop_inv_valid;
   wire [NUM_HARTS*(PADDR_WIDTH-2)-1:0] snoop_inv_paddr_w;
 
-  // Shared FPU Client Interfaces (FF-to-FF across all harts)
+  // Shared FPU Client Interfaces (request flip-flops in the harts)
   wire [NUM_HARTS-1:0]      fp_req_valid;
+  wire [NUM_HARTS-1:0]      fp_req_ready;
+  wire [NUM_HARTS-1:0]      fp_req_block;
+  wire [NUM_HARTS*8-1:0]    fp_req_len;
   wire [NUM_HARTS*5-1:0]    fp_req_rd;
   wire [NUM_HARTS*7-1:0]    fp_req_funct7;
   wire [NUM_HARTS*3-1:0]    fp_req_funct3;
@@ -129,13 +132,12 @@ module sukuna_core #(
   wire [NUM_HARTS*XLEN-1:0] fp_req_fpr2;
   wire [NUM_HARTS*XLEN-1:0] fp_req_fpr3;
   wire [NUM_HARTS*XLEN-1:0] fp_req_gpr1;
-  wire [NUM_HARTS-1:0]      fp_grant;
   wire [NUM_HARTS-1:0]      fp_resp_valid;
-  wire [4:0]                sfpu_out_rd;
-  wire [XLEN-1:0]           sfpu_out_data;
-  wire                      sfpu_out_wfpr;
-  wire                      sfpu_out_wgpr;
-  wire [4:0]                sfpu_out_fflags;
+  wire [XLEN-1:0]           fp_resp_data;
+  wire [4:0]                fp_resp_fflags;
+  wire [4:0]                fp_resp_rd;
+  wire                      fp_resp_wfpr;
+  wire                      fp_resp_wgpr;
 
   // Zicbom Cache-Block Management Wires (per-Hart AGU <-> L1 Subsys L2 Arbiter)
   wire [NUM_HARTS-1:0]                 cbo_req_valid;
@@ -166,122 +168,54 @@ module sukuna_core #(
   end
 
   // --------------------------------------------------------------------------
-  // Shared IEEE-754 FP64/FP32 Unit + Round-Robin Arbiter across NUM_HARTS
+  // Shared pipelined IEEE-754 FP64/FP32 unit
   // --------------------------------------------------------------------------
-  reg            sfpu_busy_q;
-  reg [1:0]      sfpu_owner_q;
-  reg [1:0]      sfpu_rr_q;
-  reg            sfpu_valid_q;
-  reg [4:0]      sfpu_rd_q;
-  reg [6:0]      sfpu_funct7_q;
-  reg [2:0]      sfpu_funct3_q;
-  reg [4:0]      sfpu_rs2_q;
-  reg [XLEN-1:0] sfpu_fpr1_q;
-  reg [XLEN-1:0] sfpu_fpr2_q;
-  reg [XLEN-1:0] sfpu_fpr3_q;
-  reg [XLEN-1:0] sfpu_gpr1_q;
-  reg            sfpu_a_sp_boxed_q;
-  reg            sfpu_b_sp_boxed_q;
+  wire [2:0]             fp_resp_tag;
+  wire [NUM_HARTS-1:0]   fp_next_valid;
+  wire [4:0]             fp_next_rd;
+  wire                   fp_next_wfpr;
+  wire [NUM_HARTS*6-1:0] fp_fpr_slot;
+  wire                   fp_div_busy;
 
-  wire sfpu_unit_busy;
-  wire sfpu_out_valid;
-
-  reg       arb_has_req;
-  reg [1:0] arb_win_h;
-  integer ah, cand_h;
-  always @(*) begin
-    arb_has_req = 1'b0;
-    arb_win_h   = 2'd0;
-    for (ah = 0; ah < NUM_HARTS; ah = ah + 1) begin
-      cand_h = {30'd0, sfpu_rr_q} + ah;
-      if (cand_h >= NUM_HARTS) cand_h = cand_h - NUM_HARTS;
-      if (!arb_has_req && fp_req_valid[cand_h]) begin
-        arb_has_req = 1'b1;
-        arb_win_h   = cand_h[1:0];
-      end
-    end
-  end
-
-  wire arb_fire = !sfpu_busy_q && arb_has_req;
-
-  genvar gh;
-  generate
-    for (gh = 0; gh < NUM_HARTS; gh = gh + 1) begin : gen_fp_hs
-      assign fp_grant[gh]      = arb_fire && (arb_win_h == gh[1:0]);
-      assign fp_resp_valid[gh] = sfpu_out_valid && (sfpu_owner_q == gh[1:0]);
-    end
-  endgenerate
-
-  wire [1:0] next_rr = (arb_win_h + 2'd1 >= NUM_HARTS[1:0]) ? 2'd0 : (arb_win_h + 2'd1);
-
-  always @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      sfpu_busy_q   <= 1'b0;
-      sfpu_owner_q  <= 2'd0;
-      sfpu_rr_q     <= 2'd0;
-      sfpu_valid_q  <= 1'b0;
-      sfpu_rd_q     <= 5'd0;
-      sfpu_funct7_q <= 7'd0;
-      sfpu_funct3_q <= 3'd0;
-      sfpu_rs2_q    <= 5'd0;
-      sfpu_fpr1_q       <= {XLEN{1'b0}};
-      sfpu_fpr2_q       <= {XLEN{1'b0}};
-      sfpu_fpr3_q       <= {XLEN{1'b0}};
-      sfpu_gpr1_q       <= {XLEN{1'b0}};
-      sfpu_a_sp_boxed_q <= 1'b0;
-      sfpu_b_sp_boxed_q <= 1'b0;
-    end else begin
-      sfpu_valid_q <= 1'b0;
-      if (arb_fire) begin
-        sfpu_busy_q   <= 1'b1;
-        sfpu_owner_q  <= arb_win_h;
-        sfpu_rr_q     <= next_rr;
-        sfpu_valid_q  <= 1'b1;
-        sfpu_rd_q     <= fp_req_rd[arb_win_h*5 +: 5];
-        sfpu_funct7_q <= fp_req_funct7[arb_win_h*7 +: 7];
-        sfpu_funct3_q <= fp_req_funct3[arb_win_h*3 +: 3];
-        sfpu_rs2_q    <= fp_req_rs2[arb_win_h*5 +: 5];
-        sfpu_fpr1_q       <= fp_req_fpr1[arb_win_h*XLEN +: XLEN];
-        sfpu_fpr2_q       <= fp_req_fpr2[arb_win_h*XLEN +: XLEN];
-        sfpu_fpr3_q       <= fp_req_fpr3[arb_win_h*XLEN +: XLEN];
-        sfpu_gpr1_q       <= fp_req_gpr1[arb_win_h*XLEN +: XLEN];
-        sfpu_a_sp_boxed_q <= (&fp_req_fpr1[arb_win_h*XLEN + 32 +: 32]);
-        sfpu_b_sp_boxed_q <= (&fp_req_fpr2[arb_win_h*XLEN + 32 +: 32]);
-      end else if (sfpu_busy_q && sfpu_out_valid) begin
-        sfpu_busy_q <= 1'b0;
-      end
-    end
-  end
-
-  sukuna_fp_unit #(
-    .XLEN   (XLEN),
-    .MUL_LAT(FP_MUL_LAT)
-  ) u_shared_fp_unit (
-    .clk_i       (clk_i),
-    .rst_ni      (rst_ni),
-    .flush_i     (1'b0),
-    .stall_i     (1'b0),
-    .valid_i     (sfpu_valid_q),
-    .funct7_i    (sfpu_funct7_q),
-    .funct3_i    (sfpu_funct3_q),
-    .rs2_field_i (sfpu_rs2_q),
-    .rd_i        (sfpu_rd_q),
-    .fpr_src1_i   (sfpu_fpr1_q),
-    .fpr_src2_i   (sfpu_fpr2_q),
-    .fpr_src3_i   (sfpu_fpr3_q),
-    .gpr_src1_i   (sfpu_gpr1_q),
-    .a_sp_boxed_i (sfpu_a_sp_boxed_q),
-    .b_sp_boxed_i (sfpu_b_sp_boxed_q),
-    .busy_o      (sfpu_unit_busy),
-    .valid_o     (sfpu_out_valid),
-    .rd_o        (sfpu_out_rd),
-    .fp_result_o (sfpu_out_data),
-    .writes_fpr_o(sfpu_out_wfpr),
-    .writes_gpr_o(sfpu_out_wgpr),
-    .fp_fflags_o (sfpu_out_fflags)
+  sukuna_fp_pipe #(
+    .NUM_HARTS(NUM_HARTS),
+    .XLEN     (XLEN),
+    .TAG_W    (3),
+    .MUL_LAT  (FP_MUL_LAT)
+  ) u_shared_fp_pipe (
+    .clk_i        (clk_i),
+    .rst_ni       (rst_ni),
+    .req_valid_i  (fp_req_valid),
+    .req_ready_o  (fp_req_ready),
+    .req_block_i  (fp_req_block),
+    .req_len_i    (fp_req_len),
+    .req_rd_i     (fp_req_rd),
+    .req_tag_i    ({(NUM_HARTS*3){1'b0}}),
+    .req_funct7_i (fp_req_funct7),
+    .req_funct3_i (fp_req_funct3),
+    .req_rs2_i    (fp_req_rs2),
+    .req_fpr1_i   (fp_req_fpr1),
+    .req_fpr2_i   (fp_req_fpr2),
+    .req_fpr3_i   (fp_req_fpr3),
+    .req_gpr1_i   (fp_req_gpr1),
+    .resp_valid_o (fp_resp_valid),
+    .resp_data_o  (fp_resp_data),
+    .resp_fflags_o(fp_resp_fflags),
+    .resp_rd_o    (fp_resp_rd),
+    .resp_tag_o   (fp_resp_tag),
+    .resp_wfpr_o  (fp_resp_wfpr),
+    .resp_wgpr_o  (fp_resp_wgpr),
+    .next_valid_o (fp_next_valid),
+    .next_rd_o    (fp_next_rd),
+    .next_wfpr_o  (fp_next_wfpr),
+    .fpr_slot_o   (fp_fpr_slot),
+    .div_busy_o   (fp_div_busy)
   );
 
-  wire _unused_sfpu = sfpu_unit_busy;
+  // Not used yet: the tag, the response of the next cycle, the slot table and
+  // the division state
+  wire _unused_fp = &{1'b0, fp_resp_tag, fp_next_valid, fp_next_rd,
+                      fp_next_wfpr, fp_div_busy, 1'b0};
 
   // --------------------------------------------------------------------------
   // Instantiating NUM_HARTS Core Pipelines (one hart each)
@@ -377,6 +311,8 @@ module sukuna_core #(
         .cbo_resp_valid_i      (cbo_resp_valid[h]),
 
         .fp_req_valid_o        (fp_req_valid[h]),
+        .fp_req_block_o        (fp_req_block[h]),
+        .fp_req_len_o          (fp_req_len[h*8 +: 8]),
         .fp_req_rd_o           (fp_req_rd[h*5 +: 5]),
         .fp_req_funct7_o       (fp_req_funct7[h*7 +: 7]),
         .fp_req_funct3_o       (fp_req_funct3[h*3 +: 3]),
@@ -385,13 +321,14 @@ module sukuna_core #(
         .fp_req_fpr2_o         (fp_req_fpr2[h*XLEN +: XLEN]),
         .fp_req_fpr3_o         (fp_req_fpr3[h*XLEN +: XLEN]),
         .fp_req_gpr1_o         (fp_req_gpr1[h*XLEN +: XLEN]),
-        .fp_grant_i            (fp_grant[h]),
+        .fp_req_ready_i        (fp_req_ready[h]),
         .fp_resp_valid_i       (fp_resp_valid[h]),
-        .fp_resp_rd_i          (sfpu_out_rd),
-        .fp_resp_data_i        (sfpu_out_data),
-        .fp_resp_wfpr_i        (sfpu_out_wfpr),
-        .fp_resp_wgpr_i        (sfpu_out_wgpr),
-        .fp_resp_fflags_i      (sfpu_out_fflags)
+        .fp_resp_data_i        (fp_resp_data),
+        .fp_resp_wfpr_i        (fp_resp_wfpr),
+        .fp_resp_wgpr_i        (fp_resp_wgpr),
+        .fp_resp_fflags_i      (fp_resp_fflags),
+        .fp_resp_rd_i          (fp_resp_rd),
+        .fp_fpr_slot_i         (fp_fpr_slot[h*6 +: 6])
       );
     end
   endgenerate
