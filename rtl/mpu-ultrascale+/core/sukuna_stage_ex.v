@@ -1010,7 +1010,6 @@ module sukuna_stage_ex #(
   wire            ma_al_valid, ma_al_is_fp, ma_al_has_gpr_rd;
   wire            ma_al_is_fp_ex, ma_al_has_gpr_rd_ex;
   wire [4:0]      ma_al_rd;
-  wire [2:0]      ma_safe_seq_l1i, ma_safe_seq_ex, ma_safe_seq_id;
 
   wire            ma_out_valid, ma_out_writes_fpr, ma_out_exc;
   wire [XLEN-1:0] ma_out_pc, ma_out_rdata, ma_out_rdata_agu, ma_out_tval;
@@ -1066,9 +1065,6 @@ module sukuna_stage_ex #(
     .al_has_gpr_rd_ex_o    (ma_al_has_gpr_rd_ex),
     .ma_issue_seq_o        (ma_issue_seq),
     .ma_safe_seq_o         (ma_safe_seq),
-    .ma_safe_seq_l1i_o     (ma_safe_seq_l1i),
-    .ma_safe_seq_ex_o      (ma_safe_seq_ex),
-    .ma_safe_seq_id_o      (ma_safe_seq_id),
     .al_safe_o             (al_safe),
     .fpr_slot_i            (fp_fpr_slot_i),
     .snoop_inv_valid_i     (snoop_inv_valid_i),
@@ -1303,13 +1299,12 @@ module sukuna_stage_ex #(
   reg        fp_port_wait_q;
   // An instruction that traps in ID has no destination here, so its wait for it
   // is dropped: no result would match
-  wire [3:0] fp_wait_next = flush_i ? 4'd0 :
-                            (ex_freeze ? (fp_wait_q & ~fp_hit & {!ex_sys_or_id_exc_i, 3'b111}) : id_fp_wait_i);
+  wire [3:0] ex_fp_wait_hold = fp_wait_q & ~fp_hit & {!ex_sys_or_id_exc_i, 3'b111};
+  wire [3:0] fp_wait_next = flush_i ? 4'd0 : (ex_freeze ? ex_fp_wait_hold : id_fp_wait_i);
   // An FP load in EX writes four cycles later: it gives way to an FPU write
   // known for that cycle, and once after a one-cycle operation was refused
   wire       fp_port_wait_next = !flush_i && (ex_freeze ? ex_fp_load_i : id_fp_load_i) &&
                                  (fp_fpr_slot_i[4] || fp_port_refused);
-  wire       fp_wait_any_next = (|fp_wait_next) || fp_port_wait_next;
 
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1336,13 +1331,17 @@ module sukuna_stage_ex #(
   // Single-cycle INT/Branch/Jump overlap with in-flight MA (1-entry WB Hold Buffer)
   reg            wb_l0_pending_q;
   reg [2:0]      wb_l0_wait_seq_q;
+  reg            wb_hold_q;
+  (* dont_touch = "true" *) reg wb_hold_ex_q;
+  (* dont_touch = "true" *) reg wb_hold_l1i_q;
+  (* dont_touch = "true" *) reg wb_hold_id_q;
   reg [XLEN-1:0] wb_hold_pc_q;
   reg [4:0]      wb_hold_seq_q;
   reg [4:0]      wb_hold_rd_q;
   wire [2:0]     ma_issue_seq, ma_safe_seq;
-  wire           wb_hold     = wb_l0_pending_q && (ma_safe_seq_ex  != wb_l0_wait_seq_q);
-  wire           wb_hold_l1i = wb_l0_pending_q && (ma_safe_seq_l1i != wb_l0_wait_seq_q);
-  wire           wb_hold_id  = wb_l0_pending_q && (ma_safe_seq_id  != wb_l0_wait_seq_q);
+  wire           wb_hold     = wb_hold_ex_q;
+  wire           wb_hold_l1i = wb_hold_l1i_q;
+  wire           wb_hold_id  = wb_hold_id_q;
 
   wire is_slow_int   = (m_alu_op >= `ALU_MUL && m_alu_op <= `ALU_REMU) ||
                        (m_alu_op == `ALU_SLL) || (m_alu_op == `ALU_SRL) || (m_alu_op == `ALU_SRA);
@@ -1350,6 +1349,12 @@ module sukuna_stage_ex #(
                        !priv_has_exc && !br_misal_pre && !is_slow_int && !interrupt_pending_i;
   (* keep = "true" *) wire l0_overlap_pre = l0_overlap_ok && ma_busy;
   wire l0_overlap_fire = l0_overlap_pre && !ex_freeze && !flush_i;
+  wire [2:0] ma_safe_seq_next = al_safe ? safe_next_seq : ma_safe_seq;
+  (* keep = "true" *) wire wb_stay_seq_ne      = (ma_safe_seq_next != wb_l0_wait_seq_q);
+  (* keep = "true" *) wire wb_enter_seq_ne     = (ma_safe_seq_next != ma_issue_seq);
+  (* keep = "true" *) wire wb_hold_stay_k      = !trap_flush_i && wb_hold_q && wb_stay_seq_ne;
+  (* keep = "true" *) wire wb_hold_enter_pre_k = !trap_flush_i && !wb_hold_q && l0_overlap_pre && !flush_i && wb_enter_seq_ne;
+  wire wb_hold_next = wb_hold_stay_k || (wb_hold_enter_pre_k && !ex_freeze);
 
   // Pre-computed static stall classes combined with dynamic EX state
   reg            is_fp_op_q;
@@ -1408,7 +1413,6 @@ module sukuna_stage_ex #(
   // A waiting or replaying access keeps every wait bit set
   wire [6:0] lu_wait_next  = lu_wait_q & (lu_m_s1 | lu_m_s2 | {7{ma_hold}});
   wire       lu_wait_next_any = |lu_wait_next;
-  wire       id_wait_entry_any = |id_wait_entry_i;
 
   wire sys_ma_stall      = sys_ma_stall_f;
   // dyn_exc_fast for the stall only, decided per lane before the older one is
@@ -1481,6 +1485,23 @@ module sukuna_stage_ex #(
   assign int_freeze   = !int_busy && other_ex_stall;
   assign ex_freeze    = ex_stall_o;
 
+  (* keep = "true" *) wire ex_fp_wait_any  = |ex_fp_wait_hold;
+  (* keep = "true" *) wire lu_wait_other   = (!flush_i && ex_freeze && (lu_wait_next_any || ex_fp_wait_any)) ||
+                                             fp_port_wait_next;
+  (* keep = "true" *) wire id_wait_gpr_any = |id_wait_entry_i[3:0];
+  (* keep = "true" *) wire id_wait_fpr_any = |id_wait_entry_i[6:4];
+  (* keep = "true" *) wire id_fp_wait_any  = |id_fp_wait_i;
+  (* keep = "true" *) wire id_wait_sel_en  = !flush_i && !ex_freeze;
+  wire lu_wait_any_next;
+  sukuna_ex_lu_wait_any_lut u_lu_wait_any_next (
+    .other_i  (lu_wait_other),
+    .en_i     (id_wait_sel_en),
+    .gpr_any_i(id_wait_gpr_any),
+    .fpr_any_i(id_wait_fpr_any),
+    .fp_any_i (id_fp_wait_any),
+    .y_o      (lu_wait_any_next)
+  );
+
   // --------------------------------------------------------------------------
   // Pipeline Registers to WB Stage (Lane 0: INT/CSR/FP, Lane 1: MA)
   // --------------------------------------------------------------------------
@@ -1518,6 +1539,10 @@ module sukuna_stage_ex #(
     if (!rst_ni) begin
       wb_l0_pending_q      <= 1'b0;
       wb_l0_wait_seq_q     <= 3'd0;
+      wb_hold_q            <= 1'b0;
+      wb_hold_ex_q         <= 1'b0;
+      wb_hold_l1i_q        <= 1'b0;
+      wb_hold_id_q         <= 1'b0;
       wb_hold_cap_q        <= 1'b0;
       wb_hold_cap_a_q      <= 4'd0;
       wb_hold_cap_b_q      <= 4'd0;
@@ -1581,6 +1606,10 @@ module sukuna_stage_ex #(
       l0_tval_q            <= {XLEN{1'b0}};
     end else begin
       // 1-Entry WB Hold Buffer (cleared ONLY on trap_flush_i or commit; never on branch flush_pipe_q!)
+      wb_hold_q     <= wb_hold_next;
+      wb_hold_ex_q  <= wb_hold_next;
+      wb_hold_l1i_q <= wb_hold_next;
+      wb_hold_id_q  <= wb_hold_next;
       if (trap_flush_i) begin
         wb_l0_pending_q  <= 1'b0;
         wb_hold_cap_q    <= 1'b0;
@@ -1611,7 +1640,7 @@ module sukuna_stage_ex #(
       end
 
       lu_wait_q     <= flush_i ? 7'd0 : (ex_freeze ? lu_wait_next : id_wait_entry_i);
-      lu_wait_any_q <= (!flush_i && (ex_freeze ? lu_wait_next_any : id_wait_entry_any)) || fp_wait_any_next;
+      lu_wait_any_q <= lu_wait_any_next;
 
       // ma_cap_vld_q[k] = 0: this cycle's BUF holds the newest value of pipe source k.
       // A matching load in ALN is in BUF next cycle, so it is taken again
@@ -1751,13 +1780,10 @@ module sukuna_stage_ex #(
   assign ex_wb_l0_pc_plus4_o        = int_pc_plus4_q;
   // WB lane-0 destination: the choice between the held, system or FP and integer
   // destinations is made from their next values, so that WB reads a flip-flop.
-  // The stall and the trap flush arrive last, so all four cases are complete
-  // before they select. A held result (wb_hold) is a stall, hence a frozen case
-  wire       sys_was_l0_new   = is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
-  wire       rd_go_m  = !flush_pipe_i && (int_busy ? (sys_was_l0_q || is_fp_op_q) : (sys_was_l0_new || is_fp_op));
+  // When int_busy is 0, int_out_rd_next equals m_rd, so only stored state selects m_rd.
   wire       rd_frz_m = !flush_pipe_i && (sys_was_l0_q || is_fp_op_q);
   (* keep = "true" *) wire [4:0] rd_int_frz  = int_busy ? int_out_rd_next : int_out_rd;
-  (* keep = "true" *) wire [4:0] rd_next_go  = rd_go_m ? m_rd : int_out_rd_next;
+  (* keep = "true" *) wire [4:0] rd_next_go  = rd_frz_m ? m_rd : int_out_rd_next;
   (* keep = "true" *) wire [4:0] rd_next_frz = wb_hold ? (wb_hold_cap_q ? wb_hold_rd_q : int_out_rd) :
                                                rd_frz_m ? m_rd : rd_int_frz;
   wire [4:0] wb_rd_next = trap_flush_i ? (other_ex_stall ? rd_int_frz  : int_out_rd_next) :
@@ -1834,6 +1860,11 @@ module sukuna_stage_ex #(
 `ifndef SYNTHESIS
   // The values that the flip-flops above replace, checked every cycle
   wire [4:0] l0_rd_nonhold = (sys_was_l0_q || is_fp_op_q) ? sys_rd_q : int_out_rd;
+  wire       orig_sys_was_l0_new = is_csr_op || is_priv_op || priv_has_exc || br_misal_pre;
+  wire       orig_rd_go_m        = !flush_pipe_i && (int_busy ? (sys_was_l0_q || is_fp_op_q) : (orig_sys_was_l0_new || is_fp_op));
+  wire [4:0] orig_rd_next_go     = orig_rd_go_m ? m_rd : int_out_rd_next;
+  wire [4:0] orig_wb_rd_next     = trap_flush_i ? (other_ex_stall ? rd_int_frz  : int_out_rd_next) :
+                                                  (other_ex_stall ? rd_next_frz : orig_rd_next_go);
   wire [4:0] orig_l0_rd    = wb_hold_cap_q ? wb_hold_rd_q : l0_rd_nonhold;
   wire [4:0] wb_seq_diff_nohold = int_wb_seq_q - ma_out_seq;
   wire       orig_int_newer = (wb_seq_diff_nohold != 5'd0) && !wb_seq_diff_nohold[4];
@@ -2042,20 +2073,25 @@ module sukuna_stage_ex #(
       if (lu_wait_any_q !== ((|lu_wait_q) || (|fp_wait_q) || fp_port_wait_q)) begin
         $fatal(1, "stage_ex: lu_wait_any_q mismatch");
       end
+      if (lu_wait_any_next !== ((!flush_i && (ex_freeze ? lu_wait_next_any : (|id_wait_entry_i))) ||
+                                (|fp_wait_next) || fp_port_wait_next)) begin
+        $fatal(1, "stage_ex: lu_wait_any_next equivalence mismatch");
+      end
       if ((ex_freeze !== ex_stall_o) || (ex_stall_n_o !== !ex_stall_o) ||
           (int_freeze !== (!int_busy && (fp_busy || non_eu_stall)))) begin
         $fatal(1, "stage_ex: stall/freeze consistency mismatch");
       end
-      if ((wb_hold !== (wb_l0_pending_q && (ma_safe_seq != wb_l0_wait_seq_q))) ||
-          (wb_hold_l1i !== wb_hold) || (wb_hold_id !== wb_hold) ||
+      if (wb_rd_next !== orig_wb_rd_next) begin
+        $fatal(1, "stage_ex: wb_rd_next equivalence mismatch");
+      end
+      if ((wb_hold_q !== (wb_l0_pending_q && (ma_safe_seq != wb_l0_wait_seq_q))) ||
+          (wb_hold !== wb_hold_q) || (wb_hold_l1i !== wb_hold_q) || (wb_hold_id !== wb_hold_q) ||
           (ma_busy_l1i !== ma_busy) || (ma_hold_l1i !== ma_hold) ||
           (ma_accept_rdy_l1i !== ma_accept_rdy) ||
           (ma_s1_is_fp_ex !== ma_s1_is_fp) || (ma_s1_has_gpr_rd_ex !== ma_s1_has_gpr_rd) ||
           (ma_s1_is_fp_fp !== ma_s1_is_fp) ||
           (ma_s2_is_fp_ex !== ma_s2_is_fp) || (ma_s2_has_gpr_rd_ex !== ma_s2_has_gpr_rd) ||
           (ma_al_is_fp_ex !== ma_al_is_fp) || (ma_al_has_gpr_rd_ex !== ma_al_has_gpr_rd) ||
-          (ma_safe_seq_l1i !== ma_safe_seq) || (ma_safe_seq_ex !== ma_safe_seq) ||
-          (ma_safe_seq_id !== ma_safe_seq) ||
           (stall_early_eu_l1i !== stall_early_eu) || (stall_ma_pipe_l1i !== stall_ma_pipe)) begin
         $fatal(1, "stage_ex: AGU state copy mismatch");
       end
@@ -2581,4 +2617,16 @@ module sukuna_ex_mux4_lut (
   output wire y_o
 );
   assign y_o = s1_i ? (s0_i ? d11_i : d10_i) : (s0_i ? d01_i : d00_i);
+endmodule
+
+(* dont_touch = "true" *)
+module sukuna_ex_lu_wait_any_lut (
+  input  wire other_i,
+  input  wire en_i,
+  input  wire gpr_any_i,
+  input  wire fpr_any_i,
+  input  wire fp_any_i,
+  output wire y_o
+);
+  assign y_o = other_i || (en_i && (gpr_any_i || fpr_any_i || fp_any_i));
 endmodule

@@ -70,9 +70,6 @@ module sukuna_agu_eu #(
   // 3-bit program-order sequence numbers: next issued and completed
   output wire [2:0]             ma_issue_seq_o,
   output wire [2:0]             ma_safe_seq_o,
-  output wire [2:0]             ma_safe_seq_l1i_o,
-  output wire [2:0]             ma_safe_seq_ex_o,
-  output wire [2:0]             ma_safe_seq_id_o,
   // The access in the ALN registers completes without an exception this cycle
   output wire                   al_safe_o,
 
@@ -359,10 +356,7 @@ module sukuna_agu_eu #(
   (* max_fanout = 16 *) reg agu_idle_q;
   reg                     agu_kill_hold_q;
   reg [2:0]               ma_issue_seq_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_l1i_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_ex_q;
-  (* dont_touch = "true" *) reg [2:0] ma_safe_seq_id_q;
+  reg [2:0]               ma_safe_seq_q;
 
   reg                     res_valid_q;
   reg [PADDR_WIDTH-1:2]   res_paddr_w_q;
@@ -800,9 +794,6 @@ module sukuna_agu_eu #(
 
   assign ma_issue_seq_o     = ma_issue_seq_q;
   assign ma_safe_seq_o      = ma_safe_seq_q;
-  assign ma_safe_seq_l1i_o  = ma_safe_seq_l1i_q;
-  assign ma_safe_seq_ex_o   = ma_safe_seq_ex_q;
-  assign ma_safe_seq_id_o   = ma_safe_seq_id_q;
   assign al_safe_o          = al_go && !al_exc_q;
 
   // Reservation update terms
@@ -934,9 +925,6 @@ module sukuna_agu_eu #(
       agu_kill_hold_q     <= 1'b0;
       ma_issue_seq_q      <= 3'd0;
       ma_safe_seq_q       <= 3'd0;
-      ma_safe_seq_l1i_q   <= 3'd0;
-      ma_safe_seq_ex_q    <= 3'd0;
-      ma_safe_seq_id_q    <= 3'd0;
 
       res_valid_q         <= 1'b0;
       res_paddr_w_q       <= {(PADDR_WIDTH-2){1'b0}};
@@ -963,9 +951,6 @@ module sukuna_agu_eu #(
       ma_issue_seq_q <= ma_issue_seq_d;
       if (al_go && !al_exc_q) begin
         ma_safe_seq_q     <= ma_safe_seq_q + 3'd1;
-        ma_safe_seq_l1i_q <= ma_safe_seq_q + 3'd1;
-        ma_safe_seq_ex_q  <= ma_safe_seq_q + 3'd1;
-        ma_safe_seq_id_q  <= ma_safe_seq_q + 3'd1;
       end
 
       // S1: from the replay ring or from EX
@@ -1300,9 +1285,6 @@ module sukuna_agu_eu #(
         $fatal(1, "agu_eu: s1_is_fp_next mismatch");
       if (s1_has_gpr_next !== (!kill_next && (rp_go ? rp_rd_gpr_nz : (ex_accept_now && req_rd_gpr_nz))))
         $fatal(1, "agu_eu: s1_has_gpr_next mismatch");
-      if ((ma_safe_seq_l1i_q !== ma_safe_seq_q) || (ma_safe_seq_ex_q !== ma_safe_seq_q) ||
-          (ma_safe_seq_id_q !== ma_safe_seq_q))
-        $fatal(1, "agu_eu: ma_safe_seq_q copy mismatch");
       if ((s1_go_l1d !== s1_go) || (s1_l1d_go_l1d !== s1_l1d_go) || (s2_act_l1d !== s2_act) ||
           (accept_rdy_ex !== accept_rdy) || (accept_rdy_l1i !== accept_rdy) ||
           (ma_hold_l1i_o !== ma_hold_o) || (busy_l1i_o !== busy_o))

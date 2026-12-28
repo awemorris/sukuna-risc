@@ -50,7 +50,7 @@ module sukuna_hazard_unit #(
   wire                stall_if1_n_int;
   wire                stall_if2_n_int = ex_stall_n_i;
 
-  // Dedicated single-LUT6 leaf cells for L1I control, per-way data RAM EN, and per-way tag CE
+  // Dedicated single-LUT6 leaf cells for L1I/IF1 enables, per-way data RAM EN, and per-way tag CE
   sukuna_hazard_l1i_en_lut u_l1i_adv_en (
     .if2_stall_ni(if2_stall_req_i),
     .early_eu_i  (l1i_stall_early_i),
@@ -86,11 +86,16 @@ module sukuna_hazard_unit #(
     end
   endgenerate
 
-  sukuna_hazard_and3_lut u_stall_if1_n (
-    .a_i (ex_stall_n_i),
-    .b_ni(if2_stall_req_i),
-    .c_ni(l1i_miss_i),
-    .y_o (stall_if1_n_int)
+  wire if1_local_stall = if2_stall_req_i || l1i_miss_i;
+
+  sukuna_hazard_l1i_en_lut u_stall_if1_n (
+    .if2_stall_ni(if1_local_stall),
+    .early_eu_i  (l1i_stall_early_i),
+    .ma_pipe_i   (l1i_stall_ma_pipe_i),
+    .ma_busy_i   (l1i_ma_busy_i),
+    .on_busy_i   (l1i_stall_on_busy_i),
+    .dyn_i       (l1i_stall_dyn_i),
+    .y_o         (stall_if1_n_int)
   );
 
   assign l1i_adv_en_o  = l1i_adv_en_int;
@@ -179,14 +184,4 @@ module sukuna_hazard_l1i_en_lut (
   output wire y_o
 );
   assign y_o = !if2_stall_ni && !(early_eu_i || ma_pipe_i || (ma_busy_i && (on_busy_i || dyn_i)));
-endmodule
-
-(* dont_touch = "true" *)
-module sukuna_hazard_and3_lut (
-  input  wire a_i,
-  input  wire b_ni,
-  input  wire c_ni,
-  output wire y_o
-);
-  assign y_o = a_i && !b_ni && !c_ni;
 endmodule
